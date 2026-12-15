@@ -1,0 +1,67 @@
+// 0.8.8 任务结果缓存：只缓存已完成且带 result 的任务，默认 TTL 900 秒；落盘可跨重启查询。
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const FILE = path.join(ROOT, 'output', 'task-results-cache.json');
+const DEFAULT_TTL_SEC = 900;
+
+function read() {
+  try {
+    const d = JSON.parse(fs.readFileSync(FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (!d || typeof d !== 'object' || !d.results || typeof d.results !== 'object') return { version: 1, results: {} };
+    return d;
+  } catch { return { version: 1, results: {} }; }
+}
+function write(d) {
+  fs.mkdirSync(path.dirname(FILE), { recursive: true });
+  const tmp = FILE + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, FILE);
+}
+function prune(d, ttlSec = DEFAULT_TTL_SEC) {
+  const now = Date.now();
+  let changed = false;
+  for (const [id, r] of Object.entries(d.results || {})) {
+    const exp = Number(r.expiresAt) || 0;
+    if (!exp || exp < now) { delete d.results[id]; changed = true; }
+  }
+  if (changed) write(d);
+  return d;
+}
+
+export function putResult(task = {}, { ttlSec = DEFAULT_TTL_SEC } = {}) {
+  if (!task || !task.taskId || !String(task.result || '').trim()) return null;
+  const d = prune(read(), ttlSec);
+  const now = new Date().toISOString();
+  const ttl = Math.max(60, Number(ttlSec) || DEFAULT_TTL_SEC);
+  d.results[task.taskId] = {
+    taskId: String(task.taskId),
+    agentId: String(task.agentId || ''),
+    kind: String(task.kind || ''),
+    status: String(task.status || ''),
+    phase: String(task.phase || ''),
+    conversationId: String(task.conversationId || ''),
+    result: String(task.result),
+    updatedAt: String(task.updatedAt || now),
+    cachedAt: now,
+    expiresAt: Date.now() + ttl * 1000,
+  };
+  write(d);
+  return d.results[task.taskId];
+}
+
+export function listResults({ agentId = '', ttlSec = DEFAULT_TTL_SEC, limit = 50 } = {}) {
+  const d = prune(read(), ttlSec);
+  const id = String(agentId || '');
+  return Object.values(d.results || {})
+    .filter((r) => !id || String(r.agentId || '') === id)
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .slice(0, Math.max(1, Number(limit) || 50));
+}
+
+export function cacheInfo() {
+  const d = read();
+  return { file: FILE, ttlSec: DEFAULT_TTL_SEC, count: Object.keys(d.results || {}).length };
+}

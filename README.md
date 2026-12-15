@@ -1,0 +1,114 @@
+# plugin-glm
+
+把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
+
+当前版本：`0.8.10-fixed-v5` · [English](README.en.md)
+
+> 非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。使用需遵守 chatglm.cn 的服务条款。
+
+## 特性
+
+- 9 个 MCP 工具：`glm_status`、`glm_wait`、`glm_ask`、`glm_review`、`glm_new_chat`、`glm_sessions`、`glm_bind_session`、`glm_mark_done`、`glm_self_review`
+- 单一本地服务：MCP `http://127.0.0.1:9030/mcp`
+- 专用 Chrome：CDP 9024，复用你已登录的 chatglm.cn 会话
+- 会话复用：`glm_ask` 按 agent 复用；`glm_review` / `glm_self_review` 按项目+版本固定复用
+- 文件评审：把本地文件作为附件上传到你当前登录的 chatglm.cn 会话，不额外发送到其他服务器
+- 本地运行，不保存账号密码
+
+## 环境要求
+
+- Windows 10/11
+- Node.js 18+
+- Chrome（用户级安装即可）
+- 可登录 chatglm.cn 的账号
+- PowerShell 5.1+ 或 PowerShell 7
+
+## 安装
+
+```bat
+git clone <仓库地址> plugin-glm
+cd plugin-glm
+install.bat
+```
+
+也可以直接运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+安装脚本会从 `config.example.json` 创建 `config.json`（如果不存在），并提示登录 / 写入 MCP 配置。
+
+## 启动
+
+```bat
+scripts\start.bat -visible    :: 首次登录 / 查看页面状态
+scripts\start.bat -mcp-bg     :: 后台启动 MCP 服务
+scripts\start.bat -hidden     :: 隐藏宿主启动
+scripts\start.bat -stop       :: 停止服务并按实现回收标签页
+```
+
+MCP 地址：`http://127.0.0.1:9030/mcp`
+
+## Chrome Profile
+
+- 新环境默认：`%USERPROFILE%\chrome-profile`
+- 自定义并持久保存：
+
+```bat
+scripts\start.bat -profile "<profile-dir>"
+```
+
+- 之后每次启动都会按保存的 profile 执行；只有内部 `--cli` / `-ProfileOverride` 是临时覆盖。
+- 不要提交 `config.json`、`output/` 或自己的 Chrome profile。
+
+## MCP 客户端配置（示例）
+
+```json
+{
+  "mcpServers": {
+    "plugin-glm": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9030/mcp"
+    }
+  }
+}
+```
+
+不同客户端字段名可能不同；`install.bat` 可写入 OpenCode 配置，其他客户端请按其 MCP 配置格式填写。
+
+## 常用工具
+
+| 工具 | 用途 |
+|---|---|
+| `glm_status` | 查询登录 / 模型 / 会话状态 |
+| `glm_ask` | 文字提问 / 第二意见 |
+| `glm_review` | 上传文件并按 `instruction` 评审 |
+| `glm_self_review` | 插件自评审（固定独立会话） |
+| `glm_new_chat` | 显式开始新话题 |
+| `glm_sessions` | 查看会话绑定 |
+| `glm_bind_session` | 绑定已有会话 |
+| `glm_mark_done` | 标记会话 Done |
+| `glm_wait` | 等待异步任务完成 |
+
+更详细说明见 [docs/USAGE.md](docs/USAGE.md)。
+
+## 测试
+
+```bat
+npm test
+```
+
+## 安全与隐私
+
+- 本工具通过你本机已登录的 Chrome 操作 chatglm.cn；文件内容只上传到该会话。
+- 不要把 `config.json`、`output/`、Chrome profile、账号密码或访问令牌提交到仓库。
+- 使用前请确认你所在组织/场景允许将相关内容发送到 chatglm.cn。
+
+## 免责声明
+
+本项目为非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。网页自动化可能因站点改版而失效，使用风险自负；请遵守 chatglm.cn 的使用条款。
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。

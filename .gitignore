@@ -1,0 +1,20 @@
+# Runtime and local configuration (never commit)
+config.json
+output/
+BUILD-INFO.json
+history/
+trash/
+progress.md
+AGENTS.md
+governance.json
+
+# Dependencies and logs
+node_modules/
+*.log
+*.tmp
+*.lock
+*.zip
+
+# OS files
+Thumbs.db
+.DS_Store

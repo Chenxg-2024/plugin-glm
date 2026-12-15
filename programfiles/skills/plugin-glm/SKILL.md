@@ -1,0 +1,217 @@
+---
+name: plugin-glm
+description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
+---
+
+# plugin-glm（0.8.10-fixed-v5）
+
+把 chatglm.cn 网页版 **GLM-5.4 深度思考** 当作第二审阅人：
+裁决、文件审核、方案评审、数据质量复核、对照清单打分、写审阅意见。
+
+> 0.8.10-fixed r2：接受层自动修复（`promptId` 冲突自动改号并继续 `conflict-reassigned`）；`prompt`/`instruction` 文字预算 75,000 字符，超限自动截断留痕，附件走上传通道（单文件 ≤20MB，不计文字预算）；发送前落盘 `phase='sending'` 与消息基线，写失败拒绝发送；崩溃恢复对可能已发送任务标 `timeout(resume-uncertain)` 不重发；生成中不返回 ok，停止半截判 `answer-stopped` 不交付；同步长任务有心跳与 `LOCAL_TASKS`，不会被 page-lost 假终态化；重试/恢复复用 taskId，显式 retry 才 attempt+1，非 retry 的恢复 attempt 不 +1。0.8.9 单 Chrome/单窗口/3 分钟回收/请求去重继续有效；关页不删会话。`0.8.10-fixed-v3`：tasks/agents/tabs 三处文件锁统一（删除/重命名受限时 rename/overwrite/released 兜底，不再因 unlink 失败死锁）。`0.8.10-fixed-v4`：`glm_review` 固定评审会话（`plugin-review-项目-版本`，调用方 agentId 只记 requestedAgentId，不按轮次新建）；Done 保持 `Done-` 不变；标题 `M-xxxx 版本 摘要 MMDD` ≤30，同名跳过改名，失败不改台账标题。`0.8.10-fixed-v5`：安装包/新环境默认 profile 目录改为 `%USERPROFILE%\chrome-profile`（去掉 hermes 遗留名）；自定义 profile 可用 start.bat -profile <dir> 持久保存；已有 profile.json 不覆盖、不迁移。升级覆盖文件夹后请重跑 `install.bat`。
+
+## 会话复用与版本隔离（必须遵守）
+
+1. 每次调用 `glm_ask` / `glm_review` / `glm_self_review` 都带 `version`（如 `0.8.10`）和 `batch`（如 `D1-D3`）；不传时 MCP 用服务版本 + `default` 并记审计。
+2. `glm_ask` 在同一项目+版本+batch 下按 agent 复用当前会话（不同业务 agent 各自独立）；`glm_review` 固定复用 `plugin-review-<项目hash6>-<版本hash4>`，调用方 `agentId` 只记 `requestedAgentId`，不会每轮新建；`glm_self_review` 固定复用 `plugin-self-review-*`。不要按任务/文件/轮次另开会话。
+3. 版本变化（如 3.8.0 → 3.10.0）默认由插件自动处理：归档旧会话、新建新版本会话并继续执行（`versionPolicy=auto`）；只有配置 `versionPolicy=reject` 时才返回 `version-mismatch`。不要因为版本号变化另开 agent 或“反驳”宿主。
+4. 只有明确要隔离上下文时才新开：`glm_new_chat(reason:"new-topic", task:"...")`，或 `glm_self_review` 传 `isolate:true`；用户明确说“新开会话/严禁上下文污染”才隔离。
+5. 调度器不得因为每次生成的临时 agent 不同就新开会话；同一项目+版本的 `glm_review` 一律复用 `plugin-review-<project>-<version>`，`glm_self_review` 一律复用 `plugin-self-review-<project>-<version>`。仅版本不同才必须分开。
+6. 会话多时不要手动翻：`glm_sessions` 会滚动收集；`glm_bind_session` 会自动滚到目标行并后台点击。120+ 会话也用同一入口。
+
+## 前置
+
+在 plugin-glm 目录执行（示例为本机路径）：
+
+```bat
+:: 1. 启动 Chrome（默认 profile 为 %USERPROFILE%\chrome-profile，即 C 盘用户目录；可用 start.bat -profile <dir> 持久修改）
+scripts\start.bat -visible
+
+:: 2. 启动 MCP 服务（二选一）
+scripts\start.bat -mcp-bg   :: 后台常驻
+scripts\start.bat -mcp      :: 绑定当前窗口，关窗即停
+```
+
+MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）。
+
+## 攻坚模式
+
+- 触发：同一问题 ≥4 轮评审仍未达 P2=0，或用户指定。
+- 输入必须给：目标、目的、现状、日志、命令、产物、已尝试。
+- 用 `docs/攻坚模板.md`：GLM 正反两方内部自审 50-60 轮，一次输出方向/方案/脚本/验证/风险/P0-P3。
+- 会话：agentId 用 `attack-` 前缀，插件分配 `A-xxxx`；完成 `Done-A-xxxx`；A 不按 T 清理。
+
+## 按场景选工具
+
+| 你要做什么 | 调用 | 要点 |
+|---|---|---|
+| 第一次用 / 换一个新话题 | `glm_new_chat` | 首次直接建；换话题必须 `reason`+`task`，否则复用当前会话 |
+| 在同一上下文继续追问 | `glm_ask` | 固定 `agentId` 即续接；相同内容会去重，`force:true` 才强制重跑 |
+| 上传文件让 GLM 审阅 | `glm_review` | 文件进同一会话；同文件同 instruction 会去重；失败会自动重试，失败即报错 |
+| 查 agent 绑了哪条会话 | `glm_sessions` | 只读；返回侧栏会话 + 全部 agent 台账 |
+| 接手侧栏里已有会话 | `glm_bind_session` | 已有 current 未 Done 时需 `reason`；Done 默认保留，`reopen` 才恢复 |
+| 任务完成收尾 | `glm_ask`/`glm_review` 的 `done:true` 或 `glm_mark_done` | 标题改 Done-原编号 名称；未标可补标 |
+| 插件给自身方案做评审 | `glm_self_review` | 按项目+版本复用 `plugin-self-review-*`；需要隔离才传 `isolate:true` |
+| 只确认登录/模型/模式 | `glm_status` | 只读，不会新建标签页；传 `taskId` 查任务/结果 |
+| 等异步任务结果 | `glm_wait` | 一次调用等到终态并取结果（默认 120s，最大 600s）；done 自动 delivered，非 done 终态 expired |
+
+## 调用示例
+
+```json
+{ "name": "glm_status", "arguments": { "agentId": "reviewer-1" } }
+{ "name": "glm_ask", "arguments": { "agentId": "reviewer-1", "prompt": "基于上一轮结论，继续判断方案 B 的风险。", "title": "方案B风险" } }
+{ "name": "glm_mark_done", "arguments": { "agentId": "reviewer-1", "note": "任务已交付" } }
+{ "name": "glm_review", "arguments": { "agentId": "reviewer-1", "files": ["docs/PLAN.md"], "instruction": "按完整性/口径/证据一致性审核，输出结论、问题清单、修改建议。", "title": "方案评审" } }
+{ "name": "glm_new_chat", "arguments": { "agentId": "reviewer-2", "reason": "new-topic", "task": "新话题的任务说明" } }
+{ "name": "glm_sessions", "arguments": { "agentId": "reviewer-1", "limit": 20 } }
+{ "name": "glm_bind_session", "arguments": { "agentId": "reviewer-1", "title": "方案评审 v2" } }
+{ "name": "glm_self_review", "arguments": { "files": ["docs/PLAN.md"], "instruction": "作为独立评审人，给出通过/有条件通过/不通过及证据。" } }
+```
+
+- `files` 接受绝对路径或相对项目根路径；文件由本服务读取并上传。`glm_review`/`glm_self_review` 的 `files` 可省略，无附件时按纯文字发送并留痕 `review-as-text`。
+- 同一 `agentId` 串行；不同 `agentId` 可并行。
+- `timeoutSec` 默认：`glm_ask` 600 秒，`glm_review`/`glm_self_review` 900 秒。
+- **去重**：默认按请求哈希去重；`force:true` 强制重跑；`promptId` 是显式幂等键，0.8.10-fixed 起同 agent 同 `promptId` 不同内容自动改号继续（`conflict-reassigned`）。
+
+## 会话规则（0.8.4）
+
+- **记忆按会话，不按标签页**：同一 `agentId` 跨任务复用同一 `conversationId`；
+  标签页关闭或 Chrome 重启后，下次调用会打开原会话 URL，历史仍在，**不是新对话**。
+- 固定 `agentId` 才有记忆；换 id 等于换会话。
+- `glm_new_chat` 只负责建空白页；首条消息前侧栏没有可改名的行，改名推迟到首条真实内容发送后，并按新标题点选该会话一次。
+- `glm_bind_session` 把 agent 绑到侧栏已有会话：精确标题优先，其次包含匹配；
+  绑定后标题不变，但 `createdBy=external`（默认只读），且会切换当前选中会话。
+- `glm_sessions` 无页面时借用任一 chatglm 页读取侧栏，不新建、不改页。
+- **完成与保留**：Done 标题 `Done-原编号 名称`（≤30）；关页不删会话，正式任务会话永久保留；测试会话按测试清理。本地活动/审计日志保留 7 天或 5MB 先到。
+- **防串台**：agent 绑定 GLM 会话编号+名称+类别；发送/复用/恢复/绑定/改名都校验编号，不一致拒绝写入。
+- **名称硬规则**：`M-0001 名称` / `A-0001 名称` / `T-0001 名称`，编号 4–5 位（≥10000 用 5 位），总长 ≤30；`title` 格式不对由接受层自动修复（去错编号/Done 前缀、清洗、截断、空则自动命名），不退回任务。
+- **格式自动修复**：agentId/version/batch/title/promptId/本机路径/超长/文件列表/布尔开关均由接受层修复并写入 `inputRepairs`；`promptId` 冲突自动改号；仅“无任何可发送内容”判 `no-content`。
+- **推送**：`GET http://127.0.0.1:9030/mcp`（`Accept: text/event-stream`）订阅 `notifications/glm/task`；不订阅时用 `glm_wait` 或 `glm_status(taskId)`。
+- **返回与并发**：`glm_ask` 不同 agent 可并行、同一 agent 串行；`glm_review` 固定 canonical 会话串行；`glm_self_review` 每次独立并行；回复完成后完整文本/会话编号/名称原路返回，不丢结果。版本号变化默认自动归档旧会话并新建新版本会话（`versionPolicy=auto`），不向宿主抛版本冲突。
+- **送达监控**：发送前写 `phase='sending'` + 消息基线，写失败 fail-closed 拒绝发送；同进程发送后 5 秒无用户消息自动重发一次，仍失败返回 `send-lost`+阶段；已送达但超时返回 `timeout`+阶段；生成中不返回 ok，停止半截（出现「重新回答」）判 `answer-stopped`，不交付半截；进程崩溃恢复时可能已发送任务标 `timeout(resume-uncertain)` 不重发；watchdog 不自动重发已发送任务，回答中止直接 `failed/answer-aborted`（`expired`）。
+- **任务编排**：agent 只提交任务；插件记录 taskId、找会话、开/复用页面、发送、监控、重试、回传。不同 agent 并行，同一 agent 串行；全局并发默认 4；**0.8.9 起窗口定死 1 个**；同步调用原路返回，异步可查 taskId。
+- **调度大厅**：CLI `node scripts/scheduler.mjs status/tasks/task/log/cancel/kill/abandon/retry/reclaim/cache`；`cache [ttlSec] [agentId]` 查询最近 15 分钟任务回复全文；结果缓存落 `output/task-results-cache.json`，由 task 完成钩子自动收集，`collect-task-results.mjs` 可回填。
+- **任务状态机**：`queued`（排队）→ `running`（执行中）→ `done`/`failed`/`timeout`；`running` 心跳异常显示 `hung`，超过 `taskMaxTtlSec=3600` 自动转 `timeout`；`canceled` 与 `abandoned` 为终态；重启时 `sending/sent/generating/monitor/wait-reply` 阶段标 `timeout(resume-uncertain)` 不重发；未发送阶段（`claimed` 等）→ `queued(interrupted)` 恢复一次且 attempt 不 +1；显式 `scheduler retry` 才 attempt+1，`retry queued` 重入幂等；迟到回复存 lateResult 不交付；`deliveryState=available` 仅 done 且 result 非空。所有状态/心跳/时间写 tasks.json 与 scheduler.log。
+- **调度键**：`glm_ask` 用 `agentId`（同一 agent 在同项目+版本+batch 下复用会话，不同业务 agent 不共享）；`glm_review` 固定 `plugin-review-<项目>-<版本>`（调用方 agentId 只记 requestedAgentId）；`glm_self_review` 固定 `plugin-self-review-*`；仅版本不同、`isolate`、用户要求“新开会话/严禁上下文污染”才隔离。
+- **窗口**：窗口定死 1 个共享窗口；同一 agent 固定标签页；空闲 3 分钟、完成 1 分钟回收；用户窗口不动。
+
+## 零预热与命名（0.8.4）
+
+- **不发预热消息**：不要发“准备开始/请回复收到/准备好了没有”；空白页直接上传文件或发送真实内容。
+- **命名时机**：网页端新会话在首条消息前没有侧栏行，`glm_new_chat` 只建空白页；首条 `glm_ask`/`glm_review` 发送后立即按 `M-NNNN <task 摘要>` 改名，并点击该会话一次确认选中。
+- **指定名称**：`glm_ask`/`glm_review`/`glm_new_chat`/`glm_self_review` 可传 `title`（≤10 字摘要；external 会话忽略）；不传时按 task 摘要命名。
+- **`glm_status` 只读**：返回 `drift`、`pageConversationId`、`recordConversationId`，不写记录、不建页。
+- **写前校验**：页面 cid 与记录不一致、记录无 cid 但页面非空白/有消息、cid 或 targetId 被其他 agent 占用时，发送前直接拒绝。
+
+## 写入隔离与报错处理
+
+用户既有/绑定的会话 `createdBy=external` 默认只读，防止污染用户对话。
+
+| 报错/现象 | 处理 |
+|---|---|
+| `该 agent 绑定的是用户既有会话（external）…默认只读` | 先 `glm_new_chat` 建专用会话；**确认**要写用户会话才传 `allowExternal=true`（自评审禁用） |
+| `会话标题不唯一：A / B` | 换更完整的标题，或先 `glm_sessions` 看候选 |
+| `会话「…」已绑定 <agent>，禁止共享` | 换一个会话，或让原 agent 继续 |
+| `未找到会话：…` | `glm_sessions` 确认标题；侧栏可能未加载 |
+| `未登录` / `loginState=out` | `scripts\start.bat -visible` 登录 chatglm.cn |
+| `loginState=unknown` | 打开 chatglm.cn 页面后重试；不确认登录不放行 |
+| `truncated` / 文字超 75K | 仅 `prompt`/`instruction` 受 75,000 字符线，超限自动截断并留痕；附件走上传通道，单文件 ≤20MB，不计文字预算 |
+| `path-redacted` / 本机路径 | 自动替换 `[本机路径已移除]`；附件请用 `glm_review` 上传 |
+| `session-busy-generating` | 页面仍在生成；先 `glm_new_chat` 或 `glm_bind_session(reason:"reopen")`，再重试 |
+| `generating-unknown` | 无法确认页面空闲（探测失败/按钮缺失），已拒绝发送；先 `glm_status` 或 `glm_new_chat` |
+| `answer-stopped` | 回复被停止，不交付半截；重试或人工确认会话 |
+| `retry-ttl-insufficient` / `task-budget-insufficient` | 任务剩余 TTL 不足，只能新建任务 |
+| `version-mismatch` | 仅在配置 `versionPolicy=reject` 时因版本切换被拒绝；默认自动归档旧会话 |
+
+## 推荐流程
+
+1. 用固定 `agentId`（如 `opencode`、`reviewer-1`）保持同一审阅上下文；新话题先 `glm_new_chat`。
+2. 需要确认环境时 `glm_status`：`loginState="in"`、模型 `GLM-5.4 深度`、模式【对话】。
+3. 文件审核：`glm_review`，`instruction` 写清「角色 + 审核维度 + 输出格式」。
+4. 文本裁决：`glm_ask`，给出背景、选项、评判标准。
+5. 把返回作为独立意见引用，注明「GLM-5.4 深度」。
+6. 多文件一次传齐；单文件 ≤ 20MB；同一 agent 不要并发。
+
+## 提示词模板（审核）
+
+```text
+你是独立审核人。请按以下标准审核附件：
+1) 数据完整性：…
+2) 计算/口径：…
+3) 结论与证据是否一致：…
+输出格式：
+- 结论：通过 / 有条件通过 / 不通过
+- 问题清单（按严重度排序，注明位置/证据）
+- 修改建议（可执行）
+只输出审核意见，不要复述原文。
+```
+
+## 对抗式评审模板（0.8.7 起，评审/裁决/检查专用）
+
+用于 `glm_review` / `glm_self_review` / `glm_ask` 的评审、裁判、裁决、复核、检查场景。
+目的：让 GLM 站在反方一次性挑出所有站得住脚的问题，避免“好好先生”式通过。
+
+```text
+【评审模式：反方挑刺】
+你是反方评审员。目标不是认可，而是在一次性评审中找出所有能站得住脚的问题。
+规则：
+1. 只列有依据的问题：给出位置（文件/章节/函数/行号）、证据、触发条件；禁止无理由挑刺、禁止凑数。
+2. 一次覆盖全部分级：
+   - 致命：阻断、数据丢失、安全/误删、主流程不可用
+   - 重要：功能错误、逻辑冲突、回归、并发/竞态
+   - 重点：边界、异常路径、恢复/回滚、兼容性、可观测性
+   - 次要：文案、维护性、性能
+3. 每项必须给：问题、后果、解决方案/方向、原因。
+4. 必查维度：逻辑矛盾、遗漏、假闭合、边界、并发、异常、恢复、兼容、安全与误删风险。
+5. 结论只能是：通过 / 有条件通过 / 不通过；不通过必须给“必须关闭才能编码/交付”的清单。
+6. 不复述原文，不评价文风，不输出无证据的猜测。
+```
+
+### M 裁决（正式评审）专用格式
+
+适用：`M-xxxx` 正式裁决/发布评审；完成后标题改 `Done-M-xxxx`。
+要求：**一次性列全所有问题**，禁止先给一部分、后续挤牙膏追加；`P0/P1/P2` 为阻断，**P2 以上=0 才全绿**。
+
+```text
+【M 裁决 · 反方一次性评审】
+你是独立架构与发布评审人。对象：<项目/版本/范围>，<尚未实施/已实施>。
+请严格评审以下维度，不要复述原文：
+1) 安全与误删：所有权标记、白名单根、realpath、不跟随链接、存活 PID、dry-run、大批量安全阀、审计是否足够。
+2) 资源与调度：启动/定时触发、文件预算、锁与 pending、测试沙箱保留策略。
+3) 规则与流程：P0/P1/P2 分级、准入、用户确认、是否越权自动改规则。
+4) 架构与一致性：数据模型、状态机、并发/回滚、文档/脚本/安装包一致。
+5) 兼容与可实施性：旧接口/旧数据、双链路、测试矩阵、批次与验收标准。
+6) 待拍板项：是否必须由用户决定，推荐默认是否合理。
+
+输出格式（严格）：
+- 结论：通过 / 有条件通过 / 不通过
+- 阻断问题（逐条编号，注明章节与理由；没有写“无”）
+- 重要建议（逐条编号）
+- 是否可开工：可开工 / 不可开工
+- 若仍有阻断，给最小修复清单（逐条）
+
+规则：
+1. 一次性列出全部 P0-P3；禁止分轮挤牙膏。
+2. P0/P1/P2 阻断；P2 以上=0 才全绿。
+3. 每条给位置/证据/后果/改法；无证据不写。
+4. 不复述原文，不评价文风。
+```
+
+## 注意
+
+- **交付边界**：网页版 GLM 只能看到文字与 `glm_review` 上传的附件，看不到本机路径、无法调用工具；
+  `glm_ask.prompt` 与 `glm_review.instruction` 禁止写本机路径/文件引用（服务端会清洗为 `[本机路径已移除]`）；
+  文字预算只约束 `prompt`/`instruction`，上限 75,000 字符（按字符不是字节），超限自动截断并留痕；
+  附件走上传通道，单文件 ≤ 20MB，不计文字预算；长文拆分或减少附件。
+- **插件自评审/文件评审**：自评审只能用 `glm_self_review`（独立 `plugin-self-review-*` 会话）；文件评审用 `glm_review`（固定 `plugin-review-*`）；禁止占用 `plan-review`/`planaudit` 等业务或用户会话。
+- 登录三态：`in` 放行、`out` 拒绝（含 profile 路径）、`unknown` 拒绝；先 `start.bat -visible` 登录 chatglm.cn。
+- HTTP MCP 只接受本机 Host/Origin（`127.0.0.1`/`localhost` + 端口 9030），拒绝外域/其他端口/`null` Origin；不返回 CORS 头；GET 路由保持无副作用；不支持反向代理/自定义域名。
+- 新对话只用【对话】模式，工具已强制；`glm_ask`/`glm_review`/`glm_new_chat` 会校验并切回 `GLM-5.4 深度`（`glm_status`/`glm_sessions` 只读，不改变页面）。
+- 关闭 `-mcp` 窗口会停止该窗口启动的 MCP，Chrome 保留；`-mcp-bg` 后台服务不受窗口影响。
+- 全关用 `start.bat -stop`（含 hidden 宿主）；MCP 被别处持有时用 `-mcp -takeover` 接管。
+- 正常关闭 Chrome 后，`glm_ask` 会自动 hidden 拉起（不启动 MCP）；卡死/崩溃不自动重启。
+
+## 自洽与依赖
+
+- 单 MCP 服务 + 单 Chrome；每个 agent 一个会话，标签页只是会话的载体。
+- 不读取、不打印任何登录凭据。

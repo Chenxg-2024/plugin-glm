@@ -1,0 +1,334 @@
+// 单一 MCP 服务（Streamable HTTP）：127.0.0.1:9030/mcp
+// 固定端口 9030，后续版本不得变更。
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { log } from './lib/server-log.mjs';
+import { acquireLock, releaseLock, lockInfo } from './lib/server-lock.mjs';
+import { readBody } from './lib/http-body.mjs';
+import { sendJson, parseError } from './lib/http-response.mjs';
+import { makeRpcHandler } from './lib/mcp-rpc-handler.mjs';
+import { listAgents, reclaimTabs, adoptRecordedTabs, migrateSharedCids } from './lib/agent-sessions.mjs';
+import { readGuardState } from './lib/chrome-guard.mjs';
+import { adoptStartupPage } from './lib/tab-registry.mjs';
+import { recoverInterruptedTasks, readTasks } from './lib/task-store.mjs';
+import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, localTaskIds } from './lib/server-tools.mjs';
+import { dropPendingAllocations } from './lib/agent-sessions.mjs';
+import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
+import { checkLocalRequest } from './lib/local-origin.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+const HOST = '127.0.0.1';
+const PORT = 9030;
+
+function argValue(name) {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : '';
+}
+
+const ownerPidRaw = Number(argValue('--owner-pid'));
+const OWNER_PID = Number.isFinite(ownerPidRaw) && ownerPidRaw > 0 ? Math.floor(ownerPidRaw) : 0;
+const OWNER_STARTED_AT = argValue('--owner-started-at');
+const MODE = OWNER_PID > 0 ? 'bound' : 'detached';
+
+function isAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+function readVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    return String(pkg.version || '0.8.2');
+  } catch { return '0.8.2'; }
+}
+
+const VERSION = readVersion();
+const startedAt = Date.now();
+let lastTickAt = startedAt;
+// 0.8.8：stdio 与 HTTP 只能有一个执行进程；stdio 锁存在且存活时 HTTP 拒绝启动。
+try {
+  const stdioLock = path.join(ROOT, 'output', 'mcp.lock');
+  if (fs.existsSync(stdioLock)) {
+    const old = JSON.parse(fs.readFileSync(stdioLock, 'utf8').replace(/^\uFEFF/, ''));
+    if (old && old.pid) {
+      let alive = false;
+      try { process.kill(Number(old.pid), 0); alive = true; } catch { alive = false; }
+      if (alive) {
+        log('stdio MCP 已在运行 PID ' + old.pid + '，HTTP 实例退出');
+        process.exit(2);
+      }
+    }
+  }
+} catch { /* ignore */ }
+const handleRpc = makeRpcHandler({ version: VERSION, log });
+
+// 0.8.10-fixed：MCP Streamable HTTP 的服务端通知通道（GET /mcp SSE）。
+// 客户端建立长连接后，任务状态变化会推送 notifications/glm/task；同时发标准 notifications/message。
+const sseClients = new Set();
+const SSE_MAX = 8;
+let sseSeq = 0;
+function sseWrite(res, payload) {
+  try { res.write('event: message\ndata: ' + JSON.stringify(payload) + '\n\n'); } catch { /* ignore */ }
+}
+function broadcast(payload) {
+  for (const res of sseClients) sseWrite(res, payload);
+}
+const lastTaskSig = new Map();
+function broadcastTaskChanges() {
+  let tasks = {};
+  try { tasks = readTasks().tasks || {}; } catch { return; }
+  for (const t of Object.values(tasks)) {
+    if (!t || !t.taskId) continue;
+    const sig = [t.status, t.phase, t.deliveryState, t.errorCode || ''].join('|');
+    const prev = lastTaskSig.get(t.taskId);
+    if (prev === sig) continue;
+    lastTaskSig.set(t.taskId, sig);
+
+    const params = {
+      taskId: t.taskId,
+      agentId: t.agentId || '',
+      kind: t.kind || '',
+      status: t.status || '',
+      phase: t.phase || '',
+      deliveryState: t.deliveryState || '',
+      errorCode: t.errorCode || '',
+      availableAt: t.availableAt || '',
+      resultPreview: String(t.result || '').slice(0, 200),
+    };
+    broadcast({ jsonrpc: '2.0', method: 'notifications/glm/task', params });
+    broadcast({ jsonrpc: '2.0', method: 'notifications/message', params: { level: t.status === 'done' ? 'info' : 'warning', logger: 'plugin-glm', data: params } });
+  }
+}
+
+
+const server = http.createServer(async (req, res) => {
+  try {
+    // S2：HTTP MCP 只接受本机 Host/Origin，防 DNS rebinding 与本机跨源页面调用。
+    const localGate = checkLocalRequest(req, PORT);
+    if (!localGate.ok) {
+      log('rejected ' + localGate.error + ' host=' + String((req.headers && req.headers.host) || '').slice(0, 200) + ' origin=' + String((req.headers && req.headers.origin) || '').slice(0, 200));
+      sendJson(res, 403, { ok: false, error: localGate.error });
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/health') {
+      const agents = listAgents();
+      sendJson(res, 200, {
+        ok: true,
+        pid: process.pid,
+        port: PORT,
+        version: VERSION,
+        root: ROOT,
+        mode: MODE,
+        bound: MODE === 'bound',
+        ownerPid: OWNER_PID,
+        ownerStartedAt: OWNER_STARTED_AT,
+        uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+        lastTickAt: new Date(lastTickAt).toISOString(),
+        tickAgeSec: Math.max(0, Math.round((Date.now() - lastTickAt) / 1000)),
+        gate: taskGateStats(),
+        agents: Object.keys(agents),
+        agentCount: Object.keys(agents).length,
+        rssMB: Math.round(process.memoryUsage().rss / 1048576),
+        maxAgents: (() => {
+          try { return Number(JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, '')).maxAgents ?? 0); } catch { return 0; }
+        })(),
+        lock: lockInfo(),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/mcp') {
+      // SSE 服务端通知通道：客户端订阅后接收任务状态变化。
+      if (sseClients.size >= SSE_MAX) {
+        sendJson(res, 503, { ok: false, error: 'sse-limit', max: SSE_MAX });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(': connected\n\n');
+      const id = ++sseSeq;
+      sseClients.add(res);
+      log('sse client connected #' + id + ' total=' + sseClients.size);
+      const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 15000);
+      if (ping.unref) ping.unref();
+      req.on('close', () => {
+        clearInterval(ping);
+        sseClients.delete(res);
+        log('sse client closed #' + id + ' total=' + sseClients.size);
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/mcp') {
+      const text = await readBody(req);
+      let msg = null;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        sendJson(res, 400, parseError());
+        return;
+      }
+      if (Array.isArray(msg)) {
+        const results = [];
+        for (const one of msg) {
+          const r = await handleRpc(one);
+          if (r) results.push(r);
+        }
+        sendJson(res, 200, results);
+        return;
+      }
+      if (msg.id === undefined || msg.id === null) {
+        await handleRpc(msg);
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      sendJson(res, 200, await handleRpc(msg));
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not found' });
+  } catch (e) {
+    log('HTTP 处理异常：' + e.message);
+    try { sendJson(res, 500, { ok: false, error: e.message }); } catch { /* 忽略 */ }
+  }
+});
+
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+
+let ownerTimer = null;
+let stopping = false;
+
+const stopServer = (reason) => {
+  if (stopping) return;
+  stopping = true;
+  if (ownerTimer) {
+    clearInterval(ownerTimer);
+    ownerTimer = null;
+  }
+  stopWatchdog();
+  for (const res of sseClients) { try { res.end(); } catch { /* ignore */ } }
+  sseClients.clear();
+  log(`收到 ${reason}，服务停止`);
+  releaseLock();
+  server.close(() => { process.exitCode = 0; });
+  setTimeout(() => { process.exitCode = 0; }, 3000).unref();
+};
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    const old = lockInfo() || {};
+    log(`MCP 服务已在运行 PID=${old.pid || 0} mode=${old.mode || 'unknown'}，本实例退出`);
+    process.exit(0);
+  }
+  log('HTTP 服务错误：' + (err && err.message));
+  process.exit(1);
+});
+
+// 0.8.6：迁移必须在 listen 之前同步完成，保证任何工具写入前存量共享 cid 已处理。
+try {
+  const migrated = migrateSharedCids();
+  if (migrated.length) log('migrated shared cids: ' + JSON.stringify(migrated));
+} catch (e) {
+  log('migrate shared cids failed: ' + String((e && e.message) || e));
+  // 迁移失败时继续监听会让后续写入被不变量拒绝；直接拒绝启动。
+  process.exit(1);
+}
+
+// 0.8.8：崩溃恢复——上次进程遗留的 running 任务回 queued，reason=interrupted，不重发。
+try {
+  const recovered = await recoverInterruptedTasks();
+  if (recovered.length) log('recovered interrupted tasks: ' + JSON.stringify(recovered));
+} catch (e) {
+  log('recover interrupted tasks failed: ' + String((e && e.message) || e));
+}
+
+server.listen(PORT, HOST, () => {
+  // 0.8.8：listen 后再查 stdio 锁，堵住“同时启动都通过检查”的竞态。
+  try {
+    const stdioLock = path.join(ROOT, 'output', 'mcp.lock');
+    if (fs.existsSync(stdioLock)) {
+      const old = JSON.parse(fs.readFileSync(stdioLock, 'utf8').replace(/^\uFEFF/, ''));
+      let alive = false;
+      try { if (old && old.pid) process.kill(Number(old.pid), 0), alive = true; } catch { alive = false; }
+      if (alive) {
+        log('listen 后发现 stdio MCP 仍在运行 PID ' + old.pid + '，HTTP 实例退出');
+        process.exit(2);
+      }
+    }
+  } catch { /* ignore */ }
+  // listen 成功才写锁：端口占用是唯一互斥依据，避免残留锁 PID 复用误判。
+  acquireLock(PORT, {
+    ownerPid: OWNER_PID,
+    ownerStartedAt: OWNER_STARTED_AT,
+    mode: MODE,
+    version: VERSION,
+  });
+  log(`plugin-glm MCP 服务启动 version=${VERSION} mode=${MODE} ownerPid=${OWNER_PID} http://${HOST}:${PORT}/mcp pid=${process.pid}`);
+  // 0.8.9：启动后补登记记录里的 targetId，再启动 watchdog（每 15s 空闲回收/adopt/孤儿扫描）。
+  setTimeout(() => {
+    adoptRecordedTabs()
+      .then(async () => {
+        try {
+          const dropped = dropPendingAllocations();
+          if (dropped.length) log('drop pending allocations: ' + JSON.stringify(dropped));
+        } catch { /* ignore */ }
+        const g = readGuardState();
+        if (g.generation) await adoptStartupPage(g.generation, g.startupTargetIds).catch(() => {});
+        startWatchdog({ localTasks: localTaskIds });
+        return reclaimTabs({ reason: 'startup' });
+      })
+      .catch(() => {});
+  }, 800).unref();
+  setTimeout(() => {
+    resumeOrphanedTasks()
+      .then((r) => { lastTickAt = Date.now(); if (r.resumed.length || r.abandoned.length) log('resume orphaned tasks: ' + JSON.stringify(r)); })
+      .catch((e) => log('resume orphaned tasks failed: ' + String(e && e.message || e)));
+    resumeDoneApplies()
+      .then((ids) => { if (ids.length) log('resume done applies: ' + JSON.stringify(ids)); })
+      .catch((e) => log('resume done applies failed: ' + String(e && e.message || e)));
+  }, 1500).unref();
+  const reconcileTimer = setInterval(() => {
+    resumeOrphanedTasks()
+      .then(() => { lastTickAt = Date.now(); })
+      .catch((e) => log('reconcile failed: ' + String(e && e.message || e)));
+  }, 2000);
+  reconcileTimer.unref();
+  const doneApplyTimer = setInterval(() => {
+    resumeDoneApplies().catch((e) => log('done apply scan failed: ' + String(e && e.message || e)));
+  }, 60000);
+  doneApplyTimer.unref();
+  const deliveryTimer = setInterval(() => {
+    reconcileTaskDelivery()
+      .then(() => { try { broadcastTaskChanges(); } catch { /* ignore */ } })
+      .catch((e) => log('delivery reconcile failed: ' + String(e && e.message || e)));
+  }, 5000);
+  deliveryTimer.unref();
+  // 0.8.9：不再使用 1 小时 reclaimTimer；watchdog 每 15s 处理空闲回收。
+});
+
+if (OWNER_PID > 0) {
+  ownerTimer = setInterval(() => {
+    if (!isAlive(OWNER_PID)) {
+      try {
+        const active = Object.values(readTasks().tasks || {}).filter((t) => ['queued', 'running'].includes(String(t.status || ''))).length;
+        if (active > 0) {
+          log('owner gone pid=' + OWNER_PID + '，仍有 ' + active + ' 个排队/执行任务，延迟停服');
+          return;
+        }
+      } catch { /* ignore */ }
+      stopServer(`owner gone (pid=${OWNER_PID})`);
+    }
+  }, 2000);
+  ownerTimer.unref();
+}
+
+process.on('SIGINT', () => stopServer('SIGINT'));
+process.on('SIGTERM', () => stopServer('SIGTERM'));

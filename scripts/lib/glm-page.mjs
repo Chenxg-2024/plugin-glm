@@ -1,0 +1,865 @@
+// chatglm.cn 页面适配层：模型选择、模式检查、对话、文件上传、回复等待
+import fs from 'node:fs';
+import path from 'node:path';
+import { ensureChatPage, evaluate, sendCommand, runCommandsFile, CDP_PORT, CHAT_URL, MODEL_NAME } from './cdp.mjs';
+import { resolveProfile } from './profile.mjs';
+import { URL_PARSE_SOURCE, parseChatUrl } from './agent-sessions.mjs';
+
+const DEEP_LABEL = '深度';
+
+function jsString(s) {
+  return JSON.stringify(String(s));
+}
+
+// 0.8.6：标题解析单点。兼容正式 `#0124 描述`、测试 `T-0124 描述`，
+// 以及旧 `【Done-#0124】描述` / 新 `Done-#0124 描述` / `Done-T-0124 描述`。
+// 所有从标题提取编号/状态的地方必须用这个函数，避免 Done 前缀破坏 bind/探测。
+export const TITLE_PARSE_SOURCE = `
+function parseSessionTitle(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  const m = s.match(/^(?:【Done-|Done-)?(?:(#|M-|A-)(\\d{4,5})|T-(\\d{4,5}))(?=\\s|$|】)】?\\s*([\\s\\S]*)$/);
+  const done = /^(?:【Done-|Done-)/.test(s) && !!m;
+  const code = m ? (m[1] ? (m[1] === '#' ? m[2] : m[1] + m[2]) : ('T-' + m[3])) : '';
+  return { done, code, body: m ? String(m[4] || '').trim() : s };
+}
+`;
+const parseSessionTitleFn = new Function(TITLE_PARSE_SOURCE + '\nreturn parseSessionTitle;')();
+export function parseSessionTitle(raw) { return parseSessionTitleFn(raw); }
+
+// 0.8.8：只提取“最终回答”。思考块在 .process-node--think 内；回答块是同一条 assistant 消息里
+// 不在思考容器内的 .markdown-body。两者共用 class，必须按 DOM 归属区分，不能按文本开头猜。
+export const ANSWER_EXTRACT_SOURCE = `
+function extractAnswerText(node) {
+  if (!node) return { text: '', thinking: '' };
+  const thinkingNode = node.querySelector('.process-node--think');
+  const thinking = thinkingNode ? String(thinkingNode.innerText || '').trim() : '';
+  const isThinking = (el) => !!(el.closest && el.closest('.process-node--think'));
+  const bodies = [...node.querySelectorAll('.markdown-body')].filter((m) => !isThinking(m));
+  let text = bodies.map((m) => String(m.innerText || '').trim()).filter(Boolean).join('\\n\\n');
+  if (!text) {
+    const main = node.querySelector('.assistant-message-item__main') || node;
+    const clone = main.cloneNode(true);
+    clone.querySelectorAll('.process-node--think').forEach((n) => n.remove());
+    text = String(clone.innerText || '').trim();
+  }
+  return { text, thinking };
+}
+`;
+
+function titleCode(code) {
+  const c = String(code || '0000');
+  return /^(?:T|A|M)-\d{4,5}$/.test(c) ? c : 'M-' + c;
+}
+
+export function buildDoneTitle(code, summary) {
+  const prefix = 'Done-' + titleCode(code) + ' ';
+  const clean = String(summary || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:【Done-|Done-)?(?:M|A|T)-\d{4,5}\s+/i, '')
+    .trim();
+  const body = [...clean].slice(0, 10).join('');
+  return prefix + body;
+}
+
+export async function pageStatus({ withBody = false, wsUrl = '' } = {}) {
+  if (!wsUrl) throw new Error('pageStatus 需要 wsUrl：只读探测，禁止隐式开页');
+  const page = { webSocketDebuggerUrl: wsUrl };
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    ${ANSWER_EXTRACT_SOURCE}
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const btn = document.querySelector('button.think-mode-button');
+    const modes = [...document.querySelectorAll('.mode-switch__item')].map(el => ({
+      text: (el.innerText || '').trim(),
+      active: String(el.className || '').includes('--active')
+    }));
+    const msgs = document.querySelectorAll('.assistant-message-item');
+    const lastAssistant = [...msgs].pop();
+    const extractedAnswer = extractAnswerText(lastAssistant);
+    const answerText = extractedAnswer.text;
+    const thinkingText = extractedAnswer.thinking;
+    const cards = [...document.querySelectorAll('.upload-card')].map(c => (c.innerText || '').trim());
+
+    const readyDeadline = Date.now() + 8000;
+    while (document.readyState !== 'complete' && Date.now() < readyDeadline) await sleep(200);
+    await sleep(900);
+    const visible = (el) => !!(el.offsetWidth || el.offsetHeight);
+    const textOf = (el) => ((el.innerText || '').replace(/\\s+/g, ' ').trim());
+    const loginTextRe = /^(登录|登录\\/注册|立即登录|注册)$/;
+    const loginButton = [...document.querySelectorAll('button, a')]
+      .some(el => visible(el) && loginTextRe.test(textOf(el)));
+    const loginDialog = [...document.querySelectorAll('.el-dialog, .el-overlay, [class*="login-dialog"]')]
+      .some(el => visible(el) && /登录|注册/.test(textOf(el).slice(0, 300)));
+    const userAvatar = [...document.querySelectorAll('img[class*="avatar"], [class*="user-avatar"], [class*="user-info"]')]
+      .some(el => visible(el));
+    const composer = [...document.querySelectorAll('textarea, [contenteditable="true"]')]
+      .some(el => visible(el));
+    let storageHints = [];
+    try {
+      storageHints = Object.keys(localStorage)
+        .filter(k => /user|token|session|auth/i.test(k))
+        .slice(0, 12);
+    } catch { storageHints = []; }
+    const selectedRow = document.querySelector('.sidebar-recent__row--selected');
+    const sessionTitle = selectedRow ? (selectedRow.getAttribute('aria-label') || (selectedRow.innerText || '').trim()) : '';
+    const sidebarEl = document.querySelector('.app-shell-sidebar-inline') || document.querySelector('[class*="sidebar"]');
+    const sidebarOpen = sidebarEl ? sidebarEl.getBoundingClientRect().width > 100 : false;
+    const conversationId = parseChatUrl(location.href).cid;
+    const loginEvidence = [
+      loginButton ? 'login-button' : '',
+      loginDialog ? 'login-dialog' : '',
+      userAvatar ? 'user-avatar' : '',
+      composer ? 'composer' : '',
+      storageHints.length ? ('storage:' + storageHints.join(',')) : ''
+    ].filter(Boolean).join(' ');
+    let loginState = 'unknown';
+    if (loginButton || loginDialog) loginState = 'out';
+    else if (userAvatar) loginState = 'in';
+    else if (composer && btn && visible(btn)) loginState = 'in';
+    const loggedIn = loginState === 'in';
+
+    return JSON.stringify({
+      title: document.title,
+      url: location.href,
+      modelButton: btn ? (btn.innerText || '').trim() : null,
+      modelDeep: btn ? /深度/.test(btn.innerText || '') : false,
+      model54: btn ? /GLM-5\\.4/.test(btn.innerText || '') : false,
+      modes,
+      loggedIn,
+      loginState,
+      loginButton,
+      loginDialog,
+      userAvatar,
+      composer,
+      storageHints,
+      loginEvidence,
+      loginHint: document.body.innerText.includes('登录/注册'),
+      conversationId,
+      sessionTitle,
+      sidebarOpen,
+      assistantCount: msgs.length,
+      pendingFiles: cards,
+      answerText,
+      thinkingText,
+      bodyText: ${withBody ? 'answerText.slice(0, 4000)' : 'null'}
+    });
+  })()`;
+  const raw = await evaluate(page.webSocketDebuggerUrl, expr, 30);
+  return JSON.parse(raw);
+}
+
+export async function listSidebarSessions(wsUrl) {
+  const expr = `(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    let sc = document.querySelector('.sidebar-recent');
+    while (sc && sc !== document.body && sc.scrollHeight <= sc.clientHeight + 10) sc = sc.parentElement;
+    if (sc === document.body) sc = null;
+    const seen = new Map();
+    const collect = () => {
+      for (const el of document.querySelectorAll('.sidebar-recent__row')) {
+        const title = el.getAttribute('aria-label') || (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (title) seen.set(title, { title, selected: String(el.className || '').includes('--selected') });
+      }
+    };
+    if (sc) { try { sc.scrollTop = 0; } catch (e) { /* ignore */ } await sleep(150); }
+    collect();
+    let last = -1;
+    for (let i = 0; i < 40 && sc; i++) {
+      const top = Number(sc.scrollTop) || 0;
+      const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      if (top >= max - 2) break;
+      sc.scrollTop = Math.min(max, top + Math.max(160, Math.floor(sc.clientHeight * 0.6)));
+      await sleep(280);
+      collect();
+      const now = Number(sc.scrollTop) || 0;
+      if (now === last) break;
+      last = now;
+    }
+    const all = [...seen.values()];
+    const sidebarEl = document.querySelector('.app-shell-sidebar-inline') || document.querySelector('[class*="sidebar"]');
+    return JSON.stringify({
+      sessions: all.slice(0, 300),
+      truncated: all.length > 300,
+      sidebarOpen: sidebarEl ? sidebarEl.getBoundingClientRect().width > 100 : false,
+    });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 40));
+}
+
+export async function bindSidebarSession(wsUrl, title) {
+  const target = jsString(title);
+  const expr = `(async () => {
+    ${TITLE_PARSE_SOURCE}
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const target = ${target};
+    const targetNorm = parseSessionTitle(target);
+    const findScroll = () => {
+      let sc = document.querySelector('.sidebar-recent');
+      while (sc && sc !== document.body && sc.scrollHeight <= sc.clientHeight + 10) sc = sc.parentElement;
+      return sc === document.body ? null : sc;
+    };
+    const readRows = () => [...document.querySelectorAll('.sidebar-recent__row')].map(el => {
+      const title = el.getAttribute('aria-label') || (el.innerText || '').replace(/\\s+/g, ' ').trim();
+      return { el, title, norm: parseSessionTitle(title) };
+    }).filter(r => r.title);
+    const classify = (r) => {
+      const exact = !!(targetNorm.code && r.norm.code === targetNorm.code && r.norm.body === targetNorm.body);
+      const loose = exact
+        || (targetNorm.code && r.norm.code === targetNorm.code && r.norm.body.includes(targetNorm.body))
+        || r.title.includes(target);
+      return { exact, loose };
+    };
+    const sc = findScroll();
+    if (sc) { try { sc.scrollTop = 0; } catch (e) { /* ignore */ } await sleep(280); }
+    const matches = new Map();
+    const collect = () => {
+      for (const r of readRows()) {
+        const m = classify(r);
+        if (!m.exact && !m.loose) continue;
+        const prev = matches.get(r.title);
+        if (!prev || (m.exact && !prev.exact)) matches.set(r.title, { title: r.title, exact: m.exact, loose: true });
+      }
+    };
+    collect();
+    let last = -1;
+    for (let i = 0; i < 40 && sc; i++) {
+      const top = Number(sc.scrollTop) || 0;
+      const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      if (top >= max - 2) break;
+      sc.scrollTop = Math.min(max, top + Math.max(160, Math.floor(sc.clientHeight * 0.6)));
+      await sleep(280);
+      collect();
+      const now = Number(sc.scrollTop) || 0;
+      if (now === last) break;
+      last = now;
+    }
+    const exact = [...matches.values()].filter(x => x.exact);
+    const pool = exact.length ? exact : [...matches.values()].filter(x => x.loose);
+    const uniq = [...new Map(pool.map(x => [x.title, x])).values()];
+    if (!uniq.length) return JSON.stringify({ ok: false, error: 'not-found', scanned: matches.size });
+    if (uniq.length > 1) return JSON.stringify({ ok: false, error: 'ambiguous', candidates: uniq.map(x => x.title).slice(0, 10) });
+    const want = uniq[0].title;
+    if (sc) { try { sc.scrollTop = 0; } catch (e) { /* ignore */ } await sleep(280); }
+    for (let i = 0; i < 45; i++) {
+      const row = readRows().find(r => r.title === want);
+      if (row) {
+        row.el.click();
+        await sleep(1800);
+        const selected = document.querySelector('.sidebar-recent__row--selected');
+        return JSON.stringify({
+          ok: true,
+          url: location.href,
+          title: selected ? (selected.getAttribute('aria-label') || '') : '',
+          scanned: matches.size,
+        });
+      }
+      if (!sc) break;
+      const top = Number(sc.scrollTop) || 0;
+      const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      if (top >= max - 2) break;
+      sc.scrollTop = Math.min(max, top + Math.max(160, Math.floor(sc.clientHeight * 0.6)));
+      await sleep(280);
+    }
+    return JSON.stringify({ ok: false, error: 'not-found-after-scroll', title: want });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 45));
+}
+
+export async function renameSession(wsUrl, newTitle, expectedCid = '') {
+  const target = jsString(String(newTitle).slice(0, 30));
+  const expected = jsString(expectedCid || '');
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    const expected = ${expected};
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const newTitle = ${target};
+    const originalUrl = location.href;
+    const init = parseChatUrl(originalUrl);
+    if (!expected && (!init.blank || document.querySelectorAll('.user-message-item').length > 0)) {
+      return JSON.stringify({ ok: false, error: 'not-blank', url: originalUrl });
+    }
+
+    let idx = -1;
+    if (expected) {
+      const rows = [...document.querySelectorAll('.sidebar-recent__row')];
+      const n = Math.min(rows.length, 60);
+      for (let i = 0; i < n; i++) {
+        const rr = document.querySelectorAll('.sidebar-recent__row')[i];
+        if (!rr) continue;
+        rr.click();
+        await sleep(600);
+        if (parseChatUrl(location.href).cid === expected) { idx = i; break; }
+      }
+      if (idx < 0) {
+        try { location.href = originalUrl; } catch (e) { /* ignore */ }
+        await sleep(900);
+        return JSON.stringify({ ok: false, error: 'cid-not-found', url: location.href });
+      }
+      const hit = document.querySelectorAll('.sidebar-recent__row')[idx];
+      if (hit) { hit.click(); await sleep(400); }
+    }
+
+    if (!expected) {
+      const onlySelected = document.querySelector('.sidebar-recent__row--selected');
+      if (!onlySelected) return JSON.stringify({ ok: false, error: 'no-selected-session', url: location.href });
+    }
+    const selected = document.querySelector('.sidebar-recent__row--selected')
+      || [...document.querySelectorAll('.sidebar-recent__row')][idx >= 0 ? idx : 0];
+    if (!selected) return JSON.stringify({ ok: false, error: 'no-session-row' });
+    const before = selected.getAttribute('aria-label') || '';
+    selected.click();
+    await sleep(350);
+    const selNow = document.querySelector('.sidebar-recent__row--selected') || selected;
+    const trigger = selNow.querySelector('.conversation-action-trigger')
+      || selNow.parentElement?.querySelector('.conversation-action-trigger');
+    if (!trigger) return JSON.stringify({ ok: false, error: 'no-action-trigger' });
+    trigger.click();
+    await sleep(650);
+    if (expected && parseChatUrl(location.href).cid !== expected) {
+      return JSON.stringify({ ok: false, error: 'selection-lost-before-rename', url: location.href });
+    }
+    const item = [...document.querySelectorAll('.conversation-action-popover__item')]
+      .find(el => /重命名/.test(el.innerText || ''));
+    if (!item) return JSON.stringify({ ok: false, error: 'no-rename-item' });
+    item.click();
+    window.__glmRenameOwned = true;
+    await sleep(750);
+    const ta = document.querySelector('.conversation-rename__textarea');
+    if (!ta) return JSON.stringify({ ok: false, error: 'no-rename-input' });
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, newTitle);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(350);
+    if (expected && parseChatUrl(location.href).cid !== expected) {
+      const cancel = [...document.querySelectorAll('button')].find(b => /取消/.test((b.innerText || '').trim()));
+      if (cancel) cancel.click();
+      return JSON.stringify({ ok: false, error: 'selection-lost-before-confirm', url: location.href });
+    }
+    const confirm = [...document.querySelectorAll('button')]
+      .find(b => (b.innerText || '').trim() === '确定' && !b.disabled);
+    if (!confirm) {
+      const curSel = document.querySelector('.sidebar-recent__row--selected');
+      const curTitle = curSel ? String(curSel.getAttribute('aria-label') || curSel.innerText || '').trim() : '';
+      if (curTitle === newTitle) {
+        const cancel = [...document.querySelectorAll('button')].find(b => /取消/.test((b.innerText || '').trim()) && (b.offsetWidth || b.offsetHeight));
+        if (cancel) cancel.click();
+        await sleep(200);
+        window.__glmRenameOwned = false;
+        return JSON.stringify({ ok: true, sameTitle: true, title: newTitle, before, cid: parseChatUrl(location.href).cid, url: location.href });
+      }
+      return JSON.stringify({ ok: false, error: 'no-confirm', currentTitle: curTitle });
+    }
+    confirm.click();
+    // 保存后必须确认弹窗消失；残留弹窗会遮挡输入区，严禁继续。
+    const renameVisible = () => {
+      const el = document.querySelector('.conversation-rename__textarea');
+      return !!(el && (el.offsetWidth || el.offsetHeight));
+    };
+    let modalGone = false;
+    for (let i = 0; i < 8; i++) {
+      await sleep(300);
+      if (!renameVisible()) { modalGone = true; break; }
+    }
+    if (!modalGone) {
+      // 保存可能已生效但弹窗延迟关闭：先回读侧栏标题，命中则按成功处理。
+      const titlesNow = [...document.querySelectorAll('.sidebar-recent__row')]
+        .map(el => (el.getAttribute('aria-label') || el.innerText || '').trim());
+      if (titlesNow.includes(newTitle)) {
+        modalGone = true;
+      }
+    }
+    if (!modalGone) {
+      const cancel = [...document.querySelectorAll('button')].find(b => /取消/.test((b.innerText || '').trim()) && (b.offsetWidth || b.offsetHeight));
+      if (cancel) cancel.click();
+      await sleep(300);
+      if (renameVisible()) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await sleep(200);
+      }
+      window.__glmRenameOwned = false;
+      if (renameVisible()) {
+        return JSON.stringify({ ok: false, error: 'rename-modal-stuck', url: location.href });
+      }
+    }
+    window.__glmRenameOwned = renameVisible();
+
+    // 改名后必须按新标题找回并点击该会话，确认它真的被选中。
+    let targetRow = null;
+    for (let i = 0; i < 6; i++) {
+      targetRow = [...document.querySelectorAll('.sidebar-recent__row')]
+        .find(el => ((el.getAttribute('aria-label') || el.innerText || '').trim()) === newTitle);
+      if (targetRow) break;
+      await sleep(400);
+    }
+    if (!targetRow) return JSON.stringify({ ok: false, error: 'title-not-visible', url: location.href });
+    targetRow.click();
+    await sleep(800);
+
+    const afterRow = document.querySelector('.sidebar-recent__row--selected') || targetRow;
+    const afterTitle = (afterRow.getAttribute('aria-label') || (afterRow.innerText || '').trim() || '').trim();
+    const after = parseChatUrl(location.href);
+    if (afterTitle !== newTitle) {
+      return JSON.stringify({ ok: false, error: 'selection-mismatch', title: afterTitle, url: location.href });
+    }
+    if (expected && after.cid !== expected) {
+      return JSON.stringify({ ok: false, error: 'selection-lost', url: location.href, expected });
+    }
+    if (!expected && after.kind !== 'blank' && after.kind !== 'chat') {
+      return JSON.stringify({ ok: false, error: 'not-chatglm-after', url: location.href });
+    }
+    return JSON.stringify({
+      ok: true,
+      before: before || '',
+      title: afterTitle,
+      url: location.href,
+      cid: after.cid,
+    });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 45));
+}
+
+export async function deleteSessionByCid(wsUrl, cid) {
+  const target = jsString(String(cid || ''));
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    const cid = ${target};
+    if (!cid) return JSON.stringify({ ok: false, error: 'no-cid' });
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const rows = [...document.querySelectorAll('.sidebar-recent__row')];
+    let hit = null;
+    for (let i = 0; i < Math.min(rows.length, 60); i++) {
+      const rr = document.querySelectorAll('.sidebar-recent__row')[i];
+      if (!rr) continue;
+      rr.click();
+      for (let k = 0; k < 5; k++) {
+        await sleep(400);
+        if (parseChatUrl(location.href).cid === cid) { hit = rr; break; }
+      }
+      if (hit) break;
+    }
+    if (!hit) return JSON.stringify({ ok: false, error: 'cid-not-found' });
+    const trigger = hit.querySelector('.conversation-action-trigger')
+      || hit.parentElement?.querySelector('.conversation-action-trigger');
+    if (!trigger) return JSON.stringify({ ok: false, error: 'no-action-trigger' });
+    trigger.click();
+    await sleep(650);
+    const item = [...document.querySelectorAll('.conversation-action-popover__item')]
+      .find(el => /删除/.test(el.innerText || ''));
+    if (!item) return JSON.stringify({ ok: false, error: 'no-delete-item' });
+    item.click();
+    await sleep(650);
+    const confirm = document.querySelector('.confirm-action__button--danger')
+      || [...document.querySelectorAll('.confirm-action__footer button')]
+        .find(b => /删除/.test((b.innerText || '').trim()) && !b.disabled);
+    if (!confirm) return JSON.stringify({ ok: false, error: 'no-confirm-delete' });
+    confirm.click();
+    await sleep(1200);
+    return JSON.stringify({ ok: true, url: location.href });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 45));
+}
+
+export async function ensureLoggedIn(wsUrl) {
+  const state = await pageStatus({ wsUrl });
+  const profileDir = resolveProfile().profileDir;
+  if (state.loginState === 'in') return state;
+  if (state.loginState === 'out') {
+    throw new Error(
+      '未登录 chatglm.cn（profile: ' + profileDir + '）：请先在 Chrome 窗口中登录后再调用（登录态保存在当前浏览器配置目录）。'
+    );
+  }
+  throw new Error(
+    '无法确认登录态（profile: ' + profileDir + '）：页面可能仍在加载或结构已变化；请打开 start.bat -visible 查看状态页与登录证据后重试。'
+  );
+}
+
+export async function ensureChatMode(wsUrl) {
+  const expr = `(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    let items = [...document.querySelectorAll('.mode-switch__item')];
+    if (!items.length) return JSON.stringify({ changed: false, reason: 'no-mode-switch' });
+    const chat = items.find(el => (el.innerText || '').trim() === '对话');
+    if (!chat) return JSON.stringify({ changed: false, reason: 'no-chat-mode' });
+    if (!String(chat.className || '').includes('--active')) {
+      chat.click();
+      await sleep(900);
+    }
+    items = [...document.querySelectorAll('.mode-switch__item')];
+    const now = items.find(el => (el.innerText || '').trim() === '对话');
+    return JSON.stringify({
+      changed: true,
+      active: now ? String(now.className || '').includes('--active') : false,
+    });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 20));
+}
+
+export async function ensureDeepModel(wsUrl) {
+  const read = `(() => {
+    const btn = document.querySelector('button.think-mode-button');
+    return JSON.stringify({ text: btn ? (btn.innerText || '').trim() : null });
+  })()`;
+  let state = JSON.parse(await evaluate(wsUrl, read, 20));
+  if (state.text && /GLM-5\.4/.test(state.text) && /深度/.test(state.text)) {
+    return { ok: true, text: state.text, changed: false };
+  }
+
+  const pick = `(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const btn = document.querySelector('button.think-mode-button');
+    if (!btn) return JSON.stringify({ ok: false, error: 'no-model-button' });
+    const menuOpen = () => [...document.querySelectorAll('.sender-think-menu__row')].some(r => r.offsetWidth || r.offsetHeight);
+    if (!menuOpen()) { btn.click(); await sleep(700); }
+    const rows = [...document.querySelectorAll('.sender-think-menu__row')];
+    const m54 = rows.find(r => /GLM-5\.4/.test(r.innerText || ''));
+    if (!m54) return JSON.stringify({ ok: false, error: 'no-glm54-row' });
+    m54.click();
+    await sleep(500);
+    if (!menuOpen()) { btn.click(); await sleep(700); }
+    const simple = [...document.querySelectorAll('.sender-think-menu__row')].find(r => /思考强度/.test(r.innerText || ''));
+    if (!simple) return JSON.stringify({ ok: false, error: 'no-strength-row' });
+    simple.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+    simple.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    await sleep(900);
+    const deep = [...document.querySelectorAll('.sender-think-sub-menu__row')].find(r => /深度/.test(r.innerText || ''));
+    if (!deep) return JSON.stringify({ ok: false, error: 'no-deep-row' });
+    deep.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    deep.click();
+    await sleep(800);
+    return JSON.stringify({ ok: true, text: (btn.innerText || '').trim() });
+  })()`;
+  const picked = JSON.parse(await evaluate(wsUrl, pick, 30));
+  if (!picked.ok) throw new Error('切换 GLM-5.4 深度失败：' + (picked.error || '未知原因'));
+  return { ok: true, text: picked.text, changed: true };
+}
+
+export async function newChat(wsUrl) {
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const beforeUrl = location.href;
+    const before = parseChatUrl(beforeUrl);
+    const beforeUserCount = document.querySelectorAll('.user-message-item').length;
+    const btn = [...document.querySelectorAll('button')].find(b =>
+      b.getAttribute('aria-label') === '新对话' && (b.offsetWidth || b.offsetHeight)
+    );
+    if (btn) btn.click();
+    await sleep(1600);
+    const afterUrl = location.href;
+    const after = parseChatUrl(afterUrl);
+    return JSON.stringify({
+      clicked: !!btn,
+      beforeUrl, afterUrl,
+      beforeCid: before.cid, afterCid: after.cid,
+      beforeWasBlank: before.blank, afterWasBlank: after.blank,
+      beforeUserCount,
+      afterUserCount: document.querySelectorAll('.user-message-item').length
+    });
+  })()`;
+  const r = JSON.parse(await evaluate(wsUrl, expr, 25));
+  await ensureChatMode(wsUrl);
+  return r;
+}
+
+export async function ensureConversation(wsUrl, expectedCid = '') {
+  // 只校验，不发送任何预热消息；空白页由首条真实内容创建会话。
+  const state = await pageStatus({ wsUrl });
+  const parsed = parseChatUrl(state.url);
+  if (expectedCid) {
+    if (parsed.cid !== expectedCid) {
+      throw new Error('页面会话已漂移：记录为 ' + expectedCid + '，当前为 ' + (parsed.cid || '空白/首页'));
+    }
+    return { created: false, url: state.url };
+  }
+  if (!parsed.blank) throw new Error('页面不是空白新会话：' + state.url);
+  return { created: false, url: state.url, blank: true };
+}
+
+export async function startPrompt(wsUrl, prompt, expectedCid = '') {
+  const expected = jsString(expectedCid || '');
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    const expected = ${expected};
+    const cur = parseChatUrl(location.href);
+    if (expected && cur.cid !== expected) {
+      return JSON.stringify({ ok: false, error: 'conversation-drift', url: location.href, currentCid: cur.cid });
+    }
+    if (!expected && (cur.blank === false || document.querySelectorAll('.user-message-item').length > 0)) {
+      return JSON.stringify({ ok: false, error: 'not-blank', url: location.href, currentCid: cur.cid });
+    }
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    // 改名弹窗未关闭时严禁发送：残留弹窗会遮挡输入区，造成“看不见还能输入”。
+    const renameEl = () => {
+      const el = document.querySelector('.conversation-rename__textarea');
+      return (el && (el.offsetWidth || el.offsetHeight)) ? el : null;
+    };
+    if (renameEl()) {
+      // 给淡出中的弹窗一点时间；消失则继续，仍在才判定归属。
+      await sleep(1200);
+    }
+    if (renameEl()) {
+      if (!window.__glmRenameOwned) {
+        return JSON.stringify({ ok: false, error: 'rename-modal-open-user', url: location.href });
+      }
+      const clickText = (re) => [...document.querySelectorAll('button, [role="button"]')]
+        .find(b => re.test((b.innerText || b.getAttribute('aria-label') || '').trim()) && (b.offsetWidth || b.offsetHeight));
+      const cancel = clickText(/^(取消|关闭)$/);
+      if (cancel) cancel.click();
+      await sleep(400);
+      if (renameEl()) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await sleep(400);
+      }
+      if (renameEl()) {
+        const close = document.querySelector('.el-dialog__headerbtn, .conversation-rename__close, [aria-label="关闭"]');
+        if (close) close.click();
+        await sleep(500);
+      }
+      if (renameEl()) {
+        // 插件自己打开的残留弹窗：最后兜底移除遮罩，避免永久遮挡输入区。
+        const el = renameEl();
+        const overlay = el && el.closest('.el-overlay, .el-dialog__wrapper, [role="dialog"]');
+        if (overlay) overlay.remove(); else if (el) el.remove();
+        await sleep(300);
+      }
+      window.__glmRenameOwned = false;
+      if (renameEl()) {
+        return JSON.stringify({ ok: false, error: 'rename-modal-open', url: location.href });
+      }
+    }
+    const ta = document.querySelector('textarea.el-textarea__inner');
+    if (!ta) return JSON.stringify({ ok: false, error: 'no-input' });
+    const beforeUsers = document.querySelectorAll('.user-message-item').length;
+    const beforeAnswers = document.querySelectorAll('.assistant-message-item').length;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, ${jsString(prompt)});
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(700);
+    const send = document.querySelector('button.send-button');
+    if (!send || send.disabled) return JSON.stringify({ ok: false, error: 'send-unavailable', beforeUsers, beforeAnswers });
+    send.click();
+    let sent = false;
+    for (let i = 0; i < 10; i++) {
+      await sleep(500);
+      if (document.querySelectorAll('.user-message-item').length > beforeUsers) { sent = true; break; }
+    }
+    if (!sent) {
+      const send2 = document.querySelector('button.send-button');
+      // 发送按钮已 disabled 或输入框已清空：消息很可能已发出，只是渲染慢，绝不再点一次。
+      const likelySent = (send2 && send2.disabled) || !String(ta.value || '').trim();
+      if (!likelySent && send2 && !send2.disabled) send2.click();
+      for (let i = 0; i < 20; i++) {
+        await sleep(500);
+        if (document.querySelectorAll('.user-message-item').length > beforeUsers) { sent = true; break; }
+      }
+    }
+    const dialog = [...document.querySelectorAll('.el-dialog, .el-overlay')]
+      .some(el => (el.offsetWidth || el.offsetHeight) && /登录|注册/.test((el.innerText || '').slice(0, 300)));
+    if (!sent) {
+      return JSON.stringify({ ok: false, error: 'send-lost', url: location.href, beforeUsers, beforeAnswers });
+    }
+    return JSON.stringify({
+      ok: !dialog,
+      error: dialog ? 'login-required' : '',
+      url: location.href,
+      beforeUsers,
+      beforeAnswers,
+      phase: 'sent',
+    });
+  })()`;
+  return JSON.parse(await evaluate(wsUrl, expr, 45));
+}
+
+// 生成中判定唯一来源：发送按钮带 stop class 时为生成中（真实 DOM 取证：output/page-generating-dom.json）。
+// waitForReply 与 pageAnswerState 必须共用此表达式，禁止各自内联。
+export const DETECT_GENERATING_JS = "!!(document.querySelector('button.send-button') && /send-button--stop/.test(String(document.querySelector('button.send-button').className || '')))";
+
+export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expectedCid = '') {
+  const timeoutMs = Math.max(30, timeoutSec) * 1000;
+  const beforeUsers = Number(baseline.beforeUsers) || 0;
+  const beforeAnswers = Number(baseline.beforeAnswers) || 0;
+  const expected = jsString(String(expectedCid || ''));
+  const expr = `(async () => {
+    ${URL_PARSE_SOURCE}
+    ${ANSWER_EXTRACT_SOURCE}
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const beforeUsers = ${beforeUsers};
+    const beforeAnswers = ${beforeAnswers};
+    const expectedCid = ${expected};
+    let adoptedCid = expectedCid;
+    const started = Date.now();
+    let last = '';
+    let stableAt = 0;
+    while (Date.now() - started < ${timeoutMs}) {
+      if (typeof parseChatUrl === 'function') {
+        const cidNow = parseChatUrl(location.href).cid;
+        if (expectedCid) {
+          if (cidNow !== expectedCid) return JSON.stringify({ ok: false, error: 'conversation-drift-during-wait', url: location.href, currentCid: cidNow });
+        } else if (adoptedCid) {
+          if (cidNow !== adoptedCid) return JSON.stringify({ ok: false, error: 'conversation-drift-during-wait', url: location.href, currentCid: cidNow });
+        } else if (cidNow) {
+          adoptedCid = cidNow;
+        }
+      }
+      const dialog = [...document.querySelectorAll('.el-dialog, .el-overlay')]
+        .some(el => (el.offsetWidth || el.offsetHeight) && /登录|注册/.test((el.innerText || '').slice(0, 300)));
+      if (dialog) return JSON.stringify({ ok: false, error: 'login-required', adoptedCid });
+      const users = document.querySelectorAll('.user-message-item').length;
+      const answers = [...document.querySelectorAll('.assistant-message-item')];
+      const node = answers[answers.length - 1];
+      const extracted = extractAnswerText(node);
+      const text = extracted.text;
+      const isPlaceholder = /^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(text);
+      const buttonPresent = !!document.querySelector('button.send-button');
+      const generating = ${DETECT_GENERATING_JS};
+      const stopped = !!(node && [...node.querySelectorAll('button')].some(b => /重新回答/.test(String(b.innerText || ''))));
+      if (users > beforeUsers && answers.length > beforeAnswers && stopped) {
+        return JSON.stringify({ ok: false, error: 'answer-stopped', text, phase: 'stopped', adoptedCid });
+      }
+      if (buttonPresent && !generating && users > beforeUsers && answers.length > beforeAnswers && text && !isPlaceholder) {
+        if (text === last) {
+          if (Date.now() - stableAt > 3500) {
+            return JSON.stringify({ ok: true, text, elapsedSec: Math.round((Date.now() - started) / 1000), adoptedCid });
+          }
+        } else {
+          last = text;
+          stableAt = Date.now();
+        }
+      }
+      await sleep(900);
+    }
+    const usersNow = document.querySelectorAll('.user-message-item').length;
+    const answersNow = document.querySelectorAll('.assistant-message-item').length;
+    const phase = usersNow <= beforeUsers ? 'send-lost' : (answersNow <= beforeAnswers ? 'sent-no-reply' : 'generating');
+    try { const stopBtn = document.querySelector('button.send-button.send-button--stop'); if (stopBtn) stopBtn.click(); } catch { /* ignore */ }
+    return JSON.stringify({ ok: false, error: 'reply-timeout', text: last, adoptedCid, phase });
+  })()`;
+  const wait = JSON.parse(await evaluate(wsUrl, expr, Math.max(60, timeoutSec) + 30));
+  if (!wait.ok) {
+    if (wait.error === 'login-required') throw new Error('登录已失效：请在 Chrome 中重新登录 chatglm.cn 后再调用。');
+    if (wait.error === 'conversation-drift-during-wait') {
+      throw new Error('等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。');
+    }
+    if (wait.error === 'answer-stopped') {
+      throw new Error('回复已停止（阶段 stopped），不交付半截答案；请重试或人工确认会话。');
+    }
+    throw new Error('等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）');
+  }
+  return wait;
+}
+
+export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = '') {
+  const started = await startPrompt(wsUrl, prompt, expectedCid);
+  if (!started.ok) {
+    if (started.error === 'login-required') throw new Error('登录已失效：请在 Chrome 中重新登录 chatglm.cn 后再调用。');
+    if (started.error === 'conversation-drift') throw new Error('页面会话已漂移，已拒绝发送：' + (started.currentCid || '空白/首页'));
+    if (started.error === 'not-blank') throw new Error('页面不是空白新会话，已拒绝发送');
+    throw new Error('发送失败：' + (started.error || '未知原因'));
+  }
+  const reply = await waitForReply(wsUrl, started, timeoutSec, expectedCid);
+  return { ...reply, startedUrl: started.url, beforeUsers: started.beforeUsers, beforeAnswers: started.beforeAnswers };
+}
+
+export async function uploadFiles(wsUrl, files) {
+  const abs = files.map((f) => path.resolve(f));
+  for (const f of abs) {
+    if (!fs.existsSync(f)) throw new Error('文件不存在：' + f);
+    const st = fs.statSync(f);
+    if (!st.isFile()) throw new Error('不是文件：' + f);
+    if (st.size > 20 * 1024 * 1024) throw new Error('文件超过 20MB：' + f);
+  }
+
+  return uploadFilesViaSequence(wsUrl, abs);
+}
+
+// 通过 PowerShell 命令序列完成上传（同一会话内 getDocument → querySelector → setFileInputFiles）
+// 0.8.7：上传失败不是偶发噪声——先点“重试”，整轮仍失败则重新投递文件，最后才报错。
+async function clearFailedUploads(wsUrl) {
+  try {
+    await evaluate(wsUrl, `(() => {
+      const cards = [...document.querySelectorAll('.upload-card')];
+      for (const c of cards) {
+        if (!/上传失败/.test(c.innerText || '')) continue;
+        const del = [...c.querySelectorAll('button, span, div, svg')]
+          .find(el => /删除|close|remove|trash/i.test(String(el.getAttribute && el.getAttribute('aria-label') || '') + ' ' + String(el.className || '')));
+        if (del && typeof del.click === 'function') del.click();
+      }
+      const input = document.querySelector('input.file-input');
+      if (input) { try { input.value = ''; } catch { /* ignore */ } }
+      return 'ok';
+    })()`, 10);
+  } catch { /* 清理失败不阻断主错误 */ }
+}
+
+export async function uploadFilesViaSequence(wsUrl, absFiles) {
+  for (const f of absFiles) {
+    if (!fs.existsSync(f)) throw new Error('文件不存在：' + f);
+    const st = fs.statSync(f);
+    if (!st.isFile()) throw new Error('不是文件：' + f);
+    if (st.size > 20 * 1024 * 1024) throw new Error('文件超过 20MB：' + f);
+  }
+  const waitCard = `(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const readCards = () => [...document.querySelectorAll('.upload-card')]
+      .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())
+      .filter(Boolean);
+    let retried = 0;
+    for (let i = 0; i < 100; i++) {
+      const cards = readCards();
+      if (!cards.length) { await sleep(500); continue; }
+      const failed = cards.find(t => /上传失败/.test(t));
+      if (failed) {
+        if (retried >= 1) return JSON.stringify({ ok: false, error: 'upload-failed', cards });
+        const cardEl = [...document.querySelectorAll('.upload-card')]
+          .find(c => /上传失败/.test(c.innerText || ''));
+        let btn = null;
+        if (cardEl) {
+          btn = [...cardEl.querySelectorAll('button, a, span, div')]
+            .find(el => /^重试$/.test((el.innerText || '').trim()) && (el.offsetWidth || el.offsetHeight));
+        }
+        if (!btn) return JSON.stringify({ ok: false, error: 'upload-failed-no-retry', cards });
+        btn.click();
+        retried++;
+        await sleep(2000);
+        continue;
+      }
+      if (cards.some(t => /上传中|上传\\s*\\d+\\s*%/.test(t))) { await sleep(500); continue; }
+      return JSON.stringify({ ok: true, cards });
+    }
+    return JSON.stringify({ ok: false, error: 'upload-timeout', cards: readCards() });
+  })()`;
+
+  let last = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await new Promise((r) => setTimeout(r, attempt === 0 ? 1200 : 2000));
+    await clearFailedUploads(wsUrl);
+    const commands = [
+      { method: 'DOM.getDocument', params: { depth: 0 } },
+      { method: 'DOM.querySelector', params: { nodeId: '${prev.result.root.nodeId}', selector: 'input.file-input' } },
+      { method: 'DOM.setFileInputFiles', params: { files: absFiles, nodeId: '${prev.result.nodeId}' } },
+    ];
+    const out = await runCommandsFile(wsUrl, commands, 30);
+    const q = out[1];
+    const set = out[2];
+    if (q && q.error) throw new Error('找不到文件输入框：' + JSON.stringify(q.error));
+    if (set && set.error) throw new Error('投递文件失败：' + JSON.stringify(set.error));
+    const card = JSON.parse(await evaluate(wsUrl, waitCard, 75));
+    if (card.ok) return card.cards;
+    last = card;
+  }
+  await clearFailedUploads(wsUrl);
+  throw new Error('附件上传失败：' + ((last && last.error) || 'unknown') + ' ' + JSON.stringify((last && last.cards) || []));
+}
+
+export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, beforeSend, expectedCid = '') {
+  if (typeof beforeSend !== 'function') {
+    throw new Error('uploadAndAsk 缺少发送前校验（beforeSend 必传）');
+  }
+  const before = await pageStatus({ wsUrl });
+  if (!before.modelDeep) await ensureDeepModel(wsUrl);
+  const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)));
+  await beforeSend();
+  const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid);
+  return { text: reply.text, cards, elapsedSec: reply.elapsedSec, startedUrl: reply.startedUrl || '', adoptedCid: reply.adoptedCid || '' };
+}

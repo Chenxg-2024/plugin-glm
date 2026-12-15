@@ -1,0 +1,114 @@
+# plugin-glm
+
+A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
+
+Current version: `0.8.10-fixed-v5` · [中文](README.md)
+
+> Unofficial open-source project. Not affiliated with Zhipu AI, GLM or chatglm.cn. Use must comply with chatglm.cn's terms of service.
+
+## Features
+
+- 9 MCP tools: `glm_status`, `glm_wait`, `glm_ask`, `glm_review`, `glm_new_chat`, `glm_sessions`, `glm_bind_session`, `glm_mark_done`, `glm_self_review`
+- One local service: MCP `http://127.0.0.1:9030/mcp`
+- Dedicated Chrome instance: CDP 9024, reusing your signed-in chatglm.cn session
+- Session reuse: per-agent sessions for `glm_ask`; fixed project/version sessions for `glm_review` and `glm_self_review`
+- File review: uploads local files as attachments into your signed-in chatglm.cn conversation; nothing is sent to any additional server
+- Runs locally; does not store your account password
+
+## Requirements
+
+- Windows 10/11
+- Node.js 18+
+- Chrome (user-level installation is fine)
+- A chatglm.cn account you can sign in to
+- PowerShell 5.1+ or PowerShell 7
+
+## Install
+
+```bat
+git clone <repository-url> plugin-glm
+cd plugin-glm
+install.bat
+```
+
+Or:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer creates `config.json` from `config.example.json` (if missing) and guides you through sign-in / MCP configuration.
+
+## Start
+
+```bat
+scripts\start.bat -visible    :: first-time sign-in / page status
+scripts\start.bat -mcp-bg     :: start the MCP service in background
+scripts\start.bat -hidden     :: start hidden host
+scripts\start.bat -stop       :: stop service and reclaim tabs as implemented
+```
+
+MCP endpoint: `http://127.0.0.1:9030/mcp`
+
+## Chrome Profile
+
+- Default for new installations: `%USERPROFILE%\chrome-profile`
+- Persist a custom profile:
+
+```bat
+scripts\start.bat -profile "<profile-dir>"
+```
+
+- Later starts use the saved profile; only internal `--cli` / `-ProfileOverride` are temporary overrides.
+- Do not commit `config.json`, `output/` or your Chrome profile.
+
+## MCP client example
+
+```json
+{
+  "mcpServers": {
+    "plugin-glm": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9030/mcp"
+    }
+  }
+}
+```
+
+`install.bat` can write the OpenCode MCP configuration; other clients should use their own MCP config format.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `glm_status` | Login / model / session status |
+| `glm_ask` | Text question / second opinion |
+| `glm_review` | Upload files and review per `instruction` |
+| `glm_self_review` | Plugin self-review (fixed isolated session) |
+| `glm_new_chat` | Explicitly start a new topic |
+| `glm_sessions` | List session bindings |
+| `glm_bind_session` | Bind an existing session |
+| `glm_mark_done` | Mark a session Done |
+| `glm_wait` | Wait for an async task |
+
+See [docs/USAGE.en.md](docs/USAGE.en.md) for details.
+
+## Tests
+
+```bat
+npm test
+```
+
+## Security & Privacy
+
+- The tool operates chatglm.cn through your locally signed-in Chrome; file content is uploaded only to that conversation.
+- Never commit `config.json`, `output/`, your Chrome profile, passwords or access tokens.
+- Make sure your organization/scenario allows sending the relevant content to chatglm.cn.
+
+## Disclaimer
+
+This is an unofficial open-source project and is not affiliated with Zhipu AI, GLM or chatglm.cn. Web automation may break when the site changes. Use at your own risk and comply with chatglm.cn's terms of service.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

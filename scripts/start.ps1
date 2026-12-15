@@ -1,0 +1,673 @@
+param(
+    [ValidateSet('visible', 'hidden')][string]$Mode = 'visible',
+    [ValidateSet('auto', 'builtin', 'external')][string]$Launcher = 'auto',
+    [switch]$Mcp,
+    [switch]$Heal,
+    [switch]$Ps,
+    [switch]$Version,
+    [switch]$MenuMode,
+    [switch]$ProfileMenu,
+    [string]$ProfileSet = '',
+    [switch]$ProfileDefault,
+    [switch]$ProfileStatus,
+    [string]$ProfileOverride = '',
+    [switch]$McpBg,
+    [switch]$NoMcp,
+    [switch]$StatusLine,
+    [switch]$Takeover,
+    [int]$WaitSec = 40
+)
+
+$ErrorActionPreference = 'Stop'
+$Here = $PSScriptRoot
+$Root = Split-Path -Parent $Here
+. (Join-Path $Here 'lib\profile-default.ps1')
+$Node = (Get-Command node -ErrorAction Stop).Source
+$ProfileCli = Join-Path $Here 'profile.mjs'
+
+function Resolve-ProfileInfo([bool]$Ensure) {
+    $profileArgs = @()
+    if ($Ensure) { $profileArgs = @('--ensure', '--json') } else { $profileArgs = @('--status') }
+    if ($ProfileOverride) { $profileArgs += @('--cli', $ProfileOverride) }
+    $raw = & $Node $ProfileCli @profileArgs
+    if ($LASTEXITCODE -ne 0) { throw 'profile 解析失败，请检查 output/profile.json' }
+    return ($raw | ConvertFrom-Json)
+}
+
+function Get-NextProfileSuggestion {
+    $base = Get-DefaultChromeProfileDir
+    $i = 2
+    while (Test-Path -LiteralPath ($base + '-' + $i)) { $i++ }
+    return $base + '-' + $i
+}
+
+function Invoke-ProfileMenu {
+    $cur = Resolve-ProfileInfo $false
+    Write-Host ('当前 profile: ' + $cur.profileDir + '  (source=' + $cur.source + ')')
+    Write-Host ('  [1] 使用默认 profile (' + (Get-DefaultChromeProfileDir) + ')')
+    Write-Host '  [2] 新建或指定 profile'
+    Write-Host '  [3] 恢复默认'
+    Write-Host '  [0] 取消'
+    $sel = Read-Host '请选择'
+    switch ($sel) {
+        '1' {
+            $out = & $Node $ProfileCli '--default'
+            if ($LASTEXITCODE -ne 0) { throw '设置默认 profile 失败' }
+            Write-Host ('已设置: ' + (($out | ConvertFrom-Json).profileDir))
+        }
+        '2' {
+            $suggest = Get-NextProfileSuggestion
+            $answer = Read-Host ('路径 [' + $suggest + ']')
+            $target = if ([string]::IsNullOrWhiteSpace($answer)) { $suggest } else { $answer.Trim() }
+            if (-not [System.IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path (Get-Location).Path $target
+            }
+            $out = & $Node $ProfileCli '--set' $target
+            if ($LASTEXITCODE -ne 0) { throw '设置 profile 失败' }
+            $saved = $out | ConvertFrom-Json
+            Write-Host ('已保存: ' + $saved.profileDir)
+            Write-Host '提示：新 profile 未登录，请运行 start.bat -visible 登录。'
+        }
+        '3' {
+            $out = & $Node $ProfileCli '--reset'
+            if ($LASTEXITCODE -ne 0) { throw '恢复默认失败' }
+            Write-Host ('已恢复默认: ' + (($out | ConvertFrom-Json).profileDir))
+        }
+        default { Write-Host '已取消' }
+    }
+}
+
+if ($ProfileStatus) {
+    & $Node $ProfileCli '--status'
+    exit $LASTEXITCODE
+}
+if ($ProfileSet) {
+    $target = $ProfileSet
+    if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path (Get-Location).Path $target }
+    & $Node $ProfileCli '--set' $target
+    exit $LASTEXITCODE
+}
+if ($ProfileDefault) {
+    & $Node $ProfileCli '--default'
+    exit $LASTEXITCODE
+}
+if ($ProfileMenu) {
+    Invoke-ProfileMenu
+    exit 0
+}
+
+$cfgPath = Join-Path $Root 'config.json'
+if (-not (Test-Path -LiteralPath $cfgPath)) {
+    $example = Join-Path $Root 'config.example.json'
+    if (Test-Path -LiteralPath $example) {
+        Copy-Item -LiteralPath $example -Destination $cfgPath -Force
+        Write-Host '[WARN] config.json missing; created from config.example.json with defaults. Replacing the folder does not carry config.json. Restore your backup or rerun install.bat to keep custom settings.' -ForegroundColor Yellow
+    }
+}
+$Cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$profileInfo = Resolve-ProfileInfo $true
+$profileDir = [string]$profileInfo.profileDir
+$profileSource = [string]$profileInfo.source
+$profileResolvedFrom = [string]$profileInfo.resolvedFrom
+$profileFile = [string]$profileInfo.profileFile
+$LogDir = Join-Path $Root 'output'
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$LogFile = Join-Path $LogDir 'start.log'
+$StateFile = Join-Path $LogDir 'launcher-state.json'
+$WindowPs = Join-Path $Here 'lib\window.ps1'
+$ChromePs = Join-Path $Here 'lib\chrome.ps1'
+
+function Write-Log([string]$Text) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
+    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    if ($Mode -eq 'visible') { Write-Host $line }
+}
+
+function Test-Page {
+    & $Node (Join-Path $Here 'cdp-probe.mjs') 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Read-State {
+    try {
+        if (Test-Path -LiteralPath $StateFile) {
+            return (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json)
+        }
+    } catch { }
+    return $null
+}
+
+function Write-State([string]$StateMode, [int]$ChromePid, [long]$Hwnd = 0) {
+    $prev = Read-State
+    $mcpHostPid = 0
+    $mcpHostStartedAt = ''
+    $mcpPid = 0
+    $mcpMode = ''
+    $ownerPid = 0
+    if ($prev) {
+        if ($prev.mcpHostPid) { $mcpHostPid = [int]$prev.mcpHostPid }
+        if ($prev.mcpHostStartedAt) { $mcpHostStartedAt = [string]$prev.mcpHostStartedAt }
+        if ($prev.mcpPid) { $mcpPid = [int]$prev.mcpPid }
+        if ($prev.mcpMode) { $mcpMode = [string]$prev.mcpMode }
+        if ($prev.ownerPid) { $ownerPid = [int]$prev.ownerPid }
+    }
+    $obj = [pscustomobject]@{
+        mode             = $StateMode
+        port             = [int]$Cfg.cdpPort
+        chromePid        = $ChromePid
+        hwnd             = $Hwnd
+        profile          = $profileDir
+        updatedAt        = (Get-Date).ToString('o')
+        mcpHostPid       = $mcpHostPid
+        mcpHostStartedAt = $mcpHostStartedAt
+        mcpPid           = $mcpPid
+        mcpMode          = $mcpMode
+        ownerPid         = $ownerPid
+    }
+    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+}
+
+function Set-McpState([int]$McpHostPid, [string]$McpHostStartedAt, [int]$McpPid, [string]$McpMode, [int]$OwnerPid) {
+    $prev = Read-State
+    $stateMode = $Mode
+    $chromePid = 0
+    $hwnd = 0
+    if ($prev) {
+        if ($prev.mode) { $stateMode = [string]$prev.mode }
+        if ($prev.chromePid) { $chromePid = [int]$prev.chromePid }
+        if ($prev.hwnd) { $hwnd = [long]$prev.hwnd }
+    }
+    $obj = [pscustomobject]@{
+        mode             = $stateMode
+        port             = [int]$Cfg.cdpPort
+        chromePid        = $chromePid
+        hwnd             = $hwnd
+        profile          = $profileDir
+        updatedAt        = (Get-Date).ToString('o')
+        mcpHostPid       = $McpHostPid
+        mcpHostStartedAt = $McpHostStartedAt
+        mcpPid           = $McpPid
+        mcpMode          = $McpMode
+        ownerPid         = $OwnerPid
+    }
+    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+}
+
+function Get-McpHealth {
+    try {
+        $raw = & $Node (Join-Path $Here 'server-ps.mjs') '--json'
+        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+        $obj = ($raw | Out-String) | ConvertFrom-Json
+        if ($obj.running -and $obj.health) { return $obj.health }
+    } catch { }
+    return $null
+}
+
+function Start-McpServerProcess([int]$OwnerPid, [string]$OwnerStartedAt) {
+    $serverScript = Join-Path $Here 'glm-mcp-server.mjs'
+    $serverArgs = @('"' + $serverScript + '"')
+    if ($OwnerPid -gt 0) {
+        $serverArgs += @('--owner-pid', [string]$OwnerPid)
+        if ($OwnerStartedAt) { $serverArgs += @('--owner-started-at', $OwnerStartedAt) }
+    }
+    return Start-Process -FilePath $Node -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
+}
+
+function Wait-McpHealth([int]$TimeoutSec = 20, $Proc = $null) {
+    $end = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $end) {
+        if ($Proc) {
+            try { if ($Proc.HasExited) { return $null } } catch { }
+        }
+        $h = Get-McpHealth
+        if ($h) { return $h }
+        Start-Sleep -Milliseconds 400
+    }
+    return $null
+}
+
+function Start-McpBound {
+    $existing = Get-McpHealth
+    if ($existing) {
+        Write-Log ('MCP already running pid=' + $existing.pid + ' mode=' + $existing.mode + ' ownerPid=' + $existing.ownerPid + '; reuse')
+        return [pscustomobject]@{ health = $existing; owned = $false; hostPid = 0 }
+    }
+    $startedAt = (Get-Date).ToString('o')
+    $proc = Start-McpServerProcess $PID $startedAt
+    Write-Log ('MCP process spawn pid=' + $proc.Id + '; waiting health')
+    $h = Wait-McpHealth 25 $proc
+    if (-not $h) {
+        Write-Log 'MCP bound start failed'
+        return $null
+    }
+    Set-McpState $PID $startedAt ([int]$h.pid) 'bound' ([int]$PID)
+    return [pscustomobject]@{ health = $h; owned = $true; hostPid = $PID }
+}
+
+function Start-McpDetached {
+    $existing = Get-McpHealth
+    if ($existing) {
+        Write-Log ('MCP already running pid=' + $existing.pid + ' mode=' + $existing.mode + '; reuse')
+        return $existing
+    }
+    $proc = Start-McpServerProcess 0 ''
+    Write-Log ('MCP detached spawn pid=' + $proc.Id + '; waiting health')
+    $h = Wait-McpHealth 25 $proc
+    if ($h) {
+        Set-McpState 0 '' ([int]$h.pid) 'detached' 0
+    }
+    return $h
+}
+
+function Stop-McpForTakeover {
+    $h = Get-McpHealth
+    if (-not $h) { return }
+    Write-Log ('takeover: stopping MCP pid=' + $h.pid + ' mode=' + $h.mode + ' ownerPid=' + $h.ownerPid)
+    $ownerPid = 0
+    if ($h.ownerPid) { $ownerPid = [int]$h.ownerPid }
+    if ($ownerPid -gt 0 -and $ownerPid -ne $PID) {
+        $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ownerPid) -ErrorAction SilentlyContinue
+        if ($proc -and $proc.CommandLine -and ([string]$proc.CommandLine -like '*start.ps1*')) {
+            try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop } catch { }
+        }
+    }
+    try { Stop-Process -Id ([int]$h.pid) -Force -ErrorAction Stop } catch { }
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 400
+        if (-not (Get-McpHealth)) { break }
+    }
+    if ($ownerPid -gt 0 -and $ownerPid -ne $PID) {
+        for ($i = 0; $i -lt 20; $i++) {
+            $alive = $false
+            try { Get-Process -Id $ownerPid -ErrorAction Stop | Out-Null; $alive = $true } catch { }
+            if (-not $alive) { break }
+            Start-Sleep -Milliseconds 300
+            if ($i -eq 19) {
+                try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop } catch { }
+            }
+        }
+    }
+}
+
+function Clear-McpStateIfMine {
+    $prev = Read-State
+    if (-not $prev) { return }
+    $hostPid = 0
+    if ($prev.mcpHostPid) { $hostPid = [int]$prev.mcpHostPid }
+    if ($hostPid -ne $PID) { return }
+    $stateMode = 'stopped'
+    if ($prev.mode) { $stateMode = [string]$prev.mode }
+    $chromePid = 0
+    if ($prev.chromePid) { $chromePid = [int]$prev.chromePid }
+    $hwnd = 0
+    if ($prev.hwnd) { $hwnd = [long]$prev.hwnd }
+    $obj = [pscustomobject]@{
+        mode             = $stateMode
+        port             = [int]$Cfg.cdpPort
+        chromePid        = $chromePid
+        hwnd             = $hwnd
+        profile          = $profileDir
+        updatedAt        = (Get-Date).ToString('o')
+        mcpHostPid       = 0
+        mcpHostStartedAt = ''
+        mcpPid           = 0
+        mcpMode          = ''
+        ownerPid         = 0
+    }
+    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+}
+
+function Get-ChromeStatus {
+    try {
+        $statusArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $ChromePs,
+            '-Action', 'status',
+            '-Port', [string]$Cfg.cdpPort,
+            '-ProfileDir', $profileDir
+        )
+        if ($Cfg.chromePath) { $statusArgs += @('-ChromePath', [string]$Cfg.chromePath) }
+        return (& powershell @statusArgs) | ConvertFrom-Json
+    } catch { return $null }
+}
+
+function Get-CdpChromeInfo {
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            if (-not $_.CommandLine) { return $false }
+            return ([string]$_.CommandLine).Contains('--remote-debugging-port=' + [string]$Cfg.cdpPort)
+        })
+        if ($procs.Count -eq 0) { return $null }
+        $main = @($procs | Where-Object { $_.CommandLine -notlike '*--type=*' })
+        $p = if ($main.Count -gt 0) { $main[0] } else { $procs[0] }
+        $m = [regex]::Match([string]$p.CommandLine, '--user-data-dir=(?:"([^"]+)"|(\S+))')
+        $profile = ''
+        if ($m.Success -and $m.Groups[1].Success) { $profile = $m.Groups[1].Value }
+        elseif ($m.Success) { $profile = $m.Groups[2].Value }
+        return [pscustomobject]@{ pid = [int]$p.ProcessId; profileDir = $profile }
+    } catch { return $null }
+}
+
+# Account safety: only allow the interactive desktop session (no SSH/service session).
+$mySession = 0
+try { $mySession = (Get-Process -Id $PID).SessionId } catch { }
+$desktopSession = 0
+try {
+    $exp = Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($exp) { $desktopSession = $exp.SessionId }
+} catch { }
+if ($desktopSession -gt 0 -and $mySession -gt 0 -and $mySession -ne $desktopSession) {
+    Write-Log ('refuse: non-desktop session my=' + $mySession + ' desktop=' + $desktopSession)
+    if ($Mode -eq 'visible') {
+        Write-Host 'Refuse: start this from the desktop session, not SSH/service session.' -ForegroundColor Red
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+    exit 4
+}
+
+if ($Ps) {
+    & $Node (Join-Path $Here 'server-ps.mjs')
+    exit $LASTEXITCODE
+}
+if ($Version) {
+    $pkg = Get-Content -LiteralPath (Join-Path $Root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $stateInfo = Read-State
+    $mcpHealth = Get-McpHealth
+    $mcpState = [pscustomobject]@{ running = $false; pid = 0; mode = ''; ownerPid = 0; bound = $false }
+    if ($mcpHealth) {
+        $mcpState = [pscustomobject]@{
+            running  = $true
+            pid      = [int]$mcpHealth.pid
+            mode     = [string]$mcpHealth.mode
+            ownerPid = [int]$mcpHealth.ownerPid
+            bound    = [bool]$mcpHealth.bound
+        }
+    }
+    [pscustomobject]@{
+        version           = [string]$pkg.version
+        cdpPort           = [int]$Cfg.cdpPort
+        mcpPort           = [int]$Cfg.mcpPort
+        mcpUrl            = ('http://127.0.0.1:' + [int]$Cfg.mcpPort + '/mcp')
+        mcp               = $mcpState
+        profile           = $profileDir
+        profileSource     = $profileSource
+        profileResolvedFrom = $profileResolvedFrom
+        profileFile       = $profileFile
+        launcherState     = $stateInfo
+    } | ConvertTo-Json -Depth 6
+    exit 0
+}
+if ($Heal) {
+    & $Node (Join-Path $Here 'heal-cli.mjs')
+    exit $LASTEXITCODE
+}
+if ($StatusLine) {
+    $h = Get-McpHealth
+    $hostPid = 0
+    $st = Read-State
+    if ($st -and $st.mcpHostPid) { $hostPid = [int]$st.mcpHostPid }
+    if ($h) {
+        Write-Host ('MCP: running pid=' + $h.pid + ' mode=' + $h.mode + ' owner=' + $h.ownerPid + ' host=' + $hostPid)
+    } else {
+        Write-Host 'MCP: stopped'
+    }
+    Write-Host ('Profile: ' + $profileDir + ' (source=' + $profileSource + ')')
+    exit 0
+}
+if ($McpBg) {
+    if ($Takeover) { Stop-McpForTakeover }
+    $h = Start-McpDetached
+    if (-not $h) { exit 1 }
+    Write-Host ('MCP started in background pid=' + $h.pid + ' mode=' + $h.mode)
+    exit 0
+}
+if ($Mcp) {
+    if ($Takeover) { Stop-McpForTakeover }
+    $mcpInfo = Start-McpBound
+    if (-not $mcpInfo) { exit 1 }
+    if (-not $mcpInfo.owned) {
+        Write-Host ('MCP already running pid=' + $mcpInfo.health.pid + ' mode=' + $mcpInfo.health.mode + '; this window will not own it.')
+        Write-Host 'Use start.bat -mcp -takeover to take it over.'
+        exit 0
+    }
+    Write-Host ('MCP bound to this window pid=' + $mcpInfo.health.pid + '; close this window to stop it.')
+    while ($true) {
+        Start-Sleep -Seconds 2
+        $h = Get-McpHealth
+        if (-not $h) { break }
+    }
+    Clear-McpStateIfMine
+    exit 0
+}
+
+Write-Log 'plugin-glm start begin'
+
+# 0.8.9：所有启动/复用统一走 chrome-guard（单实例、跨进程锁、僵死清理）。
+$env:GLM_PROFILE_DIR = $profileDir
+$guard = $null
+try {
+    $guardRaw = & $Node (Join-Path $Here 'chrome-guard.mjs') 'ensure' 2>$null
+    if ($guardRaw) { $guard = (($guardRaw | Out-String) | ConvertFrom-Json) }
+} catch { }
+if ($guard -and $guard.action -eq 'refused') {
+    Write-Log ('guard refused: ' + $guard.reason)
+    if ($Mode -eq 'visible') {
+        Write-Host ('Chrome guard refused: ' + $guard.reason) -ForegroundColor Red
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+    exit 3
+}
+
+$state = Read-State
+$chromeState = Get-ChromeStatus
+$mainPid = 0
+$instancePort = 0
+if ($chromeState -and $chromeState.instances -and @($chromeState.instances).Count -gt 0) {
+    $instancePort = [int]@($chromeState.instances)[0].port
+    $mainPid = [int]@($chromeState.instances)[0].pid
+}
+$pageReady = Test-Page
+if ($guard -and ($guard.action -eq 'started' -or $guard.action -eq 'reuse')) {
+    $mainPid = [int]$guard.pid
+    $instancePort = [int]$Cfg.cdpPort
+    $pageReady = $true
+    Write-Log ('guard: ' + $guard.action + ' pid=' + $mainPid)
+}
+
+$listenerPid = 0
+try {
+    $conns = @(Get-NetTCPConnection -LocalPort ([int]$Cfg.cdpPort) -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -in @('127.0.0.1', '0.0.0.0', '::', '::1') })
+    $conn = $conns | Select-Object -First 1
+    if ($conn) { $listenerPid = [int]$conn.OwningProcess }
+} catch { }
+
+if ($listenerPid -gt 0 -and $mainPid -eq 0) {
+    Write-Log ('refuse: port ' + $Cfg.cdpPort + ' is used by another process pid=' + $listenerPid)
+    if ($Mode -eq 'visible') {
+        Write-Host ('Port ' + $Cfg.cdpPort + ' is used by another process (pid=' + $listenerPid + '); change cdpPort or close it.') -ForegroundColor Red
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+    exit 3
+}
+
+# If CDP is alive but the configured profile has no instance, adopt the
+# existing Chrome that owns port 9024 instead of refusing.
+if ($pageReady -and $mainPid -eq 0) {
+    $cdpInfo = Get-CdpChromeInfo
+    if ($cdpInfo -and $cdpInfo.profileDir) {
+        $profileDir = [string]$cdpInfo.profileDir
+        $mainPid = [int]$cdpInfo.pid
+        $instancePort = [int]$Cfg.cdpPort
+        Write-Log ('adopt existing Chrome pid=' + $mainPid + ' profile=' + $profileDir)
+    }
+}
+
+if ($pageReady -and $mainPid -eq 0) {
+    Write-Log ('refuse: port ' + $Cfg.cdpPort + ' is used by another Chrome/program')
+    if ($Mode -eq 'visible') {
+        Write-Host ('Port ' + $Cfg.cdpPort + ' is used by another Chrome/program; change cdpPort in config.json or close it.') -ForegroundColor Red
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+    exit 3
+}
+
+if ($mainPid -gt 0 -and $instancePort -ne [int]$Cfg.cdpPort) {
+    Write-Log ('refuse: plugin profile is running on another port ' + $instancePort)
+    if ($Mode -eq 'visible') {
+        Write-Host ('Plugin Chrome is on port ' + $instancePort + '; run stop.bat then start.bat again.') -ForegroundColor Red
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+    exit 3
+}
+
+if ($mainPid -gt 0 -and $pageReady) {
+    $hwnd = 0
+    if ($state -and $state.hwnd) { $hwnd = [long]$state.hwnd }
+    $winAction = if ($Mode -eq 'visible') { 'show' } else { 'hide' }
+    $winArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $WindowPs, '-Action', $winAction, '-ProfileDir', $profileDir)
+    if ($hwnd -gt 0) { $winArgs += @('-Hwnd', [string]$hwnd) }
+    if ($mainPid -gt 0) { $winArgs += @('-TargetPid', [string]$mainPid) }
+    $win = & powershell @winArgs
+    $winText = (@($win) -join ';')
+    Write-Log ('takeover: ' + $winText)
+    $match = [regex]::Match($winText, '(\d+):(\d+)')
+    if ($match.Success) { $hwnd = [long]$match.Groups[2].Value }
+    Write-State $Mode $mainPid $hwnd
+} else {
+    $useExternal = $false
+    if ($Launcher -eq 'external') {
+        $useExternal = $true
+    } elseif ($Launcher -eq 'auto') {
+        $useExternal = ([string]$Cfg.chromeLauncher -eq 'external')
+    }
+    $ext = [string]$Cfg.openChromeScript
+    if ($useExternal -and -not (Test-Path -LiteralPath $ext)) {
+        Write-Log ('external launcher missing, fallback to builtin: ' + $ext)
+        $useExternal = $false
+    }
+
+    if ($useExternal) {
+        Write-Log 'launching external OpenChromeMcp2 -Mode 10'
+        $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ext, '-Mode', '10')
+        if ($Mode -eq 'hidden') {
+            Start-Process powershell -ArgumentList $psArgs -WindowStyle Hidden
+        } else {
+            Start-Process powershell -ArgumentList $psArgs -WindowStyle Normal
+        }
+    } else {
+        Write-Log 'launching builtin chrome launcher'
+        $chromeArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $ChromePs,
+            '-Action', 'start',
+            '-Port', [string]$Cfg.cdpPort
+        )
+        $chromeArgs += @('-ProfileDir', $profileDir)
+        if ($Cfg.chromePath) { $chromeArgs += @('-ChromePath', [string]$Cfg.chromePath) }
+        $result = & powershell @chromeArgs
+        Write-Log ('builtin launcher: ' + (@($result) -join ';'))
+        if (@($result) -match 'CONFLICT') {
+            if ($Mode -eq 'visible') { Read-Host 'Press Enter to close' | Out-Null }
+            exit 3
+        }
+        if (@($result) -match 'NO_CHROME') {
+            if ($Mode -eq 'visible') { Read-Host 'Press Enter to close' | Out-Null }
+            exit 1
+        }
+    }
+
+    $ready = $false
+    for ($i = 0; $i -lt $WaitSec; $i++) {
+        Start-Sleep -Seconds 1
+        if (Test-Page) { $ready = $true; break }
+    }
+    if (-not $ready) {
+        Write-Log 'CDP not ready after wait; abort'
+        if ($Mode -eq 'visible') { Read-Host 'Press Enter to close' | Out-Null }
+        exit 1
+    }
+
+    $chromeState = Get-ChromeStatus
+    if ($chromeState -and $chromeState.instances -and @($chromeState.instances).Count -gt 0) {
+        $mainPid = [int]@($chromeState.instances)[0].pid
+    }
+    $hwnd = 0
+    $winAction = if ($Mode -eq 'visible') { 'show' } else { 'hide' }
+    $win = & powershell -NoProfile -ExecutionPolicy Bypass -File $WindowPs -Action $winAction -ProfileDir $profileDir
+    $winText = (@($win) -join ';')
+    Write-Log ('window: ' + $winText)
+    $match = [regex]::Match($winText, '(\d+):(\d+)')
+    if ($match.Success) { $hwnd = [long]$match.Groups[2].Value }
+    Write-State $Mode $mainPid $hwnd
+}
+
+# 0.8.9: guard 单写 chrome-instances；不再用旧 chrome-instance.mjs 记账。
+
+Write-Log 'CDP page ready'
+
+if ($Takeover) { Stop-McpForTakeover }
+
+$mcpInfo = $null
+if (-not $NoMcp) {
+    $mcpInfo = Start-McpBound
+    if (-not $mcpInfo) {
+        Write-Log 'MCP not started'
+        if ($Mode -eq 'visible') {
+            Write-Host 'WARN: MCP service did not start; see output\mcp-server.log' -ForegroundColor Yellow
+        }
+    }
+}
+
+if ($Mode -eq 'visible') {
+    while ($true) {
+        $statusText = (& $Node (Join-Path $Here 'smoke.mjs') --status | Out-String)
+        Write-Host $statusText
+        try {
+            $st = $statusText | ConvertFrom-Json
+            if ($st.loginState -eq 'out') {
+                Write-Host ('NOT LOGGED IN: profile=' + $profileDir + '; sign in to chatglm.cn in the opened Chrome window, then retry.') -ForegroundColor Yellow
+            } elseif ($st.loginState -eq 'unknown') {
+                Write-Host ('LOGIN UNKNOWN: cannot confirm login state (profile=' + $profileDir + '); check the page or sign in, then press R.') -ForegroundColor Yellow
+            }
+        } catch { }
+        if ($mcpInfo) {
+            $mcpLine = 'MCP: pid=' + $mcpInfo.health.pid + ' mode=' + $mcpInfo.health.mode + ' owner=' + $mcpInfo.health.ownerPid
+            if ($mcpInfo.owned) {
+                $mcpLine += '  (closing this window stops MCP; Chrome stays)'
+            } else {
+                $mcpLine += '  (held elsewhere; closing this window does NOT stop MCP)'
+            }
+            Write-Host $mcpLine -ForegroundColor Cyan
+            if (-not $mcpInfo.owned) {
+                Write-Host 'To take over: start.bat -visible -takeover (or -mcp -takeover)' -ForegroundColor Cyan
+            }
+        } else {
+            Write-Host 'MCP: not running' -ForegroundColor Yellow
+        }
+        Write-Host ''
+        Write-Host 'Closing this window keeps Chrome running. To stop everything: start.bat -stop'
+        $key = ''
+        try { $key = Read-Host 'Enter=close, M=menu, R=refresh' } catch { }
+        if ($key -match '^[Rr]') { continue }
+        if ($mcpInfo -and $mcpInfo.owned) { Clear-McpStateIfMine }
+        if ($key -match '^[Mm]') {
+            if ($MenuMode) { exit 10 }
+            exit 0
+        }
+        exit 0
+    }
+} else {
+    if ($mcpInfo -and $mcpInfo.owned) {
+        Write-Log ('hidden host pid=' + $PID + ' waiting MCP pid=' + $mcpInfo.health.pid)
+        while ($true) {
+            Start-Sleep -Seconds 2
+            $h = Get-McpHealth
+            if (-not $h) { break }
+        }
+        Clear-McpStateIfMine
+        Write-Log 'hidden host exit: MCP stopped'
+    } else {
+        Write-Log 'hidden host exits: MCP already held elsewhere or not started'
+    }
+}
