@@ -15,6 +15,9 @@ param(
     [switch]$NoMcp,
     [switch]$StatusLine,
     [switch]$Takeover,
+    [switch]$GuardCheck,
+    [ValidateSet('menu', 'visible', 'hidden', 'mcp', 'mcp-bg', 'profile', 'install', 'profile-status')][string]$RequestMode = 'visible',
+    [switch]$ClientEntry,
     [int]$WaitSec = 40
 )
 
@@ -24,6 +27,187 @@ $Root = Split-Path -Parent $Here
 . (Join-Path $Here 'lib\profile-default.ps1')
 $Node = (Get-Command node -ErrorAction Stop).Source
 $ProfileCli = Join-Path $Here 'profile.mjs'
+
+# ---- instance guard infrastructure (must be loaded before config/profile init for -GuardCheck) ----
+$LogDir = Join-Path $Root 'output'
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$LogFile = Join-Path $LogDir 'start.log'
+$StateFile = Join-Path $LogDir 'launcher-state.json'
+$WindowPs = Join-Path $Here 'lib\window.ps1'
+$ChromePs = Join-Path $Here 'lib\chrome.ps1'
+. (Join-Path $Here 'lib\instance-guard.ps1')
+
+function Write-Log([string]$Text) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
+    $ok = $false
+    for ($i = 0; $i -lt 4; $i++) {
+        try {
+            Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+            $ok = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+    }
+    if ($Mode -eq 'visible') { Write-Host $line }
+}
+
+function Get-McpHealth {
+    try {
+        $raw = & $Node (Join-Path $Here 'server-ps.mjs') '--json'
+        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+        $obj = ($raw | Out-String) | ConvertFrom-Json
+        if ($obj.running -and $obj.health) { return $obj.health }
+    } catch { }
+    return $null
+}
+
+function Get-PluginGuardInfo {
+    $health = Get-McpHealth
+    return (Get-PluginInstanceStateInfo -Root $Root -StateFile $StateFile -Health $health)
+}
+
+function Show-PluginBlocked {
+    param([string]$RequestMode, $Info, [bool]$BringToFront = $false)
+    $parts = @()
+    if ($Info -and $Info.mode) { $parts += ('mode=' + [string]$Info.mode) }
+    if ($Info -and $Info.hostPid -gt 0) { $parts += ('hostPid=' + [string]$Info.hostPid) }
+    if ($Info -and $Info.mcpPid -gt 0) { $parts += ('mcpPid=' + [string]$Info.mcpPid) }
+    $desc = ($parts -join ', ')
+    Write-Log ('instance-guard-blocked request=' + $RequestMode + ' existing=' + $desc)
+    Write-Host ('[plugin-glm] already running (' + $desc + '); no new window opened. Request=' + $RequestMode)
+    Write-Host 'Reuse existing; to replace: scripts\start.bat -visible -takeover (or scripts\start.bat -stop first).'
+    if ($BringToFront -and $Info -and $Info.hwnd -gt 0 -and (Test-Path -LiteralPath $WindowPs)) {
+        try { & powershell -NoProfile -ExecutionPolicy Bypass -File $WindowPs -Action show -Hwnd ([string]$Info.hwnd) | Out-Null } catch { }
+    }
+}
+
+function Test-PluginBlockedRequest {
+    param([string]$RequestMode)
+    if ($Takeover) { return $false }
+    $info = Get-PluginGuardInfo
+    $decision = Get-PluginInstanceDecision -StateInfo $info -RequestMode $RequestMode
+    if (-not $decision.allow) {
+        Show-PluginBlocked $RequestMode $info ($RequestMode -in @('visible', 'menu'))
+        return $true
+    }
+    return $false
+}
+
+function Test-PluginActiveTasksWarning {
+    try {
+        $tasksPath = Join-Path $LogDir 'tasks.json'
+        if (-not (Test-Path -LiteralPath $tasksPath)) { return }
+        $raw = Get-Content -LiteralPath $tasksPath -Raw -Encoding UTF8
+        if (-not $raw) { return }
+        $obj = $raw | ConvertFrom-Json
+        if (-not $obj -or -not $obj.tasks) { return }
+        $active = 0
+        foreach ($prop in $obj.tasks.PSObject.Properties) {
+            $t = $prop.Value
+            if ($t -and ($t.status -in @('running', 'sending', 'sent', 'generating', 'monitor', 'wait-reply'))) { $active++ }
+        }
+        if ($active -gt 0) {
+            Write-Log ('instance-guard-takeover-inflight tasks=' + $active)
+            Write-Host ('[plugin-glm] WARN: ' + $active + ' in-flight task(s) will be interrupted by manual takeover.') -ForegroundColor Yellow
+        }
+    } catch { }
+}
+
+function Stop-McpForTakeover {
+    $h = Get-McpHealth
+    $info = Get-PluginInstanceStateInfo -Root $Root -StateFile $StateFile -Health $h
+    if (-not $h -and -not $info.hostAlive) { return $true }
+    Write-Log ('instance-guard-takeover-stop hostPid=' + [string]$info.hostPid + ' ownerPid=' + [string]$info.ownerPid + ' mcpPid=' + [string]$info.mcpPid)
+    if ($info.hostPid -gt 0 -and $info.hostAlive -and $info.hostPid -ne $PID) {
+        try { Stop-Process -Id ([int]$info.hostPid) -Force -ErrorAction Stop } catch { }
+    }
+    if ($info.ownerPid -gt 0 -and $info.ownerPid -ne $PID -and $info.ownerPid -ne $info.hostPid -and (Test-PluginRootProcess -ProcessId ([int]$info.ownerPid) -Root $Root)) {
+        try { Stop-Process -Id ([int]$info.ownerPid) -Force -ErrorAction Stop } catch { }
+    }
+    if ($h -and $h.pid -and ([int]$h.pid -ne $PID)) {
+        try { Stop-Process -Id ([int]$h.pid) -Force -ErrorAction Stop } catch { }
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $h2 = Get-McpHealth
+        $info2 = Get-PluginInstanceStateInfo -Root $Root -StateFile $StateFile -Health $h2
+        if (-not $h2 -and -not $info2.hostAlive) {
+            Write-Log 'instance-guard-takeover-complete'
+            return $true
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Write-Log ('instance-guard-takeover-timeout hostAlive=' + [string]$info.hostAlive + ' mcpPid=' + [string]$info.mcpPid)
+    return $false
+}
+
+function Enter-PluginInstance {
+    param([string]$RequestMode)
+    $info = Get-PluginGuardInfo
+    $takeBg = $false
+    if ($Takeover) {
+        Write-Log ('instance-guard-takeover request=' + $RequestMode)
+        Test-PluginActiveTasksWarning
+        $ok = Stop-McpForTakeover
+        if (-not $ok) {
+            Write-Host '[plugin-glm] ERROR: takeover timed out; old instance is still running.' -ForegroundColor Red
+            $script:GuardFatal = $true
+            return $false
+        }
+        $info = Get-PluginGuardInfo
+    } else {
+        $decision = Get-PluginInstanceDecision -StateInfo $info -RequestMode $RequestMode
+        if (-not $decision.allow) {
+            Show-PluginBlocked $RequestMode $info ($RequestMode -in @('visible', 'menu'))
+            return $false
+        }
+        $takeBg = [bool]$decision.takeoverBackground
+        if ($takeBg) {
+            Write-Log ('instance-guard-takeover-background request=' + $RequestMode + ' oldMode=' + [string]$info.mode + ' oldMcpPid=' + [string]$info.mcpPid + ' oldOwnerPid=' + [string]$info.ownerPid)
+        }
+    }
+    $mutex = New-Object System.Threading.Mutex($false, (Get-PluginInstanceMutexName $Root))
+    $got = $false
+    try { $got = $mutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] {
+        $got = $true
+        Write-Log 'instance-guard-abandoned'
+    } catch {
+        $got = $false
+    }
+    if (-not $got) {
+        Write-Log ('instance-guard-blocked request=' + $RequestMode + ' reason=mutex-busy')
+        Write-Host ('[plugin-glm] already starting/running (mutex busy); no new window opened. Request=' + $RequestMode)
+        try { $mutex.Dispose() } catch { }
+        return $false
+    }
+    $script:InstanceMutex = $mutex
+    if ($takeBg) {
+        Test-PluginActiveTasksWarning
+        $oldMcp = 0
+        if ($info -and $info.mcpPid) { $oldMcp = [int]$info.mcpPid }
+        $ok = Stop-McpForTakeover
+        if (-not $ok) {
+            Write-Host '[plugin-glm] ERROR: takeover timed out; background MCP is still running.' -ForegroundColor Red
+            $script:GuardFatal = $true
+            return $false
+        }
+        $after = Get-PluginGuardInfo
+        if ($after.serviceRunning) {
+            Write-Host '[plugin-glm] ERROR: background MCP still running after takeover stop.' -ForegroundColor Red
+            $script:GuardFatal = $true
+            return $false
+        }
+        Write-Log ('instance-guard-takeover-background-acquired oldMcpPid=' + [string]$oldMcp + ' newHostPid=' + [string]$PID)
+    }
+    return $true
+}
+
+if ($GuardCheck) {
+    if (Test-PluginBlockedRequest $RequestMode) { exit 10 }
+    exit 0
+}
 
 function Resolve-ProfileInfo([bool]$Ensure) {
     $profileArgs = @()
@@ -82,16 +266,19 @@ if ($ProfileStatus) {
     exit $LASTEXITCODE
 }
 if ($ProfileSet) {
+    if (Test-PluginBlockedRequest 'profile') { exit 0 }
     $target = $ProfileSet
     if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path (Get-Location).Path $target }
     & $Node $ProfileCli '--set' $target
     exit $LASTEXITCODE
 }
 if ($ProfileDefault) {
+    if (Test-PluginBlockedRequest 'profile') { exit 0 }
     & $Node $ProfileCli '--default'
     exit $LASTEXITCODE
 }
 if ($ProfileMenu) {
+    if (Test-PluginBlockedRequest 'profile') { exit 0 }
     Invoke-ProfileMenu
     exit 0
 }
@@ -119,7 +306,16 @@ $ChromePs = Join-Path $Here 'lib\chrome.ps1'
 
 function Write-Log([string]$Text) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    $ok = $false
+    for ($i = 0; $i -lt 4; $i++) {
+        try {
+            Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+            $ok = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+    }
     if ($Mode -eq 'visible') { Write-Host $line }
 }
 
@@ -259,7 +455,7 @@ function Start-McpDetached {
     return $h
 }
 
-function Stop-McpForTakeover {
+function Stop-McpForTakeoverLegacyUnused {
     $h = Get-McpHealth
     if (-not $h) { return }
     Write-Log ('takeover: stopping MCP pid=' + $h.pid + ' mode=' + $h.mode + ' ownerPid=' + $h.ownerPid)
@@ -415,14 +611,38 @@ if ($StatusLine) {
     exit 0
 }
 if ($McpBg) {
-    if ($Takeover) { Stop-McpForTakeover }
+    if ($Takeover) {
+        Write-Log 'instance-guard-takeover request=mcp-bg'
+        Test-PluginActiveTasksWarning
+        $ok = Stop-McpForTakeover
+        if (-not $ok) {
+            Write-Host '[plugin-glm] ERROR: takeover timed out; old instance still running.' -ForegroundColor Red
+            exit 7
+        }
+    } else {
+        $info = Get-PluginGuardInfo
+        $decision = Get-PluginInstanceDecision -StateInfo $info -RequestMode 'mcp-bg'
+        if (-not $decision.allow) {
+            Show-PluginBlocked 'mcp-bg' $info $false
+            exit 0
+        }
+    }
     $h = Start-McpDetached
     if (-not $h) { exit 1 }
     Write-Host ('MCP started in background pid=' + $h.pid + ' mode=' + $h.mode)
     exit 0
 }
 if ($Mcp) {
-    if ($Takeover) { Stop-McpForTakeover }
+    if ($ClientEntry) {
+        if ($Takeover) {
+            Write-Log 'instance-guard-takeover request=mcp-client'
+            $ok = Stop-McpForTakeover
+            if (-not $ok) { exit 7 }
+        }
+    } elseif (-not (Enter-PluginInstance 'mcp')) {
+        if ($script:GuardFatal) { exit 7 }
+        exit 0
+    }
     $mcpInfo = Start-McpBound
     if (-not $mcpInfo) { exit 1 }
     if (-not $mcpInfo.owned) {
@@ -437,6 +657,16 @@ if ($Mcp) {
         if (-not $h) { break }
     }
     Clear-McpStateIfMine
+    exit 0
+}
+
+if ($ClientEntry) {
+    if ($Takeover) {
+        $ok = Stop-McpForTakeover
+        if (-not $ok) { exit 7 }
+    }
+} elseif (-not (Enter-PluginInstance $Mode)) {
+    if ($script:GuardFatal) { exit 7 }
     exit 0
 }
 
@@ -605,8 +835,6 @@ if ($mainPid -gt 0 -and $pageReady) {
 # 0.8.9: guard 单写 chrome-instances；不再用旧 chrome-instance.mjs 记账。
 
 Write-Log 'CDP page ready'
-
-if ($Takeover) { Stop-McpForTakeover }
 
 $mcpInfo = $null
 if (-not $NoMcp) {

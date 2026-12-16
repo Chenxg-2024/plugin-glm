@@ -2,7 +2,7 @@
 
 A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.8.10-fixed-v5` · [中文](README.md)
+Current version: `0.8.10-fixed-v6` · [中文](README.md)
 
 > Unofficial open-source project. Not affiliated with Zhipu AI, GLM or chatglm.cn. Use must comply with chatglm.cn's terms of service.
 
@@ -49,6 +49,13 @@ scripts\start.bat -stop       :: stop service and reclaim tabs as implemented
 ```
 
 MCP endpoint: `http://127.0.0.1:9030/mcp`
+
+## Single-instance launcher and takeover
+
+- Repeated launch commands do not open extra menu/status/hidden windows: if a host or MCP is already running, they exit 0.
+- When only the background `scripts\start.bat -mcp-bg` service is running, manual `-mcp` / `-visible` / `-hidden` **forcibly take over**: the old background MCP is stopped and the new manual host owns the MCP (in-flight tasks are interrupted with a warning).
+- If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
+- MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
 
 ## Chrome Profile
 

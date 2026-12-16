@@ -3,12 +3,12 @@ name: plugin-glm
 description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
 ---
 
-# plugin-glm（0.8.10-fixed-v5）
+# plugin-glm（0.8.10-fixed-v6）
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 当作第二审阅人：
 裁决、文件审核、方案评审、数据质量复核、对照清单打分、写审阅意见。
 
-> 0.8.10-fixed r2：接受层自动修复（`promptId` 冲突自动改号并继续 `conflict-reassigned`）；`prompt`/`instruction` 文字预算 75,000 字符，超限自动截断留痕，附件走上传通道（单文件 ≤20MB，不计文字预算）；发送前落盘 `phase='sending'` 与消息基线，写失败拒绝发送；崩溃恢复对可能已发送任务标 `timeout(resume-uncertain)` 不重发；生成中不返回 ok，停止半截判 `answer-stopped` 不交付；同步长任务有心跳与 `LOCAL_TASKS`，不会被 page-lost 假终态化；重试/恢复复用 taskId，显式 retry 才 attempt+1，非 retry 的恢复 attempt 不 +1。0.8.9 单 Chrome/单窗口/3 分钟回收/请求去重继续有效；关页不删会话。`0.8.10-fixed-v3`：tasks/agents/tabs 三处文件锁统一（删除/重命名受限时 rename/overwrite/released 兜底，不再因 unlink 失败死锁）。`0.8.10-fixed-v4`：`glm_review` 固定评审会话（`plugin-review-项目-版本`，调用方 agentId 只记 requestedAgentId，不按轮次新建）；Done 保持 `Done-` 不变；标题 `M-xxxx 版本 摘要 MMDD` ≤30，同名跳过改名，失败不改台账标题。`0.8.10-fixed-v5`：安装包/新环境默认 profile 目录改为 `%USERPROFILE%\chrome-profile`（去掉 hermes 遗留名）；自定义 profile 可用 start.bat -profile <dir> 持久保存；已有 profile.json 不覆盖、不迁移。升级覆盖文件夹后请重跑 `install.bat`。
+> 0.8.10-fixed r2：接受层自动修复（`promptId` 冲突自动改号并继续 `conflict-reassigned`）；`prompt`/`instruction` 文字预算 75,000 字符，超限自动截断留痕，附件走上传通道（单文件 ≤20MB，不计文字预算）；发送前落盘 `phase='sending'` 与消息基线，写失败拒绝发送；崩溃恢复对可能已发送任务标 `timeout(resume-uncertain)` 不重发；生成中不返回 ok，停止半截判 `answer-stopped` 不交付；同步长任务有心跳与 `LOCAL_TASKS`，不会被 page-lost 假终态化；重试/恢复复用 taskId，显式 retry 才 attempt+1，非 retry 的恢复 attempt 不 +1。0.8.9 单 Chrome/单窗口/3 分钟回收/请求去重继续有效；关页不删会话。`0.8.10-fixed-v3`：tasks/agents/tabs 三处文件锁统一（删除/重命名受限时 rename/overwrite/released 兜底，不再因 unlink 失败死锁）。`0.8.10-fixed-v4`：`glm_review` 固定评审会话（`plugin-review-项目-版本`，调用方 agentId 只记 requestedAgentId，不按轮次新建）；Done 保持 `Done-` 不变；标题 `M-xxxx 版本 摘要 MMDD` ≤30，同名跳过改名，失败不改台账标题。`0.8.10-fixed-v5`：安装包/新环境默认 profile 目录改为 `%USERPROFILE%\chrome-profile`（去掉 hermes 遗留名）；自定义 profile 可用 start.bat -profile <dir> 持久保存；已有 profile.json 不覆盖、不迁移。`0.8.10-fixed-v6`：start.bat 单实例闸门，已有宿主/MCP 时不新开窗口；仅后台 mcp-bg 服务时人工 -mcp/-visible/-hidden 强制接管（旧后台 MCP 停止、在途任务中断警告），mcp-bg/menu/profile/install 被拦；客户端入口 start-mcp.bat/glm-mcp.mjs 豁免。升级覆盖文件夹后请重跑 `install.bat`。
 
 ## 会话复用与版本隔离（必须遵守）
 

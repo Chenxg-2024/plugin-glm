@@ -1,6 +1,6 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.8.10-fixed-v5`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.8.10-fixed-v6`。English: [USAGE.en.md](USAGE.en.md)。
 
 ## 1. 安装
 
@@ -26,6 +26,12 @@ scripts\start.bat -mcp-bg
 ```
 
 MCP 地址固定为 `http://127.0.0.1:9030/mcp`。
+
+## 1.1 单实例与接管
+
+- 已有宿主/MCP 时重复启动类 bat 直接退出 0，不新开窗口。
+- 仅后台 `mcp-bg` 服务运行时，人工 `-mcp`/`-visible`/`-hidden` 会强制接管（旧后台 MCP 停止、新 owned MCP 启动，在途任务中断并提示）。
+- 已有宿主时需 `-takeover` 显式替换；`install.bat` 活动期拒绝（exit 2）；`start-mcp.bat` 客户端入口豁免。
 
 ## 2. Chrome Profile
 

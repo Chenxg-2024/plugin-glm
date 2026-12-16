@@ -2,7 +2,7 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.8.10-fixed-v5` · [English](README.en.md)
+当前版本：`0.8.10-fixed-v6` · [English](README.en.md)
 
 > 非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。使用需遵守 chatglm.cn 的服务条款。
 
@@ -49,6 +49,13 @@ scripts\start.bat -stop       :: 停止服务并按实现回收标签页
 ```
 
 MCP 地址：`http://127.0.0.1:9030/mcp`
+
+## 单实例启动与接管
+
+- 重复运行启动类 bat 不会多开菜单/状态/hidden 窗口：已有宿主或 MCP 时直接退出 0。
+- 仅后台 `scripts\start.bat -mcp-bg` 服务运行时，人工 `-mcp` / `-visible` / `-hidden` 会**强制接管**：停止旧后台 MCP，由本次人工实例拥有（在途任务中断并提示）。
+- 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
+- MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
 ## Chrome Profile
 

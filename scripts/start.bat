@@ -19,6 +19,8 @@ if /i "%~1"=="--help" goto argHelp
 goto menu
 
 :menu
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode menu
+if "%ERRORLEVEL%"=="10" goto guardExit
 cls
 echo ==========================================
 echo  plugin-glm
@@ -48,7 +50,7 @@ goto menu
 :menuVisible
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -Mode visible -MenuMode
-if errorlevel 10 goto menu
+if "%ERRORLEVEL%"=="10" goto menu
 if errorlevel 1 (
   echo.
   echo [ERROR] start failed. Read the messages above.
@@ -58,6 +60,8 @@ goto end
 
 :menuHidden
 echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode hidden
+if "%ERRORLEVEL%"=="10" goto menu
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden'"
 echo [OK] hidden host requested. Log: output\start.log
 timeout /t 2 >nul
@@ -88,6 +92,8 @@ goto menu
 :argVisible
 echo.
 if /i "%~2"=="-takeover" goto argVisibleTakeover
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode visible
+if "%ERRORLEVEL%"=="10" goto guardExit
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -Mode visible
 if errorlevel 1 (
   echo.
@@ -109,6 +115,8 @@ goto end
 :argHidden
 echo.
 if /i "%~2"=="-takeover" goto argHiddenTakeover
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode hidden
+if "%ERRORLEVEL%"=="10" goto guardExit
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden'"
 goto end
 
@@ -143,6 +151,8 @@ if /i "%~2"=="-takeover" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -Mcp -Takeover
   goto end
 )
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode mcp
+if "%ERRORLEVEL%"=="10" goto guardExit
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -Mcp
 goto end
 
@@ -151,21 +161,25 @@ if /i "%~2"=="-takeover" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -McpBg -Takeover
   goto end
 )
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode mcp-bg
+if "%ERRORLEVEL%"=="10" goto guardExit
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -McpBg
 goto end
 
 :argProfile
 echo.
+if /i "%~2"=="status" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -ProfileStatus
+  goto end
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode profile
+if "%ERRORLEVEL%"=="10" goto guardExit
 if "%~2"=="" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -ProfileMenu
   goto end
 )
 if /i "%~2"=="default" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -ProfileDefault
-  goto end
-)
-if /i "%~2"=="status" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -ProfileStatus
   goto end
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -ProfileSet "%~2"
@@ -212,7 +226,14 @@ echo                         temp override: start.ps1 -ProfileOverride "<dir>"
 echo   start.bat -install    guided installer
 echo   start.bat -menu       interactive menu
 echo.
+echo   Duplicate launch is blocked; manual -mcp/-visible/-hidden takes over background mcp-bg.
+echo   Use -takeover to replace an existing host.
+echo.
 pause
 goto end
+
+:guardExit
+timeout /t 2 /nobreak >nul 2>nul
+exit /b 0
 
 :end

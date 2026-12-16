@@ -1,6 +1,6 @@
 # Usage
 
-Applies to `plugin-glm 0.8.10-fixed-v5`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.8.10-fixed-v6`. Chinese: [USAGE.md](USAGE.md).
 
 ## 1. Install
 
@@ -26,6 +26,12 @@ scripts\start.bat -mcp-bg
 ```
 
 The MCP endpoint is fixed at `http://127.0.0.1:9030/mcp`.
+
+## 1.1 Single-instance launcher and takeover
+
+- Repeated launch commands exit 0 without opening new windows when a host or MCP is active.
+- When only a background `mcp-bg` service is running, manual `-mcp` / `-visible` / `-hidden` forcibly take over (old background MCP stops, new owned MCP starts, in-flight tasks are interrupted with a warning).
+- Use `-takeover` to replace an existing host. `install.bat` is refused while active (exit 2). `start-mcp.bat` client entry is exempt.
 
 ## 2. Chrome Profile
 

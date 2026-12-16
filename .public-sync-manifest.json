@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.8.10-fixed-v5",
+  "version": "0.8.10-fixed-v6",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",
@@ -41,6 +41,7 @@
     "scripts/lib/http-body.mjs",
     "scripts/lib/http-response.mjs",
     "scripts/lib/idle-watchdog.mjs",
+    "scripts/lib/instance-guard.ps1",
     "scripts/lib/local-origin.mjs",
     "scripts/lib/lockfile.mjs",
     "scripts/lib/mcp-rpc-handler.mjs",
@@ -69,6 +70,7 @@
     "scripts/test-0.8.10-allocation.mjs",
     "scripts/test-0.8.10-fixtures.mjs",
     "scripts/test-0.8.10-guard.mjs",
+    "scripts/test-0.8.10-instance-guard.mjs",
     "scripts/test-0.8.10-lock.mjs",
     "scripts/test-0.8.10-monitor-page.mjs",
     "scripts/test-0.8.10-monitor-unknown.mjs",

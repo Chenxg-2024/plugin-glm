@@ -12,6 +12,14 @@ $CfgFile = Join-Path $Root 'config.json'
 $Example = Join-Path $Root 'config.example.json'
 $Pkg = Get-Content -LiteralPath (Join-Path $Root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 
+if (-not $DryRun) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\start.ps1') -GuardCheck -RequestMode install
+    if ($LASTEXITCODE -eq 10) {
+        Write-Host 'plugin-glm is running; stop it first: scripts\start.bat -stop' -ForegroundColor Red
+        exit 2
+    }
+}
+
 function Line([string]$Text) { Write-Host $Text }
 function Step([string]$Text) { Write-Host ('[*] ' + $Text) }
 function Ask-YesNo([string]$Question, [bool]$Default = $true) {
