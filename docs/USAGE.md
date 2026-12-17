@@ -1,6 +1,6 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.8.10-fixed-v6`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.8.11`。English: [USAGE.en.md](USAGE.en.md)。
 
 ## 1. 安装
 
@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 3. 按提示选择是否安装 OpenCode skill、是否写入 MCP 配置、是否修改 Chrome profile。
-4. 首次使用运行 `scripts\start.bat -visible`，在打开的 Chrome 中登录 chatglm.cn。
+4. 首次使用（用户本人操作）运行 `scripts\start.bat -visible`，在打开的 Chrome 中登录 chatglm.cn。
 5. 启动 MCP：
 
 ```bat
@@ -29,9 +29,16 @@ MCP 地址固定为 `http://127.0.0.1:9030/mcp`。
 
 ## 1.1 单实例与接管
 
-- 已有宿主/MCP 时重复启动类 bat 直接退出 0，不新开窗口。
-- 仅后台 `mcp-bg` 服务运行时，人工 `-mcp`/`-visible`/`-hidden` 会强制接管（旧后台 MCP 停止、新 owned MCP 启动，在途任务中断并提示）。
+- 无参数双击 `start.bat` 始终打开引导菜单；仅后台 `mcp-bg` 服务运行时也打开，并提示选择 1/2 会接管后台 MCP。
+- 已有可见/隐藏宿主时重复启动类 bat 直接退出 0，不新开窗口。
+- 仅后台 `mcp-bg` 服务运行时，菜单选 1/2 或人工 `-mcp`/`-visible`/`-hidden` 会强制接管（旧后台 MCP 停止、新 owned MCP 启动，在途任务中断并提示）。
 - 已有宿主时需 `-takeover` 显式替换；`install.bat` 活动期拒绝（exit 2）；`start-mcp.bat` 客户端入口豁免。
+
+## 1.2 委托任务与页面状态（v8）
+
+- agent 只调用 MCP 工具；插件负责拉起 Chrome、建页/恢复页、激活、监控、恢复与交付。不要执行 `ensure-page.mjs` 或 `start.bat` 操作页面。
+- `glm_status` 无页时返回 `pageReady:false`、`pageState:idle-reclaimed|no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。
+- 异步任务用 `glm_wait(taskId)` 取结果（done 自动 delivered）；任务记录缺失时回退结果缓存。任务页在 in-flight 期间不被 idle watchdog 关闭；页面丢失/漂移自动重开原会话续等，不重发。
 
 ## 2. Chrome Profile
 
@@ -116,8 +123,8 @@ node scripts\test-0.8.10-startup.mjs
 
 ## 7. 常见问题
 
-- **Chrome/CDP 未启动**：运行 `scripts\start.bat -visible`；不要占用 9024 端口。
-- **未登录**：在 `scripts\start.bat -visible` 打开的专用 profile Chrome 中登录 chatglm.cn。
+- **Chrome/CDP 未启动**（用户/维护者处理；agent 不执行，直接调用 `glm_ask` 由插件拉起）：运行 `scripts\start.bat -visible`；不要占用 9024 端口。
+- **未登录**（用户本人操作）：在 `scripts\start.bat -visible` 打开的专用 profile Chrome 中登录 chatglm.cn。
 - **profile 改错**：运行 `scripts\start.bat -profile status` 查看解析；用 `scripts\start.bat -profile "<dir>"` 重新保存。
 - **MCP 端口被占用**：MCP 固定 9030，请先停止旧服务再启动。
 

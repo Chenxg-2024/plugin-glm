@@ -81,7 +81,7 @@ export async function ensureChromeReady() {
 
   const cfg = readConfig();
   if (cfg.autoStart === false) {
-    throw new Error('Chrome CDP 不可达（autoStart=false）；请运行 start.bat -visible');
+    throw new Error('Chrome CDP 不可达（autoStart=false）；请告知用户/维护者启动 Chrome 后重试');
   }
   const r = await ensureSingleChrome();
   if (r && r.action === 'refused') {

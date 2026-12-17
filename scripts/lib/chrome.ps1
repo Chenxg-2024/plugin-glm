@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('start', 'stop', 'status')][string]$Action = 'status',
     [int]$Port = 9024,
     [string]$ProfileDir = '',

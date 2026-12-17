@@ -49,10 +49,35 @@ ok('static-bat-guard-order-visible', (() => {
   const block = i >= 0 && j > i ? startBat.slice(i, j) : '';
   return block.includes('-GuardCheck -RequestMode visible') && block.indexOf('-GuardCheck') < block.indexOf('-Mode visible');
 })());
+ok('static-menu-visible-guard', (() => {
+  const i = startBat.indexOf(':menuVisible');
+  const j = startBat.indexOf(':menuHidden');
+  const block = i >= 0 && j > i ? startBat.slice(i, j) : '';
+  return block.includes('-GuardCheck -RequestMode visible') && block.indexOf('-GuardCheck') < block.indexOf('-Mode visible -MenuMode');
+})());
 ok('static-start-mcp-exempt', startMcpBat.includes('-ClientEntry') && !startMcpBat.includes('GuardCheck') && !startMcpBat.includes('-RequestMode'));
 ok('static-client-entry-exempt', !glmMcp.includes('GuardCheck') && !glmMcpServer.includes('GuardCheck'));
 ok('static-install-guard', installPs.includes('-GuardCheck -RequestMode install') && installPs.includes('exit 2') && installBat.includes('if "%ERRORLEVEL%"=="2" exit /b 2'));
 ok('static-takeover-log', startPs.includes('instance-guard-takeover-background') && startPs.includes('Test-PluginActiveTasksWarning') && startPs.includes('instance-guard-takeover-timeout'));
+ok('static-ps1-bom', (() => {
+  const bad = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        if (['node_modules', 'output', 'history', '.git'].includes(e.name)) continue;
+        walk(path.join(dir, e.name));
+      } else if (e.isFile() && e.name.toLowerCase().endsWith('.ps1')) {
+        const p = path.join(dir, e.name);
+        const b = fs.readFileSync(p);
+        const bom = b.length >= 3 && b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF;
+        const nonAscii = b.subarray(bom ? 3 : 0).some((v) => v > 0x7F);
+        if (nonAscii && !bom) bad.push(path.relative(ROOT, p));
+      }
+    }
+  };
+  walk(ROOT);
+  return bad.length === 0 || bad.join(',');
+})());
 
 // ---------- temp PS probes ----------
 function writeProbe(name, content) {
@@ -125,7 +150,8 @@ for (const body of psBodies()) {
   const svcStatus = runProbe(exe, { root: FAKE_ROOT, stateFile: deadState, health: svcHealth, mode: 'status' });
   ok(p + '-service-only-state', !svcVisible.error && svcVisible.serviceRunning === true && svcVisible.hostAlive === false && svcVisible.active === true, JSON.stringify(svcVisible));
   ok(p + '-service-only-manual-takeover', [svcVisible, svcHidden, svcMcp].every((x) => !x.error && x.allow === true && x.takeoverBackground === true), JSON.stringify({ v: svcVisible, h: svcHidden, m: svcMcp }));
-  ok(p + '-service-only-background-blocked', [svcBg, svcMenu, svcInstall].every((x) => !x.error && x.allow === false), JSON.stringify({ b: svcBg, menu: svcMenu, i: svcInstall }));
+  ok(p + '-service-only-background-blocked', [svcBg, svcInstall].every((x) => !x.error && x.allow === false), JSON.stringify({ b: svcBg, i: svcInstall }));
+  ok(p + '-service-only-menu-allowed', !svcMenu.error && svcMenu.allow === true && svcMenu.takeoverBackground === false, JSON.stringify(svcMenu));
   ok(p + '-service-only-readonly-allowed', !svcStatus.error && svcStatus.allow === true, JSON.stringify(svcStatus));
 
   const dummy = spawn(exe, ['-NoProfile', '-Command', 'Start-Sleep -Seconds 30 # ' + FAKE_ROOT + ' start.ps1'], { stdio: 'ignore', windowsHide: true });

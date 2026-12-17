@@ -1,4 +1,4 @@
-# plugin-glm 单实例启动闸门纯函数（运行时 helper）。
+﻿# plugin-glm 单实例启动闸门纯函数（运行时 helper）。
 # 被 start.ps1 在加载配置/profile 之前 dot-source，保证 -GuardCheck 短路且快速。
 
 function Get-PluginInstanceRootKey {
@@ -109,6 +109,10 @@ function Get-PluginInstanceDecision {
     if ($StateInfo.serviceRunning) {
         if (@('visible', 'hidden', 'mcp') -contains $req) {
             return [pscustomobject]@{ allow = $true; reason = 'takeover-background'; takeoverBackground = $true }
+        }
+        if ($req -eq 'menu') {
+            # 无参数双击是主要人工入口：仅后台服务时也必须打开引导菜单；菜单本身不启动宿主，后续选项再接管。
+            return [pscustomobject]@{ allow = $true; reason = 'menu-open'; takeoverBackground = $false }
         }
         return [pscustomobject]@{ allow = $false; reason = 'service-running'; takeoverBackground = $false }
     }

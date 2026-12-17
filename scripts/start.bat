@@ -49,6 +49,8 @@ goto menu
 
 :menuVisible
 echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode visible
+if "%ERRORLEVEL%"=="10" goto menu
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -Mode visible -MenuMode
 if "%ERRORLEVEL%"=="10" goto menu
 if errorlevel 1 (
@@ -226,7 +228,9 @@ echo                         temp override: start.ps1 -ProfileOverride "<dir>"
 echo   start.bat -install    guided installer
 echo   start.bat -menu       interactive menu
 echo.
-echo   Duplicate launch is blocked; manual -mcp/-visible/-hidden takes over background mcp-bg.
+echo   Duplicate launch is blocked; no arguments opens the menu even when
+echo   background mcp-bg is running; choosing 1/2 takes it over.
+echo   Manual -mcp/-visible/-hidden also takes over background mcp-bg.
 echo   Use -takeover to replace an existing host.
 echo.
 pause

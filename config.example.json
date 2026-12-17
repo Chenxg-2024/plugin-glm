@@ -40,6 +40,8 @@
   "sessionWaitTimeoutSec": 120,
   "queueTimeoutSec": 300,
   "workerStaleSec": 30,
+  "patrolIntervalSec": 30,
+  "sseMaxClients": 64,
   "monitorMaxUnknownSec": 600,
   "taskMaxTtlSec": 3600,
   "deliveryTtlSec": 86400,

@@ -1,6 +1,6 @@
 # Usage
 
-Applies to `plugin-glm 0.8.10-fixed-v6`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.8.11`. Chinese: [USAGE.md](USAGE.md).
 
 ## 1. Install
 
@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 3. Follow the prompts for installing the OpenCode skill, writing MCP configuration, and changing the Chrome profile.
-4. First run: `scripts\start.bat -visible`, then sign in to chatglm.cn in the opened Chrome profile.
+4. First run (performed by the user): `scripts\start.bat -visible`, then sign in to chatglm.cn in the opened Chrome profile.
 5. Start MCP:
 
 ```bat
@@ -29,9 +29,16 @@ The MCP endpoint is fixed at `http://127.0.0.1:9030/mcp`.
 
 ## 1.1 Single-instance launcher and takeover
 
-- Repeated launch commands exit 0 without opening new windows when a host or MCP is active.
-- When only a background `mcp-bg` service is running, manual `-mcp` / `-visible` / `-hidden` forcibly take over (old background MCP stops, new owned MCP starts, in-flight tasks are interrupted with a warning).
+- Double-clicking `start.bat` with no arguments always opens the menu; it also opens while only the background `mcp-bg` service is running, with a hint that choosing 1/2 takes it over.
+- Repeated launch commands exit 0 without opening new windows when a visible/hidden host is active.
+- When only a background `mcp-bg` service is running, menu choices 1/2 or manual `-mcp` / `-visible` / `-hidden` forcibly take over (old background MCP stops, new owned MCP starts, in-flight tasks are interrupted with a warning).
 - Use `-takeover` to replace an existing host. `install.bat` is refused while active (exit 2). `start-mcp.bat` client entry is exempt.
+
+## 1.2 Delegated tasks and page state (v8)
+
+- Agents only call MCP tools; the plugin launches Chrome, creates/recovers/activates pages, monitors, recovers and delivers. Do not run `ensure-page.mjs` or `start.bat` to manipulate pages.
+- With no page, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` (read-only, no new page); submit `glm_ask` / `glm_review` directly.
+- For async tasks use `glm_wait(taskId)` (marks delivered on done) or `glm_status(taskId)`; both fall back to the result cache if the task record is missing. In-flight pages are never idle-closed; lost/drifted pages are reopened and awaited with the original baseline without resending.
 
 ## 2. Chrome Profile
 
@@ -115,8 +122,8 @@ node scripts\test-0.8.10-startup.mjs
 
 ## 7. Troubleshooting
 
-- **Chrome/CDP not running**: run `scripts\start.bat -visible`; keep port 9024 free.
-- **Not signed in**: sign in to chatglm.cn in the dedicated profile Chrome opened by `scripts\start.bat -visible`.
+- **Chrome/CDP not running** (handled by the user/maintainer; agents must not run it; call `glm_ask` and the plugin launches it): run `scripts\start.bat -visible`; keep port 9024 free.
+- **Not signed in** (performed by the user): sign in to chatglm.cn in the dedicated profile Chrome opened by `scripts\start.bat -visible`.
 - **Wrong profile**: run `scripts\start.bat -profile status`; save again with `scripts\start.bat -profile "<dir>"`.
 - **MCP port busy**: MCP uses fixed port 9030; stop the previous service first.
 

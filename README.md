@@ -2,7 +2,7 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.8.10-fixed-v6` · [English](README.en.md)
+当前版本：`0.8.11` · [English](README.en.md)
 
 > 非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。使用需遵守 chatglm.cn 的服务条款。
 
@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 安装脚本会从 `config.example.json` 创建 `config.json`（如果不存在），并提示登录 / 写入 MCP 配置。
 
-## 启动
+## 启动（用户/维护者操作；agent 不执行，只调用 MCP 工具）
 
 ```bat
 scripts\start.bat -visible    :: 首次登录 / 查看页面状态
@@ -52,10 +52,18 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 
 ## 单实例启动与接管
 
-- 重复运行启动类 bat 不会多开菜单/状态/hidden 窗口：已有宿主或 MCP 时直接退出 0。
-- 仅后台 `scripts\start.bat -mcp-bg` 服务运行时，人工 `-mcp` / `-visible` / `-hidden` 会**强制接管**：停止旧后台 MCP，由本次人工实例拥有（在途任务中断并提示）。
+- 无参数双击 `start.bat` 始终打开引导菜单；仅后台 `mcp-bg` 服务运行时也打开，并提示选择 1/2 会接管后台 MCP。
+- 已有可见/隐藏宿主时，重复运行启动类 bat 不会多开菜单/状态/hidden 窗口：直接退出 0。
+- 仅后台 `scripts\start.bat -mcp-bg` 服务运行时，人工菜单选 1/2 或 `-mcp` / `-visible` / `-hidden` 会**强制接管**：停止旧后台 MCP，由本次人工实例拥有（在途任务中断并提示）。
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
+
+## 委托任务与页面状态（0.8.11）
+
+- agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
+- 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。
+- 仅后台 `mcp-bg` 运行或页面缺失时，用户/维护者人工 `start.bat -visible`/菜单仍可拉起；agent 只提交 MCP 任务。任务执行中页面受 in-flight 保护，空闲 watchdog 不关任务页；页面丢失/漂移自动重开原会话并按原基线恢复等待（最多 2 次恢复，不重发）。
+- 异步任务请用 `glm_wait(taskId)` 取结果（done 自动 delivered；缓存回退也标记缓存 delivered）；`glm_status(taskId)` 仅只读查询（缓存回退不写交付状态）。
 
 ## Chrome Profile
 

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { putResult } from './task-result-cache.mjs';
+import { putResult, markDelivered as markCacheDelivered } from './task-result-cache.mjs';
 import { acquireFileLock } from './file-lock.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -22,6 +22,7 @@ function logEvent(event) {
   } catch { /* ignore */ }
 }
 let chain = Promise.resolve();
+let BOOT_RECOVERED = false;
 
 function readUnsafe() {
   try {
@@ -430,7 +431,8 @@ export async function finalizeTask(taskId, status, payload = '', reason = '') {
     t.status = target;
     t.result = String(payload || '');
     t.phase = 'terminal';
-    t.errorCode = String(reason || '');
+    t.errorCode = target === 'done' ? '' : String(reason || '');
+    if (target === 'done' && reason) t.completionReason = String(reason);
     t.finishedAt = now;
     t.updatedAt = now;
     t.heartbeatAt = now;
@@ -467,6 +469,13 @@ export async function markDelivered(taskId, source = 'poll') {
     t.deliverySource = String(source || 'poll');
     out = { ...t };
   });
+  // 缓存与任务台账交付状态保持一致：已有缓存条目同步 delivered；缺失则按 done 结果补建。
+  if (out && String(out.status || '') === 'done' && String(out.result || '').trim()) {
+    try {
+      const hit = markCacheDelivered(taskId, out.deliveredAt || now);
+      if (!hit) putResult(out);
+    } catch { /* 缓存失败不阻断交付台账 */ }
+  }
   return out;
 }
 
@@ -529,7 +538,7 @@ export async function updateTask(taskId, patch = {}, options = {}) {
           throw new Error(`illegal-transition：${from} → ${next.status}`);
         }
       }
-      if (next.status === 'queued') t.queuedAt = now;
+      if (next.status === 'queued') { t.queuedAt = now; t.eligibleAt = now; }
       if (next.status === 'running') t.startedAt = now;
       t.finishedAt = ['done', 'failed', 'timeout', 'canceled', 'abandoned'].includes(next.status) ? now : '';
     }
@@ -604,17 +613,35 @@ export function recentTaskResults({ agentId = '', maxAgeSec = 900, limit = 50 } 
 }
 
 export async function recoverInterruptedTasks() {
+  if (BOOT_RECOVERED) return [];
+  BOOT_RECOVERED = true;
   const recovered = [];
   const now = new Date().toISOString();
   await mutateTasks((d) => {
     for (const t of Object.values(d.tasks)) {
-      if (normalizeTaskStatus(t.status) !== 'running') continue;
+      if (!t) continue;
+      const st = normalizeTaskStatus(t.status);
+      if (st === 'queued') {
+        // 服务重启时仍处于 queued 的任务没有 worker，必须标记恢复，否则会永久卡在 queued。
+        if (!t.reason) {
+          t.reason = 'interrupted';
+          t.resumePhase = String(t.phase || '');
+          t.recoveredAt = now;
+          recovered.push(t.taskId);
+        }
+        t.queuedAt = now;
+        t.eligibleAt = now;
+        t.updatedAt = now;
+        t.heartbeatAt = now;
+        continue;
+      }
+      if (st !== 'running') continue;
       const phase = String(t.phase || '');
       if (/sending|sent|generating|monitor|wait-reply|retrying/i.test(phase)) {
         t.status = 'timeout';
         t.phase = 'timeout';
         t.reason = 'resume-uncertain';
-        t.error = '进程重启：原 attempt 可能已发送，禁止重发；请人工确认会话';
+        t.error = '进程重启：原 attempt 可能已发送，禁止重发；请用户本人确认会话';
         t.deliveryState = 'expired';
         t.expiredAt = now;
         t.finishedAt = now;
@@ -626,6 +653,7 @@ export async function recoverInterruptedTasks() {
         t.startedAt = '';
         t.finishedAt = '';
         t.queuedAt = now;
+        t.eligibleAt = now;
       }
       t.updatedAt = now;
       t.heartbeatAt = now;

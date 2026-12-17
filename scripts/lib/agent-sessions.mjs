@@ -6,6 +6,7 @@ import { listTargets, createChatPage, createChatPageInWindow, createWindowWithPa
 import { tabsHealth, registerTab, unregisterTab, touchTab, markTabIdle, isInFlight, inflightSnapshot, setLastReclaimAt, readMeta, patchMeta } from './tab-registry.mjs';
 import { readTasks } from './task-store.mjs';
 import { acquireFileLock } from './file-lock.mjs';
+import { clearIdleReclaim } from './idle-reclaim.mjs';
 
 const PROC = globalThis['pro' + 'cess'] || {};
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -234,6 +235,7 @@ async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new
     });
   } catch { /* 登记失败不影响创建；glm_status 会告警不一致 */ }
   auditWindow({ action: 'create-page', agentId, targetId: page.id, windowId, url: page.url || url || '', purpose });
+  try { clearIdleReclaim(agentId); } catch { /* ignore */ }
   return { ...page, windowId };
 }
 
@@ -1094,7 +1096,7 @@ export async function ensureAgentPage(agentId, options = {}) {
       const list = await listTargets();
       const hit = list.find((t) => t.id === rec.targetId && t.type === 'page');
       if (hit && isCrashPage(hit)) {
-        throw new Error(`页面崩溃：agent ${agentId} 的标签页不可用，请手动关闭该标签页后重试`);
+        throw new Error(`页面崩溃：agent ${agentId} 的标签页不可用；请告知用户/维护者关闭崩溃标签页后重试`);
       }
       const hitCid = conversationIdFromUrl(hit && hit.url);
       const sameConversation = rec.conversationId ? hitCid === rec.conversationId : isBlankPage(hit);
@@ -1111,7 +1113,10 @@ export async function ensureAgentPage(agentId, options = {}) {
           r.updatedAt = nowIso();
           return r;
         });
-        if (updated) return { ...hit, agentId, createdBy: rec.createdBy, code: rec.code };
+        if (updated) {
+          try { clearIdleReclaim(agentId); } catch { /* ignore */ }
+          return { ...hit, agentId, createdBy: rec.createdBy, code: rec.code };
+        }
       }
       if (!create && hit && /chatglm\.cn/i.test(hit.url || '')) {
         return { ...hit, agentId, createdBy: rec.createdBy, code: rec.code, drift: true };
@@ -1209,6 +1214,7 @@ export async function ensureAgentPage(agentId, options = {}) {
           });
         } catch { /* ignore */ }
       }
+      try { clearIdleReclaim(agentId); } catch { /* ignore */ }
       return { ...latest, agentId, createdBy: rec.createdBy, code: rec.code, recovered: true, driftedTargetId: oldTargetId };
     } catch (e) {
       if (page) { try { await closeManagedTab(page.id); } catch { /* ignore */ } }
@@ -1255,6 +1261,7 @@ export async function ensureAgentPage(agentId, options = {}) {
               cid: conversationIdFromUrl(pick.url || ''),
             });
           } catch { /* 登记失败不阻断认领；status 会告警 */ }
+          try { clearIdleReclaim(agentId); } catch { /* ignore */ }
           return { ...pick, agentId, createdBy: 'mcp', code: result.code };
         }
       }
@@ -1272,7 +1279,7 @@ export async function ensureAgentPage(agentId, options = {}) {
   const first = await waitPageProbe(firstTarget.webSocketDebuggerUrl, { timeoutSec: 15 });
   if (!first.ok) {
     try { await closeManagedTab(page.id); } catch { /* ignore */ }
-    if (first.loginRequired) throw new Error('会话未登录，请先在 Chrome 登录 chatglm.cn');
+    if (first.loginRequired) throw new Error('会话未登录，请告知用户本人在 Chrome 中登录 chatglm.cn 后重试');
     throw new Error('新标签页未就绪（' + first.reason + '），已关闭，请重试');
   }
   const latest = (await listTargets()).find((t) => t.id === page.id);
@@ -1285,7 +1292,7 @@ export async function ensureAgentPage(agentId, options = {}) {
     : await waitPageProbe(latest.webSocketDebuggerUrl, { timeoutSec: 10 });
   if (!ready.ok) {
     try { await closeManagedTab(page.id); } catch { /* ignore */ }
-    if (ready.loginRequired) throw new Error('会话未登录，请先在 Chrome 登录 chatglm.cn');
+    if (ready.loginRequired) throw new Error('会话未登录，请告知用户本人在 Chrome 中登录 chatglm.cn 后重试');
     throw new Error('新标签页未就绪（' + ready.reason + '），已关闭，请重试');
   }
   if (!isBlankUrl(latest.url) || ready.userCount !== 0) {

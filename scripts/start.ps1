@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('visible', 'hidden')][string]$Mode = 'visible',
     [ValidateSet('auto', 'builtin', 'external')][string]$Launcher = 'auto',
     [switch]$Mcp,
@@ -604,6 +604,9 @@ if ($StatusLine) {
     if ($st -and $st.mcpHostPid) { $hostPid = [int]$st.mcpHostPid }
     if ($h) {
         Write-Host ('MCP: running pid=' + $h.pid + ' mode=' + $h.mode + ' owner=' + $h.ownerPid + ' host=' + $hostPid)
+        if ([int]$h.ownerPid -eq 0) {
+            Write-Host '[i] background MCP running; Start visible/hidden takes it over.' -ForegroundColor Yellow
+        }
     } else {
         Write-Host 'MCP: stopped'
     }

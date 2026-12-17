@@ -13,7 +13,7 @@ import { listAgents, reclaimTabs, adoptRecordedTabs, migrateSharedCids } from '.
 import { readGuardState } from './lib/chrome-guard.mjs';
 import { adoptStartupPage } from './lib/tab-registry.mjs';
 import { recoverInterruptedTasks, readTasks } from './lib/task-store.mjs';
-import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, localTaskIds } from './lib/server-tools.mjs';
+import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds } from './lib/server-tools.mjs';
 import { dropPendingAllocations } from './lib/agent-sessions.mjs';
 import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
 import { checkLocalRequest } from './lib/local-origin.mjs';
@@ -47,6 +47,8 @@ function readVersion() {
 const VERSION = readVersion();
 const startedAt = Date.now();
 let lastTickAt = startedAt;
+let lastPatrolAt = 0;
+let lastPatrol = null;
 // 0.8.8：stdio 与 HTTP 只能有一个执行进程；stdio 锁存在且存活时 HTTP 拒绝启动。
 try {
   const stdioLock = path.join(ROOT, 'output', 'mcp.lock');
@@ -67,10 +69,22 @@ const handleRpc = makeRpcHandler({ version: VERSION, log });
 // 0.8.10-fixed：MCP Streamable HTTP 的服务端通知通道（GET /mcp SSE）。
 // 客户端建立长连接后，任务状态变化会推送 notifications/glm/task；同时发标准 notifications/message。
 const sseClients = new Set();
-const SSE_MAX = 8;
+function sseMaxClients() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+    return Math.min(256, Math.max(8, Math.floor(Number(c.sseMaxClients)) || 64));
+  } catch { return 64; }
+}
 let sseSeq = 0;
 function sseWrite(res, payload) {
-  try { res.write('event: message\ndata: ' + JSON.stringify(payload) + '\n\n'); } catch { /* ignore */ }
+  try {
+    res.write('event: message\ndata: ' + JSON.stringify(payload) + '\n\n');
+    return true;
+  } catch {
+    try { res.end(); } catch { /* ignore */ }
+    sseClients.delete(res);
+    return false;
+  }
 }
 function broadcast(payload) {
   for (const res of sseClients) sseWrite(res, payload);
@@ -127,6 +141,10 @@ const server = http.createServer(async (req, res) => {
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
         lastTickAt: new Date(lastTickAt).toISOString(),
         tickAgeSec: Math.max(0, Math.round((Date.now() - lastTickAt) / 1000)),
+        lastPatrolAt: lastPatrolAt ? new Date(lastPatrolAt).toISOString() : '',
+        patrolAgeSec: lastPatrolAt ? Math.max(0, Math.round((Date.now() - lastPatrolAt) / 1000)) : null,
+        patrol: lastPatrol,
+        sseClients: sseClients.size,
         gate: taskGateStats(),
         agents: Object.keys(agents),
         agentCount: Object.keys(agents).length,
@@ -141,8 +159,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && req.url === '/mcp') {
       // SSE 服务端通知通道：客户端订阅后接收任务状态变化。
-      if (sseClients.size >= SSE_MAX) {
-        sendJson(res, 503, { ok: false, error: 'sse-limit', max: SSE_MAX });
+      const sseMax = sseMaxClients();
+      if (sseClients.size >= sseMax) {
+        sendJson(res, 503, { ok: false, error: 'sse-limit', max: sseMax });
         return;
       }
       res.writeHead(200, {
@@ -155,8 +174,11 @@ const server = http.createServer(async (req, res) => {
       const id = ++sseSeq;
       sseClients.add(res);
       log('sse client connected #' + id + ' total=' + sseClients.size);
-      const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 15000);
+      const ping = setInterval(() => {
+        try { res.write(': ping\n\n'); } catch { try { clearInterval(ping); } catch { /* ignore */ } sseClients.delete(res); }
+      }, 15000);
       if (ping.unref) ping.unref();
+      res.on('error', () => { try { clearInterval(ping); } catch { /* ignore */ } sseClients.delete(res); });
       req.on('close', () => {
         clearInterval(ping);
         sseClients.delete(res);
@@ -288,17 +310,41 @@ server.listen(PORT, HOST, () => {
       .catch(() => {});
   }, 800).unref();
   setTimeout(() => {
-    resumeOrphanedTasks()
+    resumeOrphanedTasks({ boot: true })
       .then((r) => { lastTickAt = Date.now(); if (r.resumed.length || r.abandoned.length) log('resume orphaned tasks: ' + JSON.stringify(r)); })
       .catch((e) => log('resume orphaned tasks failed: ' + String(e && e.message || e)));
     resumeDoneApplies()
       .then((ids) => { if (ids.length) log('resume done applies: ' + JSON.stringify(ids)); })
       .catch((e) => log('resume done applies failed: ' + String(e && e.message || e)));
   }, 1500).unref();
+  // 0.8.11：每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（默认 30s，可配 patrolIntervalSec）。
+  let patrolMs = 30000;
+  try {
+    const pc = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const patrolSec = Math.min(600, Math.max(5, Math.floor(Number(pc.patrolIntervalSec)) || 30));
+    patrolMs = patrolSec * 1000;
+  } catch { /* default 30s */ }
+  let patrolRunning = false;
+  const runPatrol = () => {
+    if (patrolRunning) return;
+    patrolRunning = true;
+    patrolTasksAndSessions()
+      .then((stats) => {
+        lastPatrolAt = Date.now();
+        lastPatrol = stats;
+        try { broadcastTaskChanges(); } catch { /* ignore */ }
+        if (stats.active || stats.queued || stats.grabbed || stats.cacheBackfilled || stats.cacheSynced) {
+          log('patrol ' + JSON.stringify(stats));
+        }
+      })
+      .catch((e) => log('patrol failed: ' + String(e && e.message || e)))
+      .finally(() => { patrolRunning = false; });
+  };
   const reconcileTimer = setInterval(() => {
     resumeOrphanedTasks()
       .then(() => { lastTickAt = Date.now(); })
       .catch((e) => log('reconcile failed: ' + String(e && e.message || e)));
+    if (!lastPatrolAt || Date.now() - lastPatrolAt >= patrolMs) runPatrol();
   }, 2000);
   reconcileTimer.unref();
   const doneApplyTimer = setInterval(() => {
@@ -311,6 +357,7 @@ server.listen(PORT, HOST, () => {
       .catch((e) => log('delivery reconcile failed: ' + String(e && e.message || e)));
   }, 5000);
   deliveryTimer.unref();
+  setTimeout(runPatrol, 2000).unref();
   // 0.8.9：不再使用 1 小时 reclaimTimer；watchdog 每 15s 处理空闲回收。
 });
 

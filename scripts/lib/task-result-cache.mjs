@@ -46,6 +46,8 @@ export function putResult(task = {}, { ttlSec = DEFAULT_TTL_SEC } = {}) {
     result: String(task.result),
     updatedAt: String(task.updatedAt || now),
     cachedAt: now,
+    deliveryState: String(task.deliveryState || ''),
+    deliveredAt: String(task.deliveredAt || ''),
     expiresAt: Date.now() + ttl * 1000,
   };
   write(d);
@@ -64,4 +66,26 @@ export function listResults({ agentId = '', ttlSec = DEFAULT_TTL_SEC, limit = 50
 export function cacheInfo() {
   const d = read();
   return { file: FILE, ttlSec: DEFAULT_TTL_SEC, count: Object.keys(d.results || {}).length };
+}
+
+export function getResult(taskId, { ttlSec = DEFAULT_TTL_SEC } = {}) {
+  const id = String(taskId || '');
+  if (!id) return null;
+  const d = prune(read(), ttlSec);
+  return d.results && d.results[id] ? { ...d.results[id] } : null;
+}
+
+// 任务记录缺失时，缓存回退取回结果即视为交付；只更新缓存自身，不伪造 tasks.json 记录。
+export function markDelivered(taskId, at = new Date().toISOString()) {
+  const id = String(taskId || '');
+  if (!id) return null;
+  const d = prune(read());
+  const r = d.results && d.results[id];
+  if (!r) return null;
+  if (r.deliveryState !== 'delivered') {
+    r.deliveryState = 'delivered';
+    r.deliveredAt = String(at || new Date().toISOString());
+    write(d);
+  }
+  return { ...r };
 }

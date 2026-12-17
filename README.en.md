@@ -2,7 +2,7 @@
 
 A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.8.10-fixed-v6` · [中文](README.md)
+Current version: `0.8.11` · [中文](README.md)
 
 > Unofficial open-source project. Not affiliated with Zhipu AI, GLM or chatglm.cn. Use must comply with chatglm.cn's terms of service.
 
@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 The installer creates `config.json` from `config.example.json` (if missing) and guides you through sign-in / MCP configuration.
 
-## Start
+## Start (user/maintainer only; agents only call MCP tools)
 
 ```bat
 scripts\start.bat -visible    :: first-time sign-in / page status
@@ -52,10 +52,18 @@ MCP endpoint: `http://127.0.0.1:9030/mcp`
 
 ## Single-instance launcher and takeover
 
-- Repeated launch commands do not open extra menu/status/hidden windows: if a host or MCP is already running, they exit 0.
-- When only the background `scripts\start.bat -mcp-bg` service is running, manual `-mcp` / `-visible` / `-hidden` **forcibly take over**: the old background MCP is stopped and the new manual host owns the MCP (in-flight tasks are interrupted with a warning).
+- Double-clicking `start.bat` with no arguments always opens the menu; it also opens while only the background `mcp-bg` service is running, with a hint that choosing 1/2 will take it over.
+- When a visible/hidden host already exists, repeated launch commands do not open extra menu/status/hidden windows: they exit 0.
+- When only the background `scripts\start.bat -mcp-bg` service is running, menu choices 1/2 or manual `-mcp` / `-visible` / `-hidden` **forcibly take over**: the old background MCP is stopped and the new manual host owns the MCP (in-flight tasks are interrupted with a warning).
 - If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
 - MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
+
+## Delegated tasks and page state (0.8.11)
+
+- Agents only call MCP tools to submit/query/wait; the plugin launches Chrome, creates/recovers/activates pages, monitors and delivers. Agents must not run `ensure-page.mjs` / `start.bat` or manipulate Chrome.
+- After idle reclaim, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` without creating a page; submit `glm_ask` / `glm_review` directly.
+- When the page is missing, the user/maintainer can still run `start.bat -visible`/menu; agents only submit MCP tasks. Task pages are protected while in flight (idle watchdog skips `isInFlight` pages); if a page is lost or drifts during wait, the plugin reopens the original conversation, resumes wait with the original baseline (up to 2 recoveries), and never resends the message.
+- For async tasks use `glm_wait(taskId)` (marks delivered on retrieval, including cache fallback); `glm_status(taskId)` is read-only and falls back to the cache without changing delivery state.
 
 ## Chrome Profile
 

@@ -70,7 +70,7 @@ export async function findChatPage() {
 export async function createChatPage(url = CHAT_URL) {
   const created = await httpJson('PUT', '/json/new?' + encodeURIComponent(url));
   if (!created || !created.webSocketDebuggerUrl) {
-    throw new Error('无法新建 chatglm 页面，请确认 Chrome 以 CDP 模式运行（start.bat -visible）');
+    throw new Error('无法新建 chatglm 页面：Chrome/CDP 状态异常；请重试，仍失败请告知用户/维护者检查 Chrome');
   }
   return created;
 }
@@ -221,8 +221,16 @@ function sendCommandNode(wsUrl, method, params = {}, timeoutSec = 600) {
       if (obj.error) finish(reject, new Error(typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error)));
       else finish(resolve, obj.result);
     };
-    ws.onerror = () => finish(reject, new Error('cdp-disconnected：CDP WebSocket 连接错误（' + method + '；Chrome/页面可能被重启或关闭，会话 cid 已保留，重试即可）'));
-    ws.onclose = () => finish(reject, new Error('cdp-disconnected：CDP WebSocket 已关闭（' + method + '；Chrome/页面可能被重启或关闭，会话 cid 已保留，重试即可）'));
+    ws.onerror = () => {
+      const err = new Error('cdp-disconnected：CDP WebSocket 连接错误（' + method + '；Chrome/页面可能被重启或关闭，会话 cid 已保留，重试即可）');
+      err.code = 'cdp-disconnected';
+      finish(reject, err);
+    };
+    ws.onclose = () => {
+      const err = new Error('cdp-disconnected：CDP WebSocket 已关闭（' + method + '；Chrome/页面可能被重启或关闭，会话 cid 已保留，重试即可）');
+      err.code = 'cdp-disconnected';
+      finish(reject, err);
+    };
   });
 }
 
@@ -307,5 +315,5 @@ export async function waitForChatPage({ timeoutSec = 15 } = {}) {
     } catch { /* CDP 尚未就绪 */ }
     await new Promise((r) => setTimeout(r, 800));
   }
-  throw new Error('未找到 chatglm.cn 页面：请先运行 start.bat -visible 或 OpenChromeMcp2 -Mode 10');
+  throw new Error('未找到 chatglm.cn 页面：请重试，仍失败请告知用户/维护者检查 Chrome');
 }

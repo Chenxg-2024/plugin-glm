@@ -9,6 +9,7 @@ import { closeManagedTab, probeTabState, listAgentRecords } from './agent-sessio
 import { readTasks, scanOrphansPeriodic } from './task-store.mjs';
 import { readGuardState, readLedger } from './chrome-guard.mjs';
 import { probeCdp } from './chrome-provider.mjs';
+import { markIdleReclaim } from './idle-reclaim.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(ROOT, 'scripts', 'chrome-guard.mjs');
@@ -192,12 +193,23 @@ export async function adoptUnmanagedChatPages(now, targets) {
   return adopted;
 }
 
+function busyAgentsOf(tasks = {}) {
+  const out = new Set();
+  for (const t of Object.values(tasks || {})) {
+    if (t && ['queued', 'running'].includes(String(t.status || ''))) out.add(String(t.agentId || ''));
+  }
+  return out;
+}
+
+export function isIdleCloseProtected(id, tab, busyAgents = new Set()) {
+  if (!id || !tab) return true;
+  if (isInFlight(id)) return true;
+  return !!(tab.agentId && busyAgents && busyAgents.has(String(tab.agentId)));
+}
+
 async function closeIdlePages(now, targets, tasks) {
   const tabs = tabsHealth().tabs || {};
-  const busyAgents = new Set();
-  for (const t of Object.values(tasks || {})) {
-    if (t && ['queued', 'running'].includes(String(t.status || ''))) busyAgents.add(String(t.agentId || ''));
-  }
+  const busyAgents = busyAgentsOf(tasks);
   const byId = new Map(targets.map((t) => [t.id, t]));
   const closed = [];
   for (const [id, tab] of Object.entries(tabs)) {
@@ -206,7 +218,7 @@ async function closeIdlePages(now, targets, tasks) {
     if (tab.reclaimPolicy === 'never') { try { touchTab(id); } catch { /* ignore */ } continue; }
     const target = byId.get(id);
     if (!target) { try { unregisterTab(id); } catch { /* ignore */ } continue; }
-    if (tab.agentId && busyAgents.has(String(tab.agentId))) continue;
+    if (isIdleCloseProtected(id, tab, busyAgents)) continue;
     const last = Date.parse(tab.lastActiveAt || tab.createdAt || '') || 0;
     if (last && now - last < idleMs()) continue;
     const failedAt = closeFailedAt.get(id) || 0;
@@ -217,9 +229,13 @@ async function closeIdlePages(now, targets, tasks) {
     if (activity.error) continue;
     if (activity.draft) { try { touchTab(id); } catch { /* ignore */ } continue; }
     if (activity.lastInput && now - activity.lastInput < 30000) continue;
+    // 关闭前再读一次最新任务，防止快照过期/新任务刚启动的 TOCTOU 窗口。
+    if (isIdleCloseProtected(id, tab, busyAgentsOf(readTasks().tasks || {}))) continue;
+    if (isInFlight(id)) continue;
     const ok = await closeManagedTab(id);
     if (ok) {
       closed.push(id);
+      try { markIdleReclaim({ agentId: tab.agentId || '', targetId: id, cid: tab.cid || '', at: now }); } catch { /* ignore */ }
       log({ action: 'idle-close', targetId: id, agentId: tab.agentId || '', cid: tab.cid || '', windowId: tab.windowId || 0, reason: 'idle-3m' });
     } else {
       closeFailedAt.set(id, now);

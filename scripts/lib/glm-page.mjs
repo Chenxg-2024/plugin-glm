@@ -465,11 +465,11 @@ export async function ensureLoggedIn(wsUrl) {
   if (state.loginState === 'in') return state;
   if (state.loginState === 'out') {
     throw new Error(
-      '未登录 chatglm.cn（profile: ' + profileDir + '）：请先在 Chrome 窗口中登录后再调用（登录态保存在当前浏览器配置目录）。'
+      '未登录 chatglm.cn（profile: ' + profileDir + '）：请告知用户本人在 Chrome 窗口中登录后再调用（登录态保存在当前浏览器配置目录）。'
     );
   }
   throw new Error(
-    '无法确认登录态（profile: ' + profileDir + '）：页面可能仍在加载或结构已变化；请打开 start.bat -visible 查看状态页与登录证据后重试。'
+    '无法确认登录态（profile: ' + profileDir + '）：页面可能仍在加载或结构已变化；请先 glm_status 重试，仍失败请告知用户/维护者查看状态页与登录证据。'
   );
 }
 
@@ -737,27 +737,32 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
   })()`;
   const wait = JSON.parse(await evaluate(wsUrl, expr, Math.max(60, timeoutSec) + 30));
   if (!wait.ok) {
-    if (wait.error === 'login-required') throw new Error('登录已失效：请在 Chrome 中重新登录 chatglm.cn 后再调用。');
+    if (wait.error === 'login-required') throw new Error('登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。');
     if (wait.error === 'conversation-drift-during-wait') {
-      throw new Error('等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。');
+      const err = new Error('等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。');
+      err.code = 'conversation-drift-during-wait';
+      throw err;
     }
     if (wait.error === 'answer-stopped') {
-      throw new Error('回复已停止（阶段 stopped），不交付半截答案；请重试或人工确认会话。');
+      throw new Error('回复已停止（阶段 stopped），不交付半截答案；请用户本人确认会话，或通过 MCP 用 force:true 重新提交。');
     }
     throw new Error('等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）');
   }
   return wait;
 }
 
-export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = '') {
+export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = '', opts = {}) {
   const started = await startPrompt(wsUrl, prompt, expectedCid);
   if (!started.ok) {
-    if (started.error === 'login-required') throw new Error('登录已失效：请在 Chrome 中重新登录 chatglm.cn 后再调用。');
+    if (started.error === 'login-required') throw new Error('登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。');
     if (started.error === 'conversation-drift') throw new Error('页面会话已漂移，已拒绝发送：' + (started.currentCid || '空白/首页'));
     if (started.error === 'not-blank') throw new Error('页面不是空白新会话，已拒绝发送');
     throw new Error('发送失败：' + (started.error || '未知原因'));
   }
-  const reply = await waitForReply(wsUrl, started, timeoutSec, expectedCid);
+  if (typeof opts.onStarted === 'function') await opts.onStarted(started);
+  const reply = typeof opts.waitReply === 'function'
+    ? await opts.waitReply(wsUrl, started, timeoutSec, expectedCid)
+    : await waitForReply(wsUrl, started, timeoutSec, expectedCid);
   return { ...reply, startedUrl: started.url, beforeUsers: started.beforeUsers, beforeAnswers: started.beforeAnswers };
 }
 
@@ -852,7 +857,7 @@ export async function uploadFilesViaSequence(wsUrl, absFiles) {
   throw new Error('附件上传失败：' + ((last && last.error) || 'unknown') + ' ' + JSON.stringify((last && last.cards) || []));
 }
 
-export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, beforeSend, expectedCid = '') {
+export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, beforeSend, expectedCid = '', opts = {}) {
   if (typeof beforeSend !== 'function') {
     throw new Error('uploadAndAsk 缺少发送前校验（beforeSend 必传）');
   }
@@ -860,6 +865,6 @@ export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, 
   if (!before.modelDeep) await ensureDeepModel(wsUrl);
   const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)));
   await beforeSend();
-  const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid);
+  const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid, opts);
   return { text: reply.text, cards, elapsedSec: reply.elapsedSec, startedUrl: reply.startedUrl || '', adoptedCid: reply.adoptedCid || '' };
 }
