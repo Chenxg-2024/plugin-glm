@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { putResult, markDelivered as markCacheDelivered } from './task-result-cache.mjs';
 import { acquireFileLock } from './file-lock.mjs';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let FILE = path.join(ROOT, 'output', 'tasks.json');
@@ -16,9 +17,7 @@ function lockFile() { return FILE + '.lock'; }
 
 function logEvent(event) {
   try {
-    fs.mkdirSync(path.dirname(LOG), { recursive: true });
-    try { if (fs.statSync(LOG).size > 10 * 1024 * 1024) fs.renameSync(LOG, LOG + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(LOG, event, { rootDir: path.dirname(LOG) });
   } catch { /* ignore */ }
 }
 let chain = Promise.resolve();
@@ -42,11 +41,25 @@ function writeUnsafe(data) {
   try { if (fs.existsSync(FILE)) fs.copyFileSync(FILE, FILE + '.bak'); } catch { /* ignore */ }
   const tmp = FILE + '.' + process.pid + '.' + Date.now() + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, FILE);
-  try {
-    const audit = path.join(ROOT, 'output', 'write-audit.log');
-    fs.appendFileSync(audit, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, file: FILE, marker: 'mutateTasks' }) + '\n', 'utf8');
-  } catch { /* best effort */ }
+  let renamed = false;
+  let lastErr = null;
+  for (let i = 0; i < 6; i++) {
+    try {
+      fs.renameSync(tmp, FILE);
+      renamed = true;
+      break;
+    } catch (e) {
+      lastErr = e;
+      const code = String((e && e.code) || '');
+      if (!['EPERM', 'EACCES', 'EBUSY', 'ENOENT'].includes(code)) break;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40); }
+      catch { const end = Date.now() + 40; while (Date.now() < end) { /* spin */ } }
+    }
+  }
+  if (!renamed) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw lastErr || new Error('tasks.json 写入重命名失败');
+  }
 }
 
 export function readTasks() { return readUnsafe(); }
@@ -107,7 +120,7 @@ export function validateTaskTransition(from, to, reason = '', ctx = {}) {
   if (a === 'queued' && b === 'failed' && ['window-full', 'chrome-unavailable', 'request-file-changed', 'preflight-failed'].includes(r)) return 'ok';
   if (a === 'running' && ['done', 'failed', 'timeout', 'canceled', 'abandoned'].includes(b)) return 'ok';
   if (a === 'running' && b === 'queued' && recovery && r === 'interrupted') return 'ok';
-  if (['failed', 'timeout', 'canceled', 'abandoned'].includes(a) && b === 'queued' && r === 'retry') return 'ok';
+  if (['failed', 'timeout', 'canceled'].includes(a) && b === 'queued' && r === 'retry') return 'ok';
   if (a === 'failed' && b === 'abandoned') return 'ok';
   return 'illegal';
 }
@@ -339,6 +352,11 @@ export async function completeTask(taskId, patch = {}) {
     const t = d.tasks[taskId];
     if (!t) return;
     const from = normalizeTaskStatus(t.status);
+    if (from === 'done' && String(t.result || '').trim()) {
+      out = { ...t };
+      needsDone = !!t.doneRequested;
+      return;
+    }
     if (!['queued', 'running', 'done'].includes(from)) { out = { ...t }; needsDone = !!t.doneRequested; return; }
     Object.assign(t, patch, {
       status: 'done', phase: String(patch.phase || 'replied'), finishedAt: now, updatedAt: now, heartbeatAt: now,
@@ -637,14 +655,33 @@ export async function recoverInterruptedTasks() {
       }
       if (st !== 'running') continue;
       const phase = String(t.phase || '');
-      if (/sending|sent|generating|monitor|wait-reply|retrying/i.test(phase)) {
-        t.status = 'timeout';
-        t.phase = 'timeout';
-        t.reason = 'resume-uncertain';
-        t.error = '进程重启：原 attempt 可能已发送，禁止重发；请用户本人确认会话';
-        t.deliveryState = 'expired';
-        t.expiredAt = now;
-        t.finishedAt = now;
+      const cid = String(t.cid || t.conversationId || '');
+      if (/sending|sent|generating|monitor|wait-reply|retrying|recover-wait/i.test(phase)) {
+        if (cid && !/^sending$/i.test(phase)) {
+          // 0.9.0 P0：已发送且有 cid 的任务重启后不再放弃，改 recover-wait 由收集 worker 按 cid 重开取回（不重发）。
+          t.status = 'running';
+          t.phase = 'recover-wait';
+          t.reason = 'interrupted';
+          t.resumePhase = /^recover-wait$/i.test(phase) ? String(t.resumePhase || 'sent') : phase;
+          t.error = '';
+          t.heartbeatAt = now;
+          t.updatedAt = now;
+          t.monitor = {
+            ...(t.monitor || {}),
+            unknownSince: null,
+            recoveredAt: now,
+            pageMissingTicks: 0,
+            lastRecoverError: '',
+          };
+        } else {
+          t.status = 'timeout';
+          t.phase = 'timeout';
+          t.reason = 'resume-uncertain';
+          t.error = '进程重启：原 attempt 可能已发送，禁止重发；请用户本人确认会话';
+          t.deliveryState = 'expired';
+          t.expiredAt = now;
+          t.finishedAt = now;
+        }
       } else {
         t.resumePhase = phase;
         t.status = 'queued';

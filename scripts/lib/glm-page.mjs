@@ -138,6 +138,7 @@ export async function pageStatus({ withBody = false, wsUrl = '' } = {}) {
       sessionTitle,
       sidebarOpen,
       assistantCount: msgs.length,
+      userMsgCount: document.querySelectorAll('.user-message-item').length,
       pendingFiles: cards,
       answerText,
       thinkingText,
@@ -275,28 +276,44 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
     const newTitle = ${target};
     const originalUrl = location.href;
     const init = parseChatUrl(originalUrl);
+    const renameVisible = () => {
+      const el = document.querySelector('.conversation-rename__textarea');
+      return !!(el && (el.offsetWidth || el.offsetHeight));
+    };
+    try {
     if (!expected && (!init.blank || document.querySelectorAll('.user-message-item').length > 0)) {
       return JSON.stringify({ ok: false, error: 'not-blank', url: originalUrl });
     }
+    if (renameVisible() && window.__glmRenameOwned !== true) {
+      return JSON.stringify({ ok: false, error: 'rename-modal-open-user' });
+    }
 
     let idx = -1;
+    let fast = false;
     if (expected) {
-      const rows = [...document.querySelectorAll('.sidebar-recent__row')];
-      const n = Math.min(rows.length, 60);
-      for (let i = 0; i < n; i++) {
-        const rr = document.querySelectorAll('.sidebar-recent__row')[i];
-        if (!rr) continue;
-        rr.click();
-        await sleep(600);
-        if (parseChatUrl(location.href).cid === expected) { idx = i; break; }
+      const curCid = parseChatUrl(location.href).cid;
+      if (curCid === expected) {
+        const sel0 = document.querySelector('.sidebar-recent__row--selected');
+        if (sel0 && (sel0.offsetWidth || sel0.offsetHeight)) fast = true;
       }
-      if (idx < 0) {
-        try { location.href = originalUrl; } catch (e) { /* ignore */ }
-        await sleep(900);
-        return JSON.stringify({ ok: false, error: 'cid-not-found', url: location.href });
+      if (!fast) {
+        const rows = [...document.querySelectorAll('.sidebar-recent__row')];
+        const n = Math.min(rows.length, 60);
+        for (let i = 0; i < n; i++) {
+          const rr = document.querySelectorAll('.sidebar-recent__row')[i];
+          if (!rr) continue;
+          rr.click();
+          await sleep(600);
+          if (parseChatUrl(location.href).cid === expected) { idx = i; break; }
+        }
+        if (idx < 0) {
+          try { location.href = originalUrl; } catch (e) { /* ignore */ }
+          await sleep(900);
+          return JSON.stringify({ ok: false, error: 'cid-not-found', url: location.href });
+        }
+        const hit = document.querySelectorAll('.sidebar-recent__row')[idx];
+        if (hit) { hit.click(); await sleep(400); }
       }
-      const hit = document.querySelectorAll('.sidebar-recent__row')[idx];
-      if (hit) { hit.click(); await sleep(400); }
     }
 
     if (!expected) {
@@ -307,8 +324,7 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       || [...document.querySelectorAll('.sidebar-recent__row')][idx >= 0 ? idx : 0];
     if (!selected) return JSON.stringify({ ok: false, error: 'no-session-row' });
     const before = selected.getAttribute('aria-label') || '';
-    selected.click();
-    await sleep(350);
+    if (!fast) { selected.click(); await sleep(350); }
     const selNow = document.querySelector('.sidebar-recent__row--selected') || selected;
     const trigger = selNow.querySelector('.conversation-action-trigger')
       || selNow.parentElement?.querySelector('.conversation-action-trigger');
@@ -344,20 +360,15 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
         const cancel = [...document.querySelectorAll('button')].find(b => /取消/.test((b.innerText || '').trim()) && (b.offsetWidth || b.offsetHeight));
         if (cancel) cancel.click();
         await sleep(200);
-        window.__glmRenameOwned = false;
         return JSON.stringify({ ok: true, sameTitle: true, title: newTitle, before, cid: parseChatUrl(location.href).cid, url: location.href });
       }
       return JSON.stringify({ ok: false, error: 'no-confirm', currentTitle: curTitle });
     }
     confirm.click();
     // 保存后必须确认弹窗消失；残留弹窗会遮挡输入区，严禁继续。
-    const renameVisible = () => {
-      const el = document.querySelector('.conversation-rename__textarea');
-      return !!(el && (el.offsetWidth || el.offsetHeight));
-    };
     let modalGone = false;
-    for (let i = 0; i < 8; i++) {
-      await sleep(300);
+    for (let i = 0; i < 25; i++) {
+      await sleep(120);
       if (!renameVisible()) { modalGone = true; break; }
     }
     if (!modalGone) {
@@ -376,7 +387,6 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         await sleep(200);
       }
-      window.__glmRenameOwned = false;
       if (renameVisible()) {
         return JSON.stringify({ ok: false, error: 'rename-modal-stuck', url: location.href });
       }
@@ -385,15 +395,20 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
 
     // 改名后必须按新标题找回并点击该会话，确认它真的被选中。
     let targetRow = null;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 12; i++) {
       targetRow = [...document.querySelectorAll('.sidebar-recent__row')]
         .find(el => ((el.getAttribute('aria-label') || el.innerText || '').trim()) === newTitle);
       if (targetRow) break;
-      await sleep(400);
+      await sleep(180);
     }
     if (!targetRow) return JSON.stringify({ ok: false, error: 'title-not-visible', url: location.href });
     targetRow.click();
-    await sleep(800);
+    for (let i = 0; i < 8; i++) {
+      await sleep(100);
+      const srow = document.querySelector('.sidebar-recent__row--selected') || targetRow;
+      const stitle = (srow.getAttribute('aria-label') || (srow.innerText || '').trim() || '').trim();
+      if (stitle === newTitle) break;
+    }
 
     const afterRow = document.querySelector('.sidebar-recent__row--selected') || targetRow;
     const afterTitle = (afterRow.getAttribute('aria-label') || (afterRow.innerText || '').trim() || '').trim();
@@ -414,6 +429,7 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       url: location.href,
       cid: after.cid,
     });
+    } finally { window.__glmRenameOwned = renameVisible(); }
   })()`;
   return JSON.parse(await evaluate(wsUrl, expr, 45));
 }

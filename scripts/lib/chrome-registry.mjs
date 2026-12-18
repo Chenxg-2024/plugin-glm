@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FILE = path.join(ROOT, 'output', 'chrome-instances.json');
@@ -21,9 +22,7 @@ function write(d) {
 }
 function log(event) {
   try {
-    fs.mkdirSync(path.dirname(LOG), { recursive: true });
-    try { if (fs.statSync(LOG).size > 10 * 1024 * 1024) fs.renameSync(LOG, LOG + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(LOG, event, { rootDir: path.dirname(LOG) });
   } catch { /* ignore */ }
 }
 function alive(pid) {

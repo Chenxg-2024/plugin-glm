@@ -1,6 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.8.11`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.9.0`. Chinese: [USAGE.md](USAGE.md).
+
+> 0.9.0: may be managed by `agent-local-memory` (ALM) or preseeded to `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm` when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir`, `/health` identity/scheduler fields, non-interactive idempotent `stop.bat`.
 
 ## 1. Install
 

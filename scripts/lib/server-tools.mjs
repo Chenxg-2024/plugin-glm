@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendJsonLog } from './log-rotate.mjs';
 import { ensureChromeReady } from './heal.mjs';
 import { resolveProfile } from './profile.mjs';
 import { listTargets, evaluate, getWindowForTarget, activateTarget } from './cdp.mjs';
@@ -46,8 +47,9 @@ import {
   buildDoneTitle,
   parseSessionTitle,
   DETECT_GENERATING_JS,
+  ANSWER_EXTRACT_SOURCE,
 } from './glm-page.mjs';
-import { markInFlight, unmarkInFlight, tabsHealth, touchTab } from './tab-registry.mjs';
+import { markInFlight, unmarkInFlight, markRenamePending, unmarkRenamePending, tabsHealth, touchTab } from './tab-registry.mjs';
 import { createTask, createTaskDedup, updateTask, completeTask, finalizeTask, markDelivered, migrateLegacyDeliveryFields, mutateTasks, requestDone, claimDoneApply, renewDoneClaim, clearDoneClaim, markDoneWarning, touchTask, getTask, readTasks, findTaskByPrompt, latestTaskForAgent, recentTaskResults, normalizeTaskStatus, displayTaskState, taskAgeSec, heartbeatAgeSec } from './task-store.mjs';
 import { computeRequestHash, fileContentDigest } from './request-dedup.mjs';
 import { listResults as listCachedResults, cacheInfo, getResult as getCachedTaskResult, putResult as putCachedTaskResult, markDelivered as markCachedDelivered } from './task-result-cache.mjs';
@@ -67,6 +69,7 @@ async function closeManagedTabSafely(targetId, reason) {
     if (!ok) auditLog({ action: 'close-page-miss', reason, targetId: id });
     return ok;
   } catch (e) {
+    if (e && e.code === 'rename-pending') return false;
     auditLog({ action: 'close-page-failed', reason, targetId: id, error: String((e && e.message) || e) });
     return false;
   }
@@ -391,41 +394,80 @@ async function retryTitleIsSame(wsUrl, expectedCid, title, attempts = 3) {
   return false;
 }
 
-async function autoRenameSession(agentId, wsUrl, summary, expectedCid = '', forceTitle = false) {
+async function readSelectedSidebarTitle(wsUrl) {
   try {
-    const rec = listAgentRecords()[agentId];
+    const raw = await evaluate(wsUrl, '(() => { const s = document.querySelector(\'.sidebar-recent__row--selected\'); return s ? String(s.getAttribute(\'aria-label\') || s.innerText || \'\').trim() : \'\'; })()', 5);
+    return String(raw || '').trim();
+  } catch { return ''; }
+}
+
+async function readVisibleSidebarTitles(wsUrl) {
+  try {
+    const raw = await evaluate(wsUrl, `JSON.stringify((() => {
+      return [...document.querySelectorAll('.sidebar-recent__row')]
+        .map((el) => String(el.getAttribute('aria-label') || el.innerText || '').replace(/\\s+/g, ' ').trim())
+        .filter(Boolean);
+    })())`, 5);
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map((s) => ({ title: String(s || '') })).filter((s) => s.title) : [];
+  } catch { return []; }
+}
+
+export async function autoRenameSession(agentId, wsUrl, summary, expectedCid = '', forceTitle = false, opts = {}) {
+  const hooks = titleTestHooks || {};
+  const getRec = () => (hooks.records ? hooks.records[agentId] : listAgentRecords()[agentId]);
+  const audit = (e) => { try { (hooks.audit || auditLog)(e); } catch { /* ignore */ } };
+  const sync = (id, patch, o) => { try { return (hooks.sync || syncAgentSession)(id, patch, o); } catch { return null; } };
+  try {
+    const rec = getRec();
     if (!rec || rec.createdBy !== 'mcp') return { ok: false };
     const preferred = String(rec.preferredTitle || '').trim();
     if (!preferred && rec.renamed) return { ok: false };
     if (!expectedCid) return { ok: false, skipped: 'no-cid' };
     const ver = normalizeVersionString(rec.version || readServerVersion(), readServerVersion()).version;
-    let side = null;
-    try { side = await listSidebarSessions(wsUrl); } catch { /* ignore */ }
-    const currentSelected = String(((side && side.sessions || []).find((s) => s && s.selected) || {}).title || '');
+    let visTitles = [];
+    if (hooks && Array.isArray(hooks.visibleTitles)) visTitles = hooks.visibleTitles.map((t) => (typeof t === 'string' ? { title: t } : t));
+    else if (hooks && typeof hooks.visibleTitles === 'function') visTitles = await hooks.visibleTitles(wsUrl).catch(() => []);
+    else visTitles = await readVisibleSidebarTitles(wsUrl);
+    const side = { sessions: visTitles };
+    const currentTitle = async () => {
+      if (opts && opts.currentTitle !== undefined && opts.currentTitle !== null) return String(opts.currentTitle || '').trim();
+      if (hooks && typeof hooks.readSelectedTitle === 'function') return String(await hooks.readSelectedTitle(wsUrl) || '').trim();
+      return await readSelectedSidebarTitle(wsUrl);
+    };
+    const renameFn = (hooks && typeof hooks.renameImpl === 'function') ? hooks.renameImpl : renameSession;
+    const isSame = async (ws, cid, title) => {
+      if (hooks && typeof hooks.titleIsSameImpl === 'function') return !!(await hooks.titleIsSameImpl(ws, cid, title));
+      return await titleIsSame(ws, cid, title);
+    };
+    const retrySame = async (ws, cid, title) => {
+      for (let i = 0; i < 3; i++) {
+        if (await isSame(ws, cid, title)) return true;
+        if (i < 2) await sleepMs(700);
+      }
+      return false;
+    };
+    const currentSelected = await currentTitle();
     if (preferred) {
       let title = buildSessionTitle(rec.code, preferred, { version: ver });
       title = uniqueTitleForSidebar(title, side, rec, currentSelected || rec.title || '');
       if (String(rec.title || '') === title || currentSelected === title) return { ok: true, skipped: 'same-title', title };
-      let r = await renameSession(wsUrl, title, expectedCid);
+      let r = await renameFn(wsUrl, title, expectedCid);
       if (!r || !r.ok) {
-        const again = await retryTitleIsSame(wsUrl, expectedCid, title);
+        const again = await retrySame(wsUrl, expectedCid, title);
         if (again) r = { ok: true, title, sameTitle: true };
       }
       if (r && r.ok) {
-        syncAgentSession(agentId, {
-          title: r.title || title,
-          renamed: true,
-          originalTitle: rec.originalTitle || preferred,
-        }, { expectedCid });
-        auditLog({ action: 'rename-ok', agentId, cid: expectedCid || '', title: r.title || title, same: !!r.sameTitle });
+        sync(agentId, { title: r.title || title, renamed: true, originalTitle: rec.originalTitle || preferred }, { expectedCid });
+        audit({ action: 'rename-ok', agentId, cid: expectedCid || '', title: r.title || title, same: !!r.sameTitle });
       } else {
-        auditLog({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((r && r.error) || 'unknown'), keepTitle: rec.title || '' });
+        audit({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((r && r.error) || 'unknown'), keepTitle: rec.title || '' });
       }
-      return r || { ok: false };
+      return r && r.ok ? { ...r, ok: true, title } : (r || { ok: false });
     }
-    const current = String(((side && side.sessions || []).find((s) => s && s.selected) || {}).title || rec.title || '');
+    const current = String(currentSelected || rec.title || '');
     if (!rec.defaultTitle && current) {
-      syncAgentSession(agentId, { defaultTitle: current }, { expectedCid });
+      sync(agentId, { defaultTitle: current }, { expectedCid });
       rec.defaultTitle = current;
     }
     if (rec.defaultTitle && current && current !== rec.defaultTitle) {
@@ -437,23 +479,94 @@ async function autoRenameSession(agentId, wsUrl, summary, expectedCid = '', forc
     let title = buildSessionTitle(rec.code, cleanSummary, { version: ver });
     title = uniqueTitleForSidebar(title, side, rec, currentSelected || rec.title || '');
     if (String(rec.title || '') === title || currentSelected === title) return { ok: true, skipped: 'same-title', title };
-    let r = await renameSession(wsUrl, title, expectedCid);
+    let r = await renameFn(wsUrl, title, expectedCid);
     if (!r || !r.ok) {
-      const again = await retryTitleIsSame(wsUrl, expectedCid, title);
+      const again = await retrySame(wsUrl, expectedCid, title);
       if (again) r = { ok: true, title, sameTitle: true };
     }
     if (r && r.ok) {
-      syncAgentSession(agentId, {
-        title: r.title || title,
-        renamed: true,
-        originalTitle: rec.originalTitle || cleanSummary,
-      }, { expectedCid });
-      auditLog({ action: 'rename-ok', agentId, cid: expectedCid || '', title: r.title || title, same: !!r.sameTitle });
+      sync(agentId, { title: r.title || title, renamed: true, originalTitle: rec.originalTitle || cleanSummary }, { expectedCid });
+      audit({ action: 'rename-ok', agentId, cid: expectedCid || '', title: r.title || title, same: !!r.sameTitle });
     } else {
-      auditLog({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((r && r.error) || 'unknown'), keepTitle: rec.title || '' });
+      audit({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((r && r.error) || 'unknown'), keepTitle: rec.title || '' });
     }
-    return r || { ok: false };
-  } catch (e) { auditLog({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((e && e.message) || e), keepTitle: (listAgentRecords()[agentId] || {}).title || '' }); return { ok: false }; }
+    return r && r.ok ? { ...r, ok: true, title } : (r || { ok: false });
+  } catch (e) {
+    audit({ action: 'rename-failed', agentId, cid: expectedCid || '', error: String((e && e.message) || e), keepTitle: (getRec() || {}).title || '' });
+    return { ok: false };
+  }
+}
+
+// 0.9.0：后台改名（交付优先）——PENDING_RENAMES、单飞等待、可测试注入。
+const PENDING_RENAMES = new Map();
+let RENAME_BG_DELAY_MS = 1200;
+let renameImplOverride = null;
+export function configureBackgroundRenameTest({ delayMs, renameImpl } = {}) {
+  if (delayMs !== undefined) RENAME_BG_DELAY_MS = Math.max(0, Number(delayMs) || 0);
+  if (renameImpl !== undefined) renameImplOverride = typeof renameImpl === 'function' ? renameImpl : null;
+}
+export function pendingRenameInfo(agentId) {
+  const it = PENDING_RENAMES.get(String(agentId || ''));
+  return it ? { pageId: it.pageId, cid: it.cid } : null;
+}
+export async function waitPendingRename(agentId, { maxWaitMs = 0 } = {}) {
+  const item = PENDING_RENAMES.get(String(agentId || ''));
+  if (!item) return { waited: false, timedOut: false };
+  const p = item.promise.catch(() => {});
+  if (Number(maxWaitMs) > 0) {
+    let timer = null;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), Math.max(1, Number(maxWaitMs))); });
+    const r = await Promise.race([p.then(() => 'done'), timeout]);
+    if (timer) clearTimeout(timer);
+    if (r === 'timeout') return { waited: true, timedOut: true, pageId: item.pageId, cid: item.cid };
+    return { waited: true, timedOut: false, pageId: item.pageId, cid: item.cid };
+  }
+  await p;
+  return { waited: true, timedOut: false, pageId: item.pageId, cid: item.cid };
+}
+export function scheduleBackgroundRename(agentId, opts = {}) {
+  const { ws = '', pageId = '', summary = '', cid = '', currentTitle = '', taskId = '' } = opts || {};
+  const page = String(pageId || '');
+  const aid = String(agentId || '');
+  const clip = (s) => { try { return clipText(String(s || ''), 40).text; } catch { return String(s || '').slice(0, 40); } };
+  if (page) {
+    try { markRenamePending(page); } catch { /* ignore */ }
+    try { touchTab(page, { renamePendingUntil: new Date(Date.now() + 90000).toISOString(), renameStartedAt: new Date().toISOString() }); } catch { /* ignore */ }
+    try { markInFlight(page); } catch (e) { auditLog({ action: 'rename-inflight-failed', agentId: aid, pageId: page, error: String((e && e.message) || e).slice(0, 160) }); }
+  }
+  try { auditLog({ action: 'rename-deferred', agentId: aid, taskId: String(taskId || ''), cid: String(cid || ''), summary: clip(summary), currentTitle: clip(currentTitle) }); } catch { /* ignore */ }
+  const impl = renameImplOverride || autoRenameSession;
+  let p = null;
+  p = (async () => {
+    try {
+      if (RENAME_BG_DELAY_MS > 0) {
+        await new Promise((resolve) => { const t = setTimeout(resolve, RENAME_BG_DELAY_MS); });
+      }
+      await impl(aid, ws, summary, cid, false, { currentTitle });
+    } catch (e) {
+      try { auditLog({ action: 'rename-deferred-failed', agentId: aid, taskId: String(taskId || ''), error: String((e && e.message) || e).slice(0, 200) }); } catch { /* ignore */ }
+    } finally {
+      if (page) {
+        try { unmarkRenamePending(page); } catch { /* ignore */ }
+        try { touchTab(page, { renamePendingUntil: '', renameStartedAt: '' }); } catch { /* ignore */ }
+        try { unmarkInFlight(page); } catch { /* ignore */ }
+      }
+      try { if (!renameImplOverride) scheduleReclaim('rename-finished'); } catch { /* ignore */ }
+      const cur = PENDING_RENAMES.get(aid);
+      if (cur && cur.promise === p) PENDING_RENAMES.delete(aid);
+    }
+  })();
+  p.catch(() => {});
+  PENDING_RENAMES.set(aid, { promise: p, pageId: page, cid: String(cid || '') });
+  return p;
+}
+export async function dedupDonePending(task, { hasPending, handleDone, attachedResult } = {}) {
+  if (!task) return null;
+  const pending = typeof hasPending === 'function' ? !!hasPending() : !!hasPending;
+  if (!pending) return null;
+  if (typeof handleDone === 'function') await handleDone(task);
+  const att = typeof attachedResult === 'function' ? await attachedResult(task) : null;
+  return att ? { ...att, reuseMode: 'attached' } : null;
 }
 
 export async function markAgentDone(agentId, wsUrl, targetId, cid) {
@@ -526,9 +639,7 @@ function buildWarnings(agentId) {
 function auditLog(event) {
   try {
     const file = path.join(ROOT, 'output', 'agent-audit.log');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    try { if (fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, file + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(file, event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 
@@ -787,6 +898,15 @@ const queues = new Map();
 const SELF_REVIEW_ACTIVE = new Set();
 const LOCAL_TASKS = new Set();
 export function localTaskIds() { return [...LOCAL_TASKS]; }
+export function configureLocalTaskForTest(taskId, on = true) {
+  const id = String(taskId || '');
+  if (!id) return;
+  if (on) LOCAL_TASKS.add(id); else LOCAL_TASKS.delete(id);
+}
+export function pageUrlMatchesCid(url, cid) {
+  const want = String(cid || '');
+  return !!want && conversationIdFromUrl(url) === want;
+}
 
 // 0.8.8 全局任务并发闸门（纯逻辑，可离线测试）：最多 maxConcurrent 个同时执行，其余排队。
 export function createTaskGate(maxConcurrent = 4) {
@@ -809,6 +929,19 @@ export function createTaskGate(maxConcurrent = 4) {
     },
     stats() { return { active, waiting: waiters.length, max }; },
   };
+}
+
+export function taskGateTestAcquire() { return taskGate.tryAcquire(); }
+export function taskGateTestRelease() { taskGate.release(); }
+export async function acquireGateForRecover(timeoutMs = null) {
+  const waitMs = Math.max(1, Number(timeoutMs) || pageQueueTimeoutMs());
+  const acquired = taskGate.acquire().then(() => 'got');
+  const outcome = await Promise.race([acquired, sleepMs(waitMs).then(() => 'timeout')]);
+  if (outcome !== 'got') {
+    acquired.then(() => { try { taskGate.release(); } catch { /* ignore */ } }).catch(() => {});
+    return false;
+  }
+  return true;
 }
 
 const taskGate = createTaskGate(4);
@@ -854,19 +987,25 @@ function taskMeta(task) {
   return task && task.resultMeta && typeof task.resultMeta === 'object' ? task.resultMeta : {};
 }
 
-async function registeredPageForCid(cid) {
+export function pickRegisteredPageForCid(tabs = {}, targets = [], cid = '') {
+  const want = String(cid || '');
+  if (!want) return null;
+  for (const t of targets) {
+    if (!t || t.type !== 'page') continue;
+    const meta = tabs[t.id];
+    if (!meta || meta.reclaimPolicy === 'never') continue;
+    if (pageUrlMatchesCid(t.url, want)) return { target: t, meta };
+  }
+  return null;
+}
+
+export async function registeredPageForCid(cid) {
   const want = String(cid || '');
   if (!want) return null;
   const tabs = tabsHealth().tabs || {};
   let list = [];
   try { list = await listTargets(); } catch { return null; }
-  for (const t of list) {
-    const meta = tabs[t.id];
-    if (!meta || meta.reclaimPolicy === 'never') continue;
-    const cid = conversationIdFromUrl(t.url) || String(meta.cid || '');
-    if (cid === want) return { target: t, meta };
-  }
-  return null;
+  return pickRegisteredPageForCid(tabs, list, want);
 }
 
 async function probeCount(wsUrl) {
@@ -989,11 +1128,22 @@ export async function resumeDoneApplies() {
   return out;
 }
 
+// P2-3：最终给终态后，若任务请求 done:true 则落 Done（worker 不在时由补偿路径处理）。
+export async function finalizeAndDone(taskId, payload, reason) {
+  const out = await finalizeTask(taskId, 'done', payload, reason);
+  if (out && out.ok && out.doneRequested) {
+    try { await claimAndApplyDone(out); } catch (e) { try { await markDoneWarning(taskId, String((e && e.message) || e)); } catch { /* ignore */ } }
+  }
+  return out;
+}
+
 async function finishTask(task, result) {  const cid = String(result && result.conversationId || '');
-  const page = cid ? await registeredPageForCid(cid) : null;
-  let count = 0;
-  let unverified = true;
-  if (page) {
+  const uc = Number(result && result.userMsgCount);
+  const hasUc = Number.isInteger(uc) && uc >= 0;
+  const page = !hasUc && cid ? await registeredPageForCid(cid) : null;
+  let count = hasUc ? uc : 0;
+  let unverified = !hasUc;
+  if (!hasUc && page) {
     const a = await probeCount(page.target.webSocketDebuggerUrl);
     await sleepMs(300);
     const b = await probeCount(page.target.webSocketDebuggerUrl);
@@ -1310,8 +1460,11 @@ export async function callTool(name, args) {
     let sidebarOpen = false;
     let chromeReady = false;
     let chromeError = '';
+    let rwS = { waited: false, timedOut: false };
     try {
       if (SESSIONS_LOCAL_ONLY) throw new Error('chrome unavailable (test)');
+      rwS = await waitPendingRename(agentId, { maxWaitMs: 5000 });
+      if (rwS.timedOut) throw new Error('rename-pending-timeout');
       await ensureChromeReady();
       page = await ensureAgentPage(agentId, { create: false, readOnly: true });
       if (!page) {
@@ -1333,6 +1486,7 @@ export async function callTool(name, args) {
     return {
       agentId,
       targetId: page ? page.id : null,
+      ...(rwS.timedOut ? { renamePending: true, timedOut: true, waitedMs: 5000 } : {}),
       sessions,
       sidebarOpen,
       chromeReady,
@@ -1356,6 +1510,7 @@ export async function callTool(name, args) {
     if (curRec.conversationId && !curRec.done && !String(args.reason || '').trim()) {
       throw new Error('active-exists：当前会话仍在进行；切换请传 reason=new-topic/user-request/done');
     }
+    await waitPendingRename(agentId);
     await ensureChromeReady();
     const recs = listAgentRecords();
     const targetNorm = parseSessionTitle(title);
@@ -1494,6 +1649,8 @@ export async function callTool(name, args) {
     let page = null;
     let chromeReady = false;
     let chromeError = '';
+    const rwStatus = await waitPendingRename(agentId, { maxWaitMs: 5000 });
+    const rwStatusFields = rwStatus.timedOut ? { renamePending: true, timedOut: true, waitedMs: 5000 } : {};
     try {
       await listTargets();
       chromeReady = true;
@@ -1547,6 +1704,7 @@ export async function callTool(name, args) {
         agentId,
         targetId: null,
         ...noPage,
+        ...rwStatusFields,
         serverVersion: readServerVersion(),
         toolsetVersion: readServerVersion(),
         toolCount: TOOLS.length,
@@ -1582,6 +1740,7 @@ export async function callTool(name, args) {
       agentId,
       targetId: page.id,
       windowId: Number((tabHealth.tabs[page.id] || {}).windowId || recRaw.windowId || 0) || 0,
+      ...rwStatusFields,
       ...status,
       ...rec,
       serverVersion: readServerVersion(),
@@ -1672,7 +1831,8 @@ export async function callTool(name, args) {
         try { markInFlight(next.id); } catch { /* ignore */ }
         activatePageBestEffort(next).catch(() => {});
       };
-      await taskGate.acquire();
+      const selfGateGot = await acquireGateForRecover();
+      if (!selfGateGot) throw new Error('concurrency-timeout：并发闸门排队超时');
       selfGateHeld = true;
       await withRetry(() => ensureLoggedIn(ws), 5);
       await withRetry(() => ensureChatMode(ws), 3);
@@ -1806,8 +1966,9 @@ export async function callTool(name, args) {
     const binding = (rec.bindings || []).find((b) => b && b.cid === rec.conversationId);
     const createdBy = (binding && binding.createdBy) || rec.createdBy || 'external';
     if (createdBy !== 'mcp') {
-      throw new Error('external-done-forbidden：用户既有会话不允许插件改名；请用户本人在侧栏改为 Done- 后再用 glm_bind_session 绑定，或使用专用会话');
+      throw new Error('external-done-forbidden：用户既有会话不允许插件改名；请用户本人在侧栏改为 Done- 后使用专用会话处理');
     }
+    await waitPendingRename(agentId);
     let page = null;
     try { page = await ensureAgentPage(agentId, { create: false, readOnly: true }); } catch { page = null; }
     if (page && page.webSocketDebuggerUrl) {
@@ -1870,6 +2031,7 @@ export async function callTool(name, args) {
       const nctx = normalizeContext(args);
       syncChecked(agentId, { version: nctx.version, batch: nctx.batch });
     } catch { /* ignore */ }
+    await waitPendingRename(agentId);
     await ensureChromeReady();
     const page = await ensureAgentPage(agentId);
     const ws = page.webSocketDebuggerUrl;
@@ -1984,6 +2146,7 @@ export async function callTool(name, args) {
 
   if (name !== 'glm_ask' && name !== 'glm_review') throw new Error('未知工具：' + name);
 
+  await waitPendingRename(agentId);
   const ctx = normalizeContext(args);
   await ensureChromeReady();
   const sessionInfo = await resolveTaskSession(agentId, ctx, args);
@@ -2050,7 +2213,7 @@ export async function callTool(name, args) {
         syncChecked(agentId, { url: status.url, title: status.sessionTitle }, guard.rec.conversationId || finalCid);
       }
       if (args.title) syncChecked(agentId, { preferredTitle: args.title }, guard.rec.conversationId || finalCid);
-      if (args.done !== true) await autoRenameSession(agentId, ws, args.title || args.prompt, finalCid);
+      if (args.done !== true) scheduleBackgroundRename(agentId, { ws, pageId: page.id, summary: args.title || args.prompt, cid: finalCid, currentTitle: status.sessionTitle, taskId: args.taskId });
       syncChecked(agentId, { lastUsedAt: new Date().toISOString() }, guard.rec.conversationId || finalCid);
       if (args.done === true) await markAgentDone(agentId, ws, page.id, finalCid);
       return {
@@ -2062,6 +2225,7 @@ export async function callTool(name, args) {
         windowId: Number((tabsHealth().tabs[page.id] || {}).windowId || 0) || 0,
         ...recFields(agentId),
         model: status.modelButton,
+        userMsgCount: Number.isInteger(Number(status.userMsgCount)) ? Number(status.userMsgCount) : undefined,
         elapsedSec: reply.elapsedSec,
         warnings,
         ...closeoutFields(agentId),
@@ -2095,7 +2259,7 @@ export async function callTool(name, args) {
       const finalCid = assertFinalCid(guard.rec.conversationId || reply.adoptedCid || '', status);
       if (finalCid) syncChecked(agentId, { url: status.url, title: status.sessionTitle }, guard.rec.conversationId || finalCid);
       if (args.title) syncChecked(agentId, { preferredTitle: args.title }, guard.rec.conversationId || finalCid);
-      if (args.done !== true) await autoRenameSession(agentId, ws, args.title || args.instruction, finalCid);
+      if (args.done !== true) scheduleBackgroundRename(agentId, { ws, pageId: page.id, summary: args.title || args.instruction, cid: finalCid, currentTitle: status.sessionTitle, taskId: args.taskId });
       syncChecked(agentId, { lastUsedAt: new Date().toISOString() }, guard.rec.conversationId || finalCid);
       if (args.done === true) await markAgentDone(agentId, ws, page.id, finalCid);
       return {
@@ -2109,6 +2273,7 @@ export async function callTool(name, args) {
         windowId: Number((tabsHealth().tabs[page.id] || {}).windowId || 0) || 0,
         ...recFields(agentId),
         model: status.modelButton,
+        userMsgCount: Number.isInteger(Number(status.userMsgCount)) ? Number(status.userMsgCount) : undefined,
         elapsedSec: reply.elapsedSec,
         warnings,
         ...closeoutFields(agentId),
@@ -2157,7 +2322,7 @@ export async function callTool(name, args) {
       syncChecked(agentId, { url: status.url, title: status.sessionTitle }, guard.rec.conversationId || finalCid);
     }
     if (args.title) syncChecked(agentId, { preferredTitle: args.title }, guard.rec.conversationId || finalCid);
-    if (args.done !== true) await autoRenameSession(agentId, ws, args.title || args.instruction, finalCid);
+    if (args.done !== true) scheduleBackgroundRename(agentId, { ws, pageId: page.id, summary: args.title || args.instruction, cid: finalCid, currentTitle: status.sessionTitle, taskId: args.taskId });
     syncChecked(agentId, { lastUsedAt: new Date().toISOString() }, guard.rec.conversationId || finalCid);
     if (args.done === true) await markAgentDone(agentId, ws, page.id, finalCid);
     return {
@@ -2171,6 +2336,7 @@ export async function callTool(name, args) {
       windowId: Number((tabsHealth().tabs[page.id] || {}).windowId || 0) || 0,
       ...recFields(agentId),
       model: status.modelButton,
+      userMsgCount: Number.isInteger(Number(status.userMsgCount)) ? Number(status.userMsgCount) : undefined,
       elapsedSec: result.elapsedSec,
       warnings,
       ...closeoutFields(agentId),
@@ -2183,7 +2349,8 @@ export async function callTool(name, args) {
     }
     throw e;
   } finally {
-    unmarkInFlight(page.id);
+    const pendRename = PENDING_RENAMES.get(agentId);
+    if (!pendRename || pendRename.pageId !== page.id) unmarkInFlight(page.id);
     if (reserved) { try { releaseWrite(agentId); } catch { /* ignore */ } }
   }
 }
@@ -2310,17 +2477,40 @@ async function resolveTaskSession(agentId, ctx, args) {
 
 function taskCid(t) { return String((t && (t.cid || t.conversationId)) || ''); }
 
+export function clearRecoverPendingAllocation(task) {
+  const aid = String((task && task.agentId) || '');
+  const cid = taskCid(task);
+  if (!aid || !cid) return false;
+  const rec = listAgentRecords()[aid] || {};
+  const pa = rec.pendingAllocation;
+  if (!pa || !pa.txnId) return false;
+  const related = !rec.conversationId
+    || String(rec.conversationId) === cid
+    || String(pa.oldCid || '') === cid
+    || String(pa.restoreCid || '') === cid
+    || pa.reason === 'first-task' || pa.reason === 'no-session';
+  if (!related) return false;
+  try { return !!abortAgentSessionAllocation(aid, pa.txnId); } catch { return false; }
+}
+
 export async function writeBackAnchors(task, page) {
   if (!task || !page) return false;
   const cur = getTask(task.taskId);
   if (!cur || ['done', 'failed', 'timeout', 'canceled', 'abandoned'].includes(normalizeTaskStatus(cur.status))) return false;
   const rec = listAgentRecords()[task.agentId] || {};
-  if (rec.pendingAllocation) return false;
+  if (rec.pendingAllocation) {
+    // 分配事务进行中且无法安全归并时，监控锚点回写必须让位（不覆盖正在进行的分配）。
+    const cleared = clearRecoverPendingAllocation(task);
+    if (!cleared) return false;
+  }
   await updateTask(task.taskId, { targetId: page.id, ws: String(page.webSocketDebuggerUrl || page.ws || '') });
   try { touchTab(page.id, { cid: taskCid(task), url: String(page.url || '') }); } catch { /* ignore */ }
   if (String(rec.conversationId || '') === taskCid(task)) {
     try {
-      syncAgentSession(task.agentId, { targetId: page.id, ws: String(page.webSocketDebuggerUrl || page.ws || '') }, { expectedCid: taskCid(task) });
+      try { releaseWrite(task.agentId); } catch { /* ignore */ }
+      const synced = syncAgentSession(task.agentId, { targetId: page.id, ws: String(page.webSocketDebuggerUrl || page.ws || '') }, { expectedCid: taskCid(task) });
+      if (synced && synced.conflict) return false;
+      if (!synced) return false;
     } catch { return false; }
   }
   return true;
@@ -2339,32 +2529,179 @@ export function hasActiveTasks() {
 
 let pageStateOverride = null;
 export function configurePageStateTest(fn) { pageStateOverride = typeof fn === 'function' ? fn : null; }
+const PLACEHOLDER_ANSWER_RE = /^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/;
+export function isPlaceholderAnswer(text) { return PLACEHOLDER_ANSWER_RE.test(String(text || '').trim()); }
 
-async function pageAnswerState(ws) {
+let recoverTestHooks = null;
+export function configureRecoverTest(hooks) { recoverTestHooks = hooks && typeof hooks === 'object' ? hooks : null; }
+const RECOVERING_CIDS = new Map();
+const RECOVER_LAST_MS = new Map();
+
+export async function pageAnswerState(ws) {
   if (pageStateOverride) return pageStateOverride(ws);
   try {
-    const raw = await evaluate(ws, `JSON.stringify({
-      userMsgCount: document.querySelectorAll('.user-message-item').length,
-      assistantCount: document.querySelectorAll('.assistant-message-item').length,
-      lastAnswer: (document.querySelectorAll('.assistant-message-item .markdown-body').length
-        ? document.querySelectorAll('.assistant-message-item .markdown-body')[document.querySelectorAll('.assistant-message-item .markdown-body').length - 1].innerText : ''),
-      buttonPresent: !!document.querySelector('button.send-button'),
-      stopped: (() => { const a = [...document.querySelectorAll('.assistant-message-item')].pop(); return !!(a && [...a.querySelectorAll('button')].some(b => /重新回答/.test(String(b.innerText || '')))); })(),
-      generating: ${DETECT_GENERATING_JS}
-    })`, 3);
+    const raw = await evaluate(ws, `JSON.stringify((() => {
+      ${ANSWER_EXTRACT_SOURCE}
+      const ans = [...document.querySelectorAll('.assistant-message-item')];
+      const last = ans[ans.length - 1];
+      const extracted = extractAnswerText(last);
+      const btn = document.querySelector('button.send-button');
+      return {
+        userMsgCount: document.querySelectorAll('.user-message-item').length,
+        assistantCount: ans.length,
+        lastAnswer: extracted.text,
+        thinkingText: extracted.thinking,
+        buttonPresent: !!btn,
+        stopped: !!(last && [...last.querySelectorAll('button')].some(b => /重新回答/.test(String(b.innerText || '')))),
+        generating: ${DETECT_GENERATING_JS}
+      };
+    })())`, 3);
     const d = JSON.parse(raw);
-    return { ok: true, userMsgCount: Number(d.userMsgCount) || 0, assistantCount: Number(d.assistantCount) || 0, lastAnswer: String(d.lastAnswer || ''), buttonPresent: !!d.buttonPresent, stopped: !!d.stopped, generating: !!d.generating };
+    return {
+      ok: true,
+      userMsgCount: Number(d.userMsgCount) || 0,
+      assistantCount: Number(d.assistantCount) || 0,
+      lastAnswer: String(d.lastAnswer || ''),
+      thinkingText: String(d.thinkingText || ''),
+      buttonPresent: !!d.buttonPresent,
+      stopped: !!d.stopped,
+      generating: !!d.generating,
+    };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 }
 
+export function canRecoverTask(task) {
+  if (!task) return false;
+  if (normalizeTaskStatus(task.status) !== 'running') return false;
+  if (!taskCid(task)) return false;
+  return /^(sent|generating|monitor|wait-reply|retrying|recover-wait)$/i.test(String(task.phase || ''));
+}
+
+async function resetTaskRecoveredMonitor(task, pageId = '') {
+  if (!task || !task.taskId) return;
+  try {
+    const latest = getTask(task.taskId) || task;
+    const m = latest.monitor || {};
+    const pid = String(pageId || '');
+    const already = !!m.recoveredAt && String(m.recoveredPageId || '') === pid;
+    const next = {
+      ...m,
+      unknownSince: null,
+      pageMissingTicks: 0,
+      lastRecoverError: '',
+      lastCheckAt: new Date().toISOString(),
+    };
+    if (!already) {
+      next.recoveredAt = new Date().toISOString();
+      next.recoveredPageId = pid;
+    }
+    await updateTask(task.taskId, { monitor: next });
+  } catch { /* ignore */ }
+}
+
+export async function recoverTaskPage(task, { reason = 'recover' } = {}) {
+  if (!task || !taskCid(task)) return null;
+  const cid = taskCid(task);
+  const hooks = recoverTestHooks || {};
+  const useHooks = !!recoverTestHooks;
+  const aid = String(task.agentId || '');
+  let page = null;
+  if (useHooks && typeof hooks.findExisting === 'function') {
+    try {
+      const hit = await hooks.findExisting(task, cid);
+      if (hit) page = { id: hit.id, webSocketDebuggerUrl: hit.webSocketDebuggerUrl || hit.ws, url: hit.url || (chatGeneralBase() + cid), windowId: Number(hit.windowId || 0) || 0 };
+    } catch { page = null; }
+  }
+  if (!page && !(useHooks && typeof hooks.findExisting === 'function')) {
+    try {
+      const reg = await registeredPageForCid(cid);
+      if (reg && reg.target && pageUrlMatchesCid(reg.target.url, cid)) {
+        page = { id: reg.target.id, webSocketDebuggerUrl: reg.target.webSocketDebuggerUrl, url: reg.target.url, windowId: Number(reg.meta && reg.meta.windowId || 0) || 0 };
+      }
+    } catch { /* ignore */ }
+  }
+  if (!page && !(useHooks && typeof hooks.findExisting === 'function')) {
+    const tid = String(task.targetId || '');
+    try {
+      const hit = tid ? (await listTargets()).find((x) => x.id === tid && x.type === 'page') : null;
+      if (hit && pageUrlMatchesCid(hit.url, cid)) {
+        page = { id: hit.id, webSocketDebuggerUrl: hit.webSocketDebuggerUrl, url: hit.url, windowId: 0 };
+      }
+    } catch { /* ignore */ }
+  }
+  if (page) {
+    return page;
+  }
+  if (RECOVERING_CIDS.has(cid)) return RECOVERING_CIDS.get(cid);
+  const nowMs = Date.now();
+  const throttleMs = useHooks && hooks.throttleMs !== undefined ? Number(hooks.throttleMs) || 0 : (useHooks ? 0 : 15000);
+  if (throttleMs > 0 && nowMs - (RECOVER_LAST_MS.get(cid) || 0) < throttleMs) return null;
+  RECOVER_LAST_MS.set(cid, nowMs);
+  const p = (async () => {
+    try {
+      if (useHooks && typeof hooks.reopen === 'function') {
+        const hp = await hooks.reopen(task, cid, reason);
+        if (!hp) throw new Error('recover-test-failed');
+        const out = { id: hp.id || 'fake-page', webSocketDebuggerUrl: hp.webSocketDebuggerUrl || hp.ws || 'ws-test', url: hp.url || (chatGeneralBase() + cid), windowId: Number(hp.windowId || 0) || 0 };
+        await resetTaskRecoveredMonitor(task, out.id);
+        return out;
+      }
+      clearRecoverPendingAllocation(task);
+      try { releaseWrite(aid); } catch { /* ignore */ }
+      await ensureChromeReady();
+      const fresh = await createManagedChatPage({ url: chatGeneralBase() + cid, agentId: aid, purpose: 'recover', allowOverBudget: true });
+      try { await activateTarget(fresh.id); } catch { /* ignore */ }
+      let latest = null;
+      for (let i = 0; i < 18; i++) {
+        const list = await listTargets();
+        latest = list.find((x) => x.id === fresh.id);
+        if (latest && conversationIdFromUrl(latest.url) === cid) break;
+        await sleep(500);
+      }
+      if (!latest || conversationIdFromUrl(latest.url) !== cid) {
+        await closeManagedTabSafely(fresh.id, 'recover-failed');
+        throw new Error('recover-cid-mismatch');
+      }
+      const probed = await waitPageProbe(fresh.webSocketDebuggerUrl, { timeoutSec: 15 });
+      if (!probed.ok) {
+        await closeManagedTabSafely(fresh.id, 'recover-failed');
+        throw new Error('recover-page-not-ready:' + probed.reason);
+      }
+      const pg = { id: fresh.id, webSocketDebuggerUrl: fresh.webSocketDebuggerUrl, ws: fresh.webSocketDebuggerUrl, url: latest.url, windowId: Number(fresh.windowId || 0) || 0 };
+      const ok = await writeBackAnchors(task, pg);
+      if (!ok) {
+        await closeManagedTabSafely(fresh.id, 'recover-failed');
+        throw new Error('recover-writeback-failed');
+      }
+      await resetTaskRecoveredMonitor(task, pg.id);
+      await touchTask(task.taskId).catch(() => {});
+      auditLog({ action: 'task-page-recover-ready', taskId: task.taskId, agentId: aid, cid, reason, targetId: pg.id });
+      return pg;
+    } catch (e) {
+      const msg = String((e && e.message) || e).slice(0, 200);
+      auditLog({ action: 'task-page-recover-failed', taskId: task.taskId, agentId: aid, cid, reason, error: msg });
+      try {
+        const latest = getTask(task.taskId) || task;
+        await updateTask(task.taskId, { monitor: { ...(latest.monitor || {}), lastRecoverError: msg, lastCheckAt: new Date().toISOString() } });
+      } catch { /* ignore */ }
+      return null;
+    } finally {
+      RECOVERING_CIDS.delete(cid);
+    }
+  })();
+  RECOVERING_CIDS.set(cid, p);
+  return p;
+}
+
 // 30s 主动巡检：浏览器会话（running 页是否存活/已回复）+ 缓存交付状态 + 任务清单。
-// 仅对“无本地 worker”或“心跳陈旧（>30s）”的任务接管抓取；本地活跃 worker 正常等待时不抢跑。
+// 仅对“无本地 worker”或“心跳陈旧（>30s）”的任务接管恢复/抓取；本地活跃 worker 正常等待时不抢跑。
 export async function patrolTasksAndSessions({ now = Date.now() } = {}) {
   const tasks = readTasks().tasks || {};
   const cacheTtlSec = Math.max(60, Number(readConfig().taskResultCacheSec) || 900);
   const stats = {
     at: new Date(now).toISOString(), active: 0, queued: 0, sessionsChecked: 0, sessionsAlive: 0,
-    sessionsMissing: 0, sessionsUnknown: 0, replyReady: 0, grabbed: 0, cacheBackfilled: 0, cacheSynced: 0,
+    sessionsMissing: 0, sessionsUnknown: 0, sessionsRecovered: 0, pageRecoverFailed: 0,
+    replyReady: 0, grabbed: 0, cacheBackfilled: 0, cacheSynced: 0,
   };
   for (const t of Object.values(tasks)) {
     if (!t || !t.taskId) continue;
@@ -2387,47 +2724,66 @@ export async function patrolTasksAndSessions({ now = Date.now() } = {}) {
     stats.active++;
     const rec = listAgentRecords()[t.agentId] || {};
     const cid = taskCid(t) || (rec.pendingAllocation ? '' : String(rec.conversationId || ''));
-    let page = null;
-    try { if (cid) page = await registeredPageForCid(cid); } catch { page = null; }
-    if (!page) {
-      const tid = String(t.targetId || rec.targetId || '');
-      try {
-        if (tid) {
-          const hit = (await listTargets()).find((x) => x.id === tid && x.type === 'page');
-          if (hit) page = { target: hit, meta: {} };
-        }
-      } catch { /* ignore */ }
-    }
     const local = LOCAL_TASKS.has(t.taskId);
     const stale = heartbeatAgeSec(t, now) > 30;
-    if (!page) {
-      stats.sessionsMissing++;
-      auditLog({ action: 'patrol-session-missing', taskId: t.taskId, agentId: t.agentId, local, stale, cid });
-      continue;
-    }
-    stats.sessionsChecked++;
-    stats.sessionsAlive++;
-    let state = null;
-    try { state = await pageAnswerState(page.target.webSocketDebuggerUrl); } catch { state = null; }
-    if (!state || !state.ok) {
-      stats.sessionsUnknown++;
-      auditLog({ action: 'patrol-session-unknown', taskId: t.taskId, agentId: t.agentId, local, stale, error: String((state && state.error) || 'probe-failed').slice(0, 160) });
-      continue;
-    }
-    const landed = state.userMsgCount > Number(t.userMsgBaseline || 0) && state.assistantCount > Number(t.assistantMsgBaseline || 0);
-    const ready = !!(landed && state.lastAnswer && String(t.phase || '') !== 'sending' && !state.generating && !state.stopped);
-    if (ready) stats.replyReady++;
-    if (ready && (!local || stale)) {
-      await finalizeTask(t.taskId, 'done', state.lastAnswer, 'patrol-grab');
-      stats.grabbed++;
-      auditLog({ action: 'patrol-grab', taskId: t.taskId, agentId: t.agentId, local, stale, resultLen: String(state.lastAnswer).length });
-      continue;
-    }
-    auditLog({ action: 'patrol-session', taskId: t.taskId, agentId: t.agentId, generating: !!state.generating, stopped: !!state.stopped, landed, ready, local, stale, assistantCount: state.assistantCount });
-  }
-  if (stats.active || stats.queued || stats.cacheBackfilled || stats.cacheSynced || stats.grabbed) {
+    let page = null;
+    let holdId = '';
     try {
-      fs.appendFileSync(path.join(ROOT, 'output', 'scheduler.log'), JSON.stringify({ ts: stats.at, action: 'patrol', ...stats }) + '\n', 'utf8');
+      try { if (cid) page = await registeredPageForCid(cid); } catch { page = null; }
+      if (page && !(page.target && pageUrlMatchesCid(page.target.url, cid))) page = null;
+      if (!page) {
+        const tid = String(t.targetId || rec.targetId || '');
+        try {
+          if (tid) {
+            const hit = (await listTargets()).find((x) => x.id === tid && x.type === 'page');
+            if (hit && pageUrlMatchesCid(hit.url, cid)) page = { target: hit, meta: {} };
+          }
+        } catch { /* ignore */ }
+      }
+      if (!page) {
+        stats.sessionsMissing++;
+        if ((!local || stale) && canRecoverTask(t)) {
+          const rp = await recoverTaskPage(t, { reason: 'patrol' });
+          if (rp && rp.webSocketDebuggerUrl) {
+            page = { target: { id: rp.id, webSocketDebuggerUrl: rp.webSocketDebuggerUrl, url: rp.url }, meta: {} };
+            holdId = rp.id;
+            try { markInFlight(holdId); } catch { /* ignore */ }
+            stats.sessionsRecovered++;
+            auditLog({ action: 'patrol-page-recovered', taskId: t.taskId, agentId: t.agentId, cid, targetId: rp.id });
+          } else stats.pageRecoverFailed++;
+        }
+        if (!page) {
+          auditLog({ action: 'patrol-session-missing', taskId: t.taskId, agentId: t.agentId, local, stale, cid });
+          continue;
+        }
+      }
+      stats.sessionsChecked++;
+      stats.sessionsAlive++;
+      let state = null;
+      try { state = await pageAnswerState(page.target.webSocketDebuggerUrl); } catch { state = null; }
+      if (!state || !state.ok) {
+        stats.sessionsUnknown++;
+        auditLog({ action: 'patrol-session-unknown', taskId: t.taskId, agentId: t.agentId, local, stale, error: String((state && state.error) || 'probe-failed').slice(0, 160) });
+        continue;
+      }
+      const ans = String(state.lastAnswer || '').trim();
+      const strictLand = Number(state.userMsgCount) === Number(t.userMsgBaseline || 0) + 1 && Number(state.assistantCount) > Number(t.assistantMsgBaseline || 0);
+      const ready = !!(strictLand && ans && !isPlaceholderAnswer(ans) && String(t.phase || '') !== 'sending' && !state.generating && !state.stopped);
+      if (ready) stats.replyReady++;
+      if (ready && (!local || stale)) {
+        const done = await finalizeAndDone(t.taskId, ans, 'patrol-grab');
+        if (done && done.ok) stats.grabbed++;
+        auditLog({ action: 'patrol-grab', taskId: t.taskId, agentId: t.agentId, local, stale, resultLen: ans.length });
+        continue;
+      }
+      auditLog({ action: 'patrol-session', taskId: t.taskId, agentId: t.agentId, generating: !!state.generating, stopped: !!state.stopped, landed: strictLand, ready, local, stale, assistantCount: state.assistantCount });
+    } finally {
+      if (holdId) { try { unmarkInFlight(holdId); } catch { /* ignore */ } }
+    }
+  }
+  if (stats.active || stats.queued || stats.cacheBackfilled || stats.cacheSynced || stats.grabbed || stats.sessionsRecovered || stats.pageRecoverFailed) {
+    try {
+      appendJsonLog(path.join(ROOT, 'output', 'scheduler.log'), { action: 'patrol', ...stats }, { prefix: { ts: stats.at }, rootDir: path.join(ROOT, 'output') });
     } catch { /* ignore */ }
   }
   return stats;
@@ -2448,30 +2804,54 @@ export async function reconcileTaskDelivery() {
     if (st === 'queued') {
       stats.active++;
       const head = !Object.values(tasks).some((x) => x && x.taskId !== t.taskId && String(x.agentId || '') === String(t.agentId || '') && normalizeTaskStatus(x.status) === 'queued' && String(x.createdAt || '') < String(t.createdAt || ''));
-      if (head && now - (Date.parse(t.eligibleAt || t.createdAt || '') || now) > queueTimeout) {
+      const agentBusy = Object.values(tasks).some((x) => x && x.taskId !== t.taskId && String(x.agentId || '') === String(t.agentId || '') && normalizeTaskStatus(x.status) === 'running');
+      if (head && !agentBusy && !LOCAL_TASKS.has(t.taskId) && now - (Date.parse(t.eligibleAt || t.createdAt || '') || now) > queueTimeout) {
         await finalizeTask(t.taskId, 'timeout', '', 'queue-timeout'); stats.queuedStuck++;
       }
       continue;
     }
+    async function handleRecoverMissing(t, ticks, recoverable) {
+      const patchMonitor = { ...(t.monitor || {}), pageMissingTicks: ticks, lastCheckAt: new Date().toISOString() };
+      if (recoverable) {
+        await updateTask(t.taskId, { monitor: patchMonitor });
+        auditLog({ action: 'reconcile-page-missing-recoverable', taskId: t.taskId, agentId: t.agentId, cid: taskCid(t), ticks });
+        return;
+      }
+      await updateTask(t.taskId, { monitor: patchMonitor });
+      if (ticks > 2) await finalizeTask(t.taskId, 'failed', '', 'page-lost');
+    }
+    function answerReadyForTask(t, state) {
+      if (!state || !state.ok) return false;
+      if (state.generating || state.stopped) return false;
+      if (String(t.phase || '') === 'sending') return false;
+      const ans = String(state.lastAnswer || '').trim();
+      if (!ans || isPlaceholderAnswer(ans)) return false;
+      const strictLand = Number(state.userMsgCount) === Number(t.userMsgBaseline || 0) + 1
+        && Number(state.assistantCount) > Number(t.assistantMsgBaseline || 0);
+      return strictLand;
+    }
+
     if (st === 'running') {
       stats.active++;
       if (now - (Date.parse(t.createdAt || '') || now) > maxTtl) { await finalizeTask(t.taskId, 'failed', '', 'task-expired'); continue; }
       if (now - (Date.parse(t.heartbeatAt || t.createdAt || '') || now) <= 30000) continue;
       stats.runningHung++;
-      const rec = listAgentRecords()[t.agentId] || {};
-      let page = null;
-      const tid = String(t.targetId || rec.targetId || '');
-      try { page = (await listTargets()).find((x) => x.id === tid && x.type === 'page') || null; } catch { /* ignore */ }
-      if (!page && taskCid(t) && !rec.pendingAllocation) {
-        try {
-          page = await createManagedChatPage({ url: chatGeneralBase() + taskCid(t), agentId: t.agentId, purpose: 'recover', allowOverBudget: true });
-          if (!await writeBackAnchors(t, page)) { await closeManagedTabSafely(page.id, 'recover-writeback-failed'); page = null; }
-        } catch { page = null; }
+      const recoverable = canRecoverTask(t);
+      let page = await recoverTaskPage(t, { reason: 'reconcile' });
+      if (!page) {
+        // 无 cid（不可恢复）但登记了 targetId 的旧任务：仍尝试探测原页面的 unknown 状态。
+        const tid = String(t.targetId || '');
+        if (tid) {
+          try {
+            const hit = (await listTargets()).find((x) => x && x.id === tid && x.type === 'page');
+            const cid = taskCid(t);
+            if (hit && (!cid || pageUrlMatchesCid(hit.url, cid))) page = hit;
+          } catch { /* ignore */ }
+        }
       }
       if (!page) {
         const ticks = Number((t.monitor && t.monitor.pageMissingTicks) || 0) + 1;
-        await updateTask(t.taskId, { monitor: { ...(t.monitor || {}), pageMissingTicks: ticks, lastCheckAt: new Date().toISOString() } });
-        if (ticks > 2) await finalizeTask(t.taskId, 'failed', '', 'page-lost');
+        await handleRecoverMissing(t, ticks, recoverable);
         continue;
       }
       const state = await pageAnswerState(page.webSocketDebuggerUrl);
@@ -2481,20 +2861,31 @@ export async function reconcileTaskDelivery() {
         if (now - since > maxUnknown) await finalizeTask(t.taskId, 'failed', '', 'monitor-timeout');
         continue;
       }
-      if (state.generating) { await touchTask(t.taskId); continue; }
+      if (state.generating) {
+        await updateTask(t.taskId, { monitor: { ...(t.monitor || {}), unknownSince: null, answerState: 'generating', lastCheckAt: new Date().toISOString() } }).catch(() => {});
+        await touchTask(t.taskId);
+        continue;
+      }
       if (state.stopped) { await finalizeTask(t.taskId, 'failed', '', 'answer-stopped'); continue; }
-      const landed = state.userMsgCount > Number(t.userMsgBaseline || 0)
-        && state.assistantCount > Number(t.assistantMsgBaseline || 0);
-      if (landed && state.lastAnswer && String(t.phase || '') !== 'sending') {
-        await finalizeTask(t.taskId, 'done', state.lastAnswer, '');
+      const ans = String(state.lastAnswer || '').trim();
+      const strictLand = Number(state.userMsgCount) === Number(t.userMsgBaseline || 0) + 1
+        && Number(state.assistantCount) > Number(t.assistantMsgBaseline || 0);
+      if (answerReadyForTask(t, state)) {
+        await finalizeAndDone(t.taskId, ans, '');
         stats.available++;
         continue;
       }
-      if (landed && !state.lastAnswer && now - (Date.parse(t.heartbeatAt || '') || now) > 90000) {
-        // C2：已发送任务不再自动重发；无答案直接落 failed/answer-aborted（finalizeTask 对 failed 置 expired）。
-        auditLog({ agentId: t.agentId, action: 'answer-aborted', taskId: t.taskId });
-        await finalizeTask(t.taskId, 'failed', '', 'answer-aborted');
-        continue;
+      if (strictLand && !ans) {
+        if (state.generating) { await touchTask(t.taskId); continue; }
+        const freshTask = getTask(t.taskId) || t;
+        const recAt = Date.parse((freshTask.monitor && freshTask.monitor.recoveredAt) || '') || 0;
+        if (recAt && now - recAt < 60000) { await touchTask(t.taskId); continue; }
+        if (now - (Date.parse(t.heartbeatAt || '') || now) > 90000) {
+          // C2：已发送任务不再自动重发；无答案直接落 failed/answer-aborted（finalizeTask 对 failed 置 expired）。
+          auditLog({ agentId: t.agentId, action: 'answer-aborted', taskId: t.taskId });
+          await finalizeTask(t.taskId, 'failed', '', 'answer-aborted');
+          continue;
+        }
       }
       await touchTask(t.taskId);
       continue;
@@ -2538,6 +2929,10 @@ async function claimTaskRunning(taskId) {
     t.status = 'running';
     t.phase = 'running';
     t.reason = '';
+    t.resumePhase = '';
+    t.userMsgBaseline = 0;
+    t.assistantMsgBaseline = 0;
+    t.monitor = { lastCheckAt: '', pageState: 'missing', answerState: 'none', unknownSince: null, pageMissingTicks: 0, resumeAttempts: 0, lastError: '' };
     t.startedAt = now;
     t.heartbeatAt = now;
     t.updatedAt = now;
@@ -2546,7 +2941,7 @@ async function claimTaskRunning(taskId) {
   return ok;
 }
 
-async function prepareRetryTaskInService(merged = {}) {
+export async function prepareRetryTaskInService(merged = {}) {
   const id = String(merged.retryTaskId || '');
   if (!id || merged.reason !== 'retry') return null;
   const t = getTask(id);
@@ -2559,7 +2954,17 @@ async function prepareRetryTaskInService(merged = {}) {
   }
   if (!['failed', 'timeout'].includes(st)) throw new Error('retry-not-terminal：仅 failed/timeout 可 retry');
   const attempt = Number(t.attempt || 1) + 1;
-  await updateTask(id, { status: 'queued', phase: 'queue-wait', reason: 'retry', attempt, error: '', queuedAt: new Date().toISOString() });
+  const nowIso = new Date().toISOString();
+  await updateTask(id, {
+    status: 'queued', phase: 'queue-wait', reason: 'retry', attempt, error: '',
+    queuedAt: nowIso,
+    resumePhase: '',
+    cid: '',
+    conversationId: '',
+    userMsgBaseline: 0,
+    assistantMsgBaseline: 0,
+    monitor: { lastCheckAt: '', pageState: 'missing', answerState: 'none', unknownSince: null, pageMissingTicks: 0, resumeAttempts: 0, lastError: '' },
+  });
   merged.attempt = attempt;
   return getTask(id);
 }
@@ -2763,6 +3168,12 @@ export async function runTool(agentId, name, args) {
       } else {
         created = await createWithRepair(true);
         if (created.dedup === 'done') {
+          const pendingAtt = await dedupDonePending(created.task, {
+            hasPending: () => PENDING_RENAMES.has(agentId),
+            handleDone,
+            attachedResult,
+          });
+          if (pendingAtt) return pendingAtt;
           const ctx = await contextSame(created.task, agentId);
           if (ctx.ok) {
             await handleDone(created.task);
@@ -2777,6 +3188,7 @@ export async function runTool(agentId, name, args) {
       LOCAL_TASKS.add(task.taskId);
       const work = (async () => enqueue(agentId, async () => {
         LOCAL_TASKS.add(task.taskId);
+        await waitPendingRename(agentId);
         let gateHeld = false;
         let stopHeartbeat = () => {};
         try {
@@ -2847,6 +3259,12 @@ export async function runTool(agentId, name, args) {
   } else {
     created = await createWithRepair(true);
     if (created.dedup === 'done') {
+      const pendingAtt = await dedupDonePending(created.task, {
+        hasPending: () => PENDING_RENAMES.has(agentId),
+        handleDone,
+        attachedResult,
+      });
+      if (pendingAtt) return pendingAtt;
       const ctx = await contextSame(created.task, agentId);
       if (ctx.ok) {
         await handleDone(created.task);
@@ -2865,6 +3283,7 @@ export async function runTool(agentId, name, args) {
   };
   let gateHeld = false;
   const p = enqueue(agentId, async () => {
+    await waitPendingRename(agentId);
     if (!taskGate.tryAcquire()) return queueAsync('concurrency-full');
     gateHeld = true;
     LOCAL_TASKS.add(syncTask.taskId);
@@ -2878,7 +3297,10 @@ export async function runTool(agentId, name, args) {
         if (prep.reason === 'canceled') return { __terminal: true };
         return queueAsync(prep.reason === 'window-full' ? 'window-full' : 'page-budget-full');
       }
-      if (!await claimTaskRunning(syncTask.taskId)) return { __terminal: true };
+      if (!await claimTaskRunning(syncTask.taskId)) {
+        const cur = getTask(syncTask.taskId) || {};
+        return { ok: false, taskId: syncTask.taskId, status: cur.status || 'unknown', phase: cur.phase || '', errorCode: 'claim-failed' };
+      }
       stopHeartbeat = startTaskHeartbeat(syncTask.taskId);
       const result = await callTool(name, { ...merged, taskId: syncTask.taskId });
       const finished = await finishTask(syncTask, result);
@@ -2918,29 +3340,122 @@ export async function runTool(agentId, name, args) {
   return p;
 }
 
+// 0.9.0 P0-0：重启/中断后收集 worker（不重发 prompt；按 cid 重开页面等原后台生成完成并落 done/available）。
+let recoverCollectorHooks = null;
+export function configureRecoverCollectorTest(hooks) { recoverCollectorHooks = hooks && typeof hooks === 'object' ? hooks : null; }
+const RECOVER_COLLECTING = new Set();
+const RECOVER_COLLECTOR_LAST = new Map();
+export function recoveryCollectingSnapshot() { return [...RECOVER_COLLECTING]; }
+export function startRecoverCollector(task, { force = false } = {}) {
+  if (!task || !task.taskId) return false;
+  const tid = String(task.taskId);
+  if (RECOVER_COLLECTING.has(tid)) return false;
+  const last = RECOVER_COLLECTOR_LAST.get(tid) || 0;
+  if (!force && Date.now() - last < 5000) return false;
+  RECOVER_COLLECTOR_LAST.set(tid, Date.now());
+  RECOVER_COLLECTING.add(tid);
+  LOCAL_TASKS.add(tid);
+  const q = enqueue(task.agentId, async () => {
+    let gateHeld = false;
+    let stopHeartbeat = () => {};
+    try {
+      if (recoverCollectorHooks && typeof recoverCollectorHooks.run === 'function') {
+        await recoverCollectorHooks.run(task);
+        return;
+      }
+      const gateGot = await acquireGateForRecover();
+      if (!gateGot) {
+        await updateTask(tid, { monitor: { ...(task.monitor || {}), lastRecoverError: 'gate-timeout' } }).catch(() => {});
+        return;
+      }
+      gateHeld = true;
+      stopHeartbeat = startTaskHeartbeat(tid);
+      const cid = taskCid(task);
+      if (!cid) return;
+      const page = await recoverTaskPage(task, { reason: 'collector' });
+      if (!page || !page.webSocketDebuggerUrl) return;
+      let ws = page.webSocketDebuggerUrl;
+      const baseline = { beforeUsers: Number(task.userMsgBaseline || 0), beforeAnswers: Number(task.assistantMsgBaseline || 0) };
+      const maxTtl = Math.max(60, Number(readConfig().taskMaxTtlSec) || 3600) * 1000;
+      const created = Date.parse(task.createdAt || '') || Date.now();
+      const deadline = Math.min(Date.now() + 900000, created + maxTtl + 600000);
+      try {
+        const reply = await waitWithPageRecovery({
+          waitOnce: ({ remainingSec }) => waitForReply(ws, baseline, Math.max(10, remainingSec), cid),
+          recoverPage: async () => {
+            const np = await recoverTaskPage(getTask(tid) || task, { reason: 'collector' });
+            if (!np || !np.webSocketDebuggerUrl) throw new Error('recover-page-failed');
+            ws = np.webSocketDebuggerUrl;
+          },
+          deadline,
+          maxAttempts: 4,
+          log: ({ attempt, error }) => auditLog({ action: 'recover-collector-retry', taskId: tid, attempt, error: String((error && error.message) || error).slice(0, 180) }),
+        });
+        if (reply && reply.ok && String(reply.text || '').trim()) {
+          await finalizeAndDone(tid, String(reply.text), 'resume-collect');
+        } else {
+          await finalizeTask(tid, 'timeout', '', 'recover-timeout');
+        }
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (/answer-stopped|回复已停止/.test(msg)) await finalizeTask(tid, 'failed', '', 'answer-stopped');
+        else if (/reply-timeout|等待回复超时|timeout|超时/i.test(msg)) await finalizeTask(tid, 'timeout', '', 'recover-timeout');
+        else {
+          const cur = getTask(tid) || task;
+          await updateTask(tid, { monitor: { ...(cur.monitor || {}), lastRecoverError: msg.slice(0, 180), lastCheckAt: new Date().toISOString() } }).catch(() => {});
+        }
+      }
+    } catch (e) {
+      auditLog({ action: 'recover-collector-error', taskId: tid, error: String((e && e.message) || e).slice(0, 180) });
+    } finally {
+      stopHeartbeat();
+      if (gateHeld) { try { taskGate.release(); } catch { /* ignore */ } }
+      LOCAL_TASKS.delete(tid);
+      RECOVER_COLLECTING.delete(tid);
+    }
+  });
+  q.catch(() => {});
+  return true;
+}
+
 // 0.8.8：进程重启后，queued 任务没有原 worker。ask/review 自动恢复；self-review 需重新上传，标 abandoned 等待人工重提。
 let RESUMING = false;
-export async function resumeOrphanedTasks(opts = {}) {
-  const boot = !!(opts && opts.boot);
-  if (RESUMING) return { resumed: [], abandoned: [], busy: true };
-  RESUMING = true;
-  try {
-    return await resumeOrphanedTasksInner({ boot });
-  } finally {
-    RESUMING = false;
-  }
-}
 
 async function resumeOrphanedTasksInner({ boot = false } = {}) {
   const all = Object.values(readTasks().tasks || {});
   for (const t of all) {
-    if (normalizeTaskStatus(t.status) !== 'running' || LOCAL_TASKS.has(t.taskId)) continue;
-    if (heartbeatAgeSec(t) > 60) {
-      if (/sending|sent|generating|monitor|wait-reply|retrying/i.test(String(t.phase || ''))) {
-        await updateTask(t.taskId, { status: 'timeout', phase: 'timeout', deliveryState: 'expired', reason: 'resume-uncertain', error: '执行链中断且可能已发送，禁止重发，请用户本人确认会话' });
-      } else {
-        await updateTask(t.taskId, { status: 'queued', phase: 'queued', reason: 'interrupted', error: '', resumePhase: String(t.phase || '') }, { recovery: true });
+    if (normalizeTaskStatus(t.status) !== 'running' || LOCAL_TASKS.has(t.taskId) || RECOVER_COLLECTING.has(t.taskId)) continue;
+    const phase = String(t.phase || '');
+    const cid = taskCid(t);
+    if (/^recover-wait$/i.test(phase)) {
+      if (cid) {
+        clearRecoverPendingAllocation(t);
+        try { releaseWrite(t.agentId); } catch { /* ignore */ }
+        startRecoverCollector(t);
       }
+      continue;
+    }
+    if (heartbeatAgeSec(t) <= 60) continue;
+    if (/sending|sent|generating|monitor|wait-reply|retrying/i.test(phase)) {
+      if (cid && !/^sending$/i.test(phase)) {
+        clearRecoverPendingAllocation(t);
+        const nowIso = new Date().toISOString();
+        const updated = await updateTask(t.taskId, {
+          status: 'running', phase: 'recover-wait', reason: 'interrupted', resumePhase: phase,
+          heartbeatAt: nowIso, updatedAt: nowIso,
+          monitor: { ...(t.monitor || {}), recoveredAt: nowIso, unknownSince: null, pageMissingTicks: 0, lastRecoverError: '' },
+        }, { recovery: true }).catch(() => null);
+        if (updated) {
+          try { auditLog({ action: 'resume-collect', taskId: t.taskId, agentId: t.agentId, cid, resumePhase: phase }); } catch { /* ignore */ }
+          startRecoverCollector(getTask(t.taskId) || updated);
+        } else {
+          await updateTask(t.taskId, { status: 'timeout', phase: 'timeout', deliveryState: 'expired', reason: 'resume-uncertain', error: '执行链中断且可能已发送，禁止重发，请用户本人确认会话' });
+        }
+      } else {
+        await updateTask(t.taskId, { status: 'timeout', phase: 'timeout', deliveryState: 'expired', reason: 'resume-uncertain', error: '执行链中断且可能已发送，禁止重发，请用户本人确认会话' });
+      }
+    } else {
+      await updateTask(t.taskId, { status: 'queued', phase: 'queued', reason: 'interrupted', error: '', resumePhase: phase }, { recovery: true });
     }
   }
   const tasks = Object.values(readTasks().tasks || {})
@@ -2949,7 +3464,20 @@ async function resumeOrphanedTasksInner({ boot = false } = {}) {
   const resumed = [];
   const abandoned = [];
   for (const t of tasks) {
-    if (/sending|sent|generating|monitor|wait-reply|retrying/i.test(String(t.resumePhase || ''))) {
+    if (/sending|sent|generating|monitor|wait-reply|retrying|recover-wait/i.test(String(t.resumePhase || ''))) {
+      if (taskCid(t) && !/^sending$/i.test(String(t.resumePhase || ''))) {
+        clearRecoverPendingAllocation(t);
+        const nowIso = new Date().toISOString();
+        const updated = await updateTask(t.taskId, {
+          status: 'running', phase: 'recover-wait', reason: 'interrupted',
+          heartbeatAt: nowIso, updatedAt: nowIso,
+          monitor: { ...(t.monitor || {}), recoveredAt: nowIso, unknownSince: null, pageMissingTicks: 0, lastRecoverError: '' },
+        }, { recovery: true }).catch(() => null);
+        if (updated) {
+          try { auditLog({ action: 'resume-collect', taskId: t.taskId, agentId: t.agentId, cid: taskCid(t), resumePhase: String(t.resumePhase || '') }); } catch { /* ignore */ }
+          startRecoverCollector(getTask(t.taskId) || updated); resumed.push(t.taskId); continue;
+        }
+      }
       await updateTask(t.taskId, { status: 'timeout', phase: 'timeout', deliveryState: 'expired', reason: 'resume-uncertain', error: '进程重启：原 attempt 可能已发送，禁止重发；请用户本人确认会话' });
       abandoned.push(t.taskId);
       continue;
@@ -2997,4 +3525,15 @@ async function resumeOrphanedTasksInner({ boot = false } = {}) {
     }
   }
   return { resumed, abandoned };
+}
+
+export async function resumeOrphanedTasks(opts = {}) {
+  const boot = !!(opts && opts.boot);
+  if (RESUMING) return { resumed: [], abandoned: [], busy: true };
+  RESUMING = true;
+  try {
+    return await resumeOrphanedTasksInner({ boot });
+  } finally {
+    RESUMING = false;
+  }
 }

@@ -241,3 +241,4 @@ timeout /t 2 /nobreak >nul 2>nul
 exit /b 0
 
 :end
+exit /b %ERRORLEVEL%

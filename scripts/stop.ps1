@@ -65,7 +65,12 @@ if ($lockPid -gt 0) { $ids += $lockPid }
 $ids += @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
         $cl = [string]$_.CommandLine
-        ($cl -and (@($scriptNames | Where-Object { $cl -like ('*' + $_ + '*') }).Count -gt 0))
+        if (-not $cl) { return $false }
+        $hasName = @($scriptNames | Where-Object { $cl -like ('*' + $_ + '*') }).Count -gt 0
+        if (-not $hasName) { return $false }
+        if ($cl -like '*glm-mcp-server.mjs*') { return (Test-InRoot $cl) }
+        if ($cl -like '*glm-mcp.mjs*' -or $cl -like '*smoke.mjs*') { return (Test-InRoot $cl) }
+        return $false
     } | ForEach-Object { [int]$_.ProcessId })
 $targets = @($ids | Sort-Object -Unique | ForEach-Object {
     $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $_) -ErrorAction SilentlyContinue
@@ -73,13 +78,32 @@ $targets = @($ids | Sort-Object -Unique | ForEach-Object {
         $cl = [string]$p.CommandLine
         $isServer = $cl -like '*glm-mcp-server.mjs*'
         $needRoot = ($cl -like '*glm-mcp.mjs*') -or ($cl -like '*smoke.mjs*')
-        if ($isServer -or ($needRoot -and (Test-InRoot $cl))) { $p }
+        if (($isServer -and (Test-InRoot $cl)) -or ($needRoot -and (Test-InRoot $cl))) { $p }
     }
 })
 foreach ($p in $targets) {
     try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { }
 }
 Write-Output ('stopped mcp/smoke processes: ' + $targets.Count)
+$remaining = @()
+$stopDeadline = (Get-Date).AddSeconds(3)
+do {
+    $remaining = @($targets | Where-Object {
+        $procNow = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        $null -ne $procNow
+    })
+    if ($remaining.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 100
+} while ((Get-Date) -lt $stopDeadline)
+$hostStillAlive = $false
+if ($stoppedHost -gt 0) {
+    $hostDeadline = (Get-Date).AddSeconds(3)
+    do {
+        $hostStillAlive = $null -ne (Get-Process -Id $stoppedHost -ErrorAction SilentlyContinue)
+        if (-not $hostStillAlive) { break }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $hostDeadline)
+}
 
 # 0.8.6: with -KeepChrome, close managed plugin tabs only (never user tabs).
 if ($KeepChrome) {
@@ -98,22 +122,26 @@ try {
     if ($nodeExe) { & $nodeExe (Join-Path $Here 'heal-cli.mjs') --reset | Out-Null }
 } catch { }
 
-try {
-    $stateObj = [pscustomobject]@{
-        mode             = 'stopped'
-        port             = [int]$cdpPort
-        chromePid        = 0
-        hwnd             = 0
-        profile          = $profileDir
-        updatedAt        = (Get-Date).ToString('o')
-        mcpHostPid       = 0
-        mcpHostStartedAt = ''
-        mcpPid           = 0
-        mcpMode          = ''
-        ownerPid         = 0
-    }
-    $stateObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
-} catch { }
+if ($remaining.Count -eq 0 -and -not $hostStillAlive) {
+    try {
+        $stateObj = [pscustomobject]@{
+            mode             = 'stopped'
+            port             = [int]$cdpPort
+            chromePid        = 0
+            hwnd             = 0
+            profile          = $profileDir
+            updatedAt        = (Get-Date).ToString('o')
+            mcpHostPid       = 0
+            mcpHostStartedAt = ''
+            mcpPid           = 0
+            mcpMode          = ''
+            ownerPid         = 0
+        }
+        $stateObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    } catch { }
+} else {
+    Write-Output ('launcher state preserved: still alive pids=' + (@($remaining | ForEach-Object { $_.ProcessId }) -join ',') + $(if ($hostStillAlive) { ' host=' + $stoppedHost } else { '' }))
+}
 
 if (-not $KeepChrome) {
     if ($UseOpenChrome) {
@@ -143,3 +171,5 @@ if (-not $KeepChrome -and $chromePidBefore -gt 0) {
         }
     } catch { }
 }
+
+exit 0

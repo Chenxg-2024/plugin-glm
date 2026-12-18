@@ -25,7 +25,29 @@ $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot
 $Root = Split-Path -Parent $Here
 . (Join-Path $Here 'lib\profile-default.ps1')
-$Node = (Get-Command node -ErrorAction Stop).Source
+function Get-ProcessEnvVar([string]$Name) {
+    try { return [string][Environment]::GetEnvironmentVariable($Name, 'Process') } catch { return '' }
+}
+function Resolve-NodeExe {
+    $cands = New-Object System.Collections.Generic.List[string]
+    $envNode = Get-ProcessEnvVar 'AGENT_MEMORY_NODE'
+    if ($envNode) { $cands.Add($envNode) }
+    $cands.Add((Join-Path $Root 'runtime\win32-x64\node.exe'))
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $cands.Add([string]$cmd.Source) }
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $c -PathType Leaf)) { continue }
+            $v = & $c -v 2>$null
+            if ($LASTEXITCODE -eq 0 -and ([string]$v) -match '^v(\d+)\.') {
+                if ([int]$Matches[1] -ge 18) { return $c }
+            }
+        } catch { }
+    }
+    throw 'Node.js 18+ not found (checked AGENT_MEMORY_NODE, runtime\win32-x64\node.exe, PATH)'
+}
+$Node = Resolve-NodeExe
 $ProfileCli = Join-Path $Here 'profile.mjs'
 
 # ---- instance guard infrastructure (must be loaded before config/profile init for -GuardCheck) ----
@@ -39,6 +61,18 @@ $ChromePs = Join-Path $Here 'lib\chrome.ps1'
 
 function Write-Log([string]$Text) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
+    try {
+        if (Test-Path -LiteralPath $LogFile) {
+            $logLen = (Get-Item -LiteralPath $LogFile -ErrorAction SilentlyContinue).Length
+            if ($logLen -ge (2 * 1024 * 1024)) {
+                $log2 = $LogFile + '.2'
+                $log1 = $LogFile + '.1'
+                try { if ([System.IO.File]::Exists($log2)) { [System.IO.File]::Delete($log2) } } catch { }
+                try { if ([System.IO.File]::Exists($log1)) { [System.IO.File]::Move($log1, $log2) } } catch { }
+                try { [System.IO.File]::Move($LogFile, $log1) } catch { }
+            }
+        }
+    } catch { }
     $ok = $false
     for ($i = 0; $i -lt 4; $i++) {
         try {
@@ -52,12 +86,24 @@ function Write-Log([string]$Text) {
     if ($Mode -eq 'visible') { Write-Host $line }
 }
 
+function Get-McpPortProbe {
+    try {
+        $raw = & $Node (Join-Path $Here 'server-ps.mjs') '--json'
+        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+        return (($raw | Out-String) | ConvertFrom-Json)
+    } catch { return $null }
+}
+
 function Get-McpHealth {
     try {
         $raw = & $Node (Join-Path $Here 'server-ps.mjs') '--json'
         if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
         $obj = ($raw | Out-String) | ConvertFrom-Json
-        if ($obj.running -and $obj.health) { return $obj.health }
+        if ($obj.running -and $obj.health -and $obj.health.plugin -eq 'plugin-glm' -and $obj.health.root) {
+            $hr = ([string]$obj.health.root).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+            $lr = ([string]$Root).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+            if ($hr -eq $lr) { return $obj.health }
+        }
     } catch { }
     return $null
 }
@@ -304,21 +350,6 @@ $StateFile = Join-Path $LogDir 'launcher-state.json'
 $WindowPs = Join-Path $Here 'lib\window.ps1'
 $ChromePs = Join-Path $Here 'lib\chrome.ps1'
 
-function Write-Log([string]$Text) {
-    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
-    $ok = $false
-    for ($i = 0; $i -lt 4; $i++) {
-        try {
-            Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
-            $ok = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds (40 * ($i + 1))
-        }
-    }
-    if ($Mode -eq 'visible') { Write-Host $line }
-}
-
 function Test-Page {
     & $Node (Join-Path $Here 'cdp-probe.mjs') 2>$null | Out-Null
     return ($LASTEXITCODE -eq 0)
@@ -369,10 +400,11 @@ function Set-McpState([int]$McpHostPid, [string]$McpHostStartedAt, [int]$McpPid,
     $chromePid = 0
     $hwnd = 0
     if ($prev) {
-        if ($prev.mode) { $stateMode = [string]$prev.mode }
+        if ($prev.mode -and [string]$prev.mode -ne 'stopped') { $stateMode = [string]$prev.mode }
         if ($prev.chromePid) { $chromePid = [int]$prev.chromePid }
         if ($prev.hwnd) { $hwnd = [long]$prev.hwnd }
     }
+    if ($McpHostPid -eq 0 -and $McpMode -eq 'detached') { $stateMode = 'detached' }
     $obj = [pscustomobject]@{
         mode             = $stateMode
         port             = [int]$Cfg.cdpPort
@@ -387,16 +419,6 @@ function Set-McpState([int]$McpHostPid, [string]$McpHostStartedAt, [int]$McpPid,
         ownerPid         = $OwnerPid
     }
     $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
-}
-
-function Get-McpHealth {
-    try {
-        $raw = & $Node (Join-Path $Here 'server-ps.mjs') '--json'
-        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
-        $obj = ($raw | Out-String) | ConvertFrom-Json
-        if ($obj.running -and $obj.health) { return $obj.health }
-    } catch { }
-    return $null
 }
 
 function Start-McpServerProcess([int]$OwnerPid, [string]$OwnerStartedAt) {
@@ -423,16 +445,24 @@ function Wait-McpHealth([int]$TimeoutSec = 20, $Proc = $null) {
 }
 
 function Start-McpBound {
+    $script:StartErrorCode = 0
     $existing = Get-McpHealth
     if ($existing) {
         Write-Log ('MCP already running pid=' + $existing.pid + ' mode=' + $existing.mode + ' ownerPid=' + $existing.ownerPid + '; reuse')
         return [pscustomobject]@{ health = $existing; owned = $false; hostPid = 0 }
+    }
+    $probe = Get-McpPortProbe
+    if ($probe -and $probe.foreignHealth) {
+        Write-Log ('MCP port conflict: foreign service on port ' + [int]$Cfg.mcpPort + ' plugin=' + [string]$probe.foreignHealth.plugin)
+        $script:StartErrorCode = 43
+        return $null
     }
     $startedAt = (Get-Date).ToString('o')
     $proc = Start-McpServerProcess $PID $startedAt
     Write-Log ('MCP process spawn pid=' + $proc.Id + '; waiting health')
     $h = Wait-McpHealth 25 $proc
     if (-not $h) {
+        try { if ($proc.HasExited -and [int]$proc.ExitCode -eq 43) { $script:StartErrorCode = 43 } } catch { }
         Write-Log 'MCP bound start failed'
         return $null
     }
@@ -441,14 +471,30 @@ function Start-McpBound {
 }
 
 function Start-McpDetached {
+    $script:StartErrorCode = 0
     $existing = Get-McpHealth
     if ($existing) {
         Write-Log ('MCP already running pid=' + $existing.pid + ' mode=' + $existing.mode + '; reuse')
         return $existing
     }
+    $probe = Get-McpPortProbe
+    if ($probe -and $probe.foreignHealth) {
+        Write-Log ('MCP port conflict: foreign service on port ' + [int]$Cfg.mcpPort + ' plugin=' + [string]$probe.foreignHealth.plugin)
+        $script:StartErrorCode = 43
+        return $null
+    }
     $proc = Start-McpServerProcess 0 ''
     Write-Log ('MCP detached spawn pid=' + $proc.Id + '; waiting health')
-    $h = Wait-McpHealth 25 $proc
+    $waitSec = 25
+    $managedRun = Get-ProcessEnvVar 'AGENT_MEMORY_LIFECYCLE'
+    $managedRun2 = Get-ProcessEnvVar 'AGENT_MEMORY_MANAGED_RUN'
+    $managedInst = Get-ProcessEnvVar 'AGENT_MEMORY_MANAGED_INSTALL'
+    if ($managedRun -eq '1' -or $managedRun2 -eq '1' -or $managedInst -eq '1') { $waitSec = 15 }
+    $h = Wait-McpHealth $waitSec $proc
+    if (-not $h) {
+        try { if ($proc.HasExited -and [int]$proc.ExitCode -eq 43) { $script:StartErrorCode = 43 } } catch { }
+        return $null
+    }
     if ($h) {
         Set-McpState 0 '' ([int]$h.pid) 'detached' 0
     }
@@ -631,7 +677,10 @@ if ($McpBg) {
         }
     }
     $h = Start-McpDetached
-    if (-not $h) { exit 1 }
+    if (-not $h) {
+        if ($script:StartErrorCode -eq 43) { exit 43 }
+        exit 1
+    }
     Write-Host ('MCP started in background pid=' + $h.pid + ' mode=' + $h.mode)
     exit 0
 }
@@ -647,7 +696,10 @@ if ($Mcp) {
         exit 0
     }
     $mcpInfo = Start-McpBound
-    if (-not $mcpInfo) { exit 1 }
+    if (-not $mcpInfo) {
+        if ($script:StartErrorCode -eq 43) { exit 43 }
+        exit 1
+    }
     if (-not $mcpInfo.owned) {
         Write-Host ('MCP already running pid=' + $mcpInfo.health.pid + ' mode=' + $mcpInfo.health.mode + '; this window will not own it.')
         Write-Host 'Use start.bat -mcp -takeover to take it over.'

@@ -10,6 +10,7 @@ import { readTasks, scanOrphansPeriodic } from './task-store.mjs';
 import { readGuardState, readLedger } from './chrome-guard.mjs';
 import { probeCdp } from './chrome-provider.mjs';
 import { markIdleReclaim } from './idle-reclaim.mjs';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(ROOT, 'scripts', 'chrome-guard.mjs');
@@ -32,8 +33,7 @@ function idleMs() {
 
 function log(event) {
   try {
-    fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true });
-    fs.appendFileSync(path.join(ROOT, 'output', 'window-activity.log'), JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(path.join(ROOT, 'output', 'window-activity.log'), event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 

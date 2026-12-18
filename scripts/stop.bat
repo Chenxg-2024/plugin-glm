@@ -1,5 +1,4 @@
 @echo off
 chcp 65001 >nul
-echo [DEPRECATED] use: start.bat -stop
-call "%~dp0start.bat" -stop
-pause
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop.ps1" %*
+exit /b %ERRORLEVEL%

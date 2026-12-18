@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TOOLS, runTool, normalizeAgentId, resumeOrphanedTasks } from './lib/server-tools.mjs';
 import { recoverInterruptedTasks } from './lib/task-store.mjs';
+import { appendRotating } from './lib/log-rotate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -58,17 +59,16 @@ function releaseLock() {
   } catch { /* 忽略 */ }
 }
 
-let VERSION = '0.8.3';
+let VERSION = '0.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   if (pkg.version) VERSION = String(pkg.version);
-} catch { /* 使用默认版本 */ }
+} catch { /* 使用统一兜底版本 */ }
 
 function log(msg) {
   const line = `${new Date().toISOString()} ${msg}`;
   try {
-    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    fs.appendFileSync(LOG_FILE, line + '\n', 'utf8');
+    appendRotating(LOG_FILE, line, { rootDir: path.join(ROOT, 'output') });
   } catch { /* 忽略日志失败 */ }
   process.stderr.write(line + '\n');
 }

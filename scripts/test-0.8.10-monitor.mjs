@@ -16,7 +16,7 @@ const ok = (name, cond, extra = '') => { if (cond) { pass++; console.log('PASS',
 await createTask({ taskId: 'q1', agentId: 'm1', status: 'queued' });
 await updateTask('q1', { eligibleAt: new Date(Date.now() - 10 * 60000).toISOString() });
 let stats = await reconcileTaskDelivery();
-ok('queue-head-timeout', getTask('q1').status === 'timeout' && getTask('q1').deliveryState === 'available', JSON.stringify(stats));
+ok('queue-head-timeout', getTask('q1').status === 'timeout' && getTask('q1').errorCode === 'queue-timeout' && getTask('q1').deliveryState === 'expired', JSON.stringify(stats));
 
 // 非队首不 timeout
 await createTask({ taskId: 'q2', agentId: 'm2', status: 'queued' });

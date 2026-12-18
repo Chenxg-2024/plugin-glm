@@ -1,6 +1,8 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.8.11`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.9.0`。English: [USAGE.en.md](USAGE.en.md)。
+
+> 0.9.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置到 `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm`；`install.ps1 -Managed/-DryRun/-DataDir`、`/health` 身份/调度字段、`stop.bat` 非交互幂等。
 
 ## 1. 安装
 

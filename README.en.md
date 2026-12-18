@@ -2,7 +2,9 @@
 
 A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.8.11` · [中文](README.md)
+Current version: `0.9.0` · [中文](README.md)
+
+> 0.9.0: collaboration protocol v0.4 with `agent-local-memory` (ALM; plugin-glm side implemented, ALM 1.5.13 integration acceptance pending): managed/preseed installation via `install.ps1 -Managed/-DataDir` (standalone delegates to ALM only when ALM >= 1.5.13 and `mcp capabilities` pass; otherwise preseed with `.preseed.json`), bundled `mcp-plugin.json`, `/health` with `plugin/ready/scheduler/logBytes`, non-interactive `stop.bat`, `AGENT_MEMORY_NODE` injection, `output` log rotation/redaction, and host-managed runtime under ALM (OpenCode calls the `mcp["plugin-glm"]` remote entry written by ALM). See [CHANGELOG.md](CHANGELOG.md).
 
 > Unofficial open-source project. Not affiliated with Zhipu AI, GLM or chatglm.cn. Use must comply with chatglm.cn's terms of service.
 
@@ -58,7 +60,7 @@ MCP endpoint: `http://127.0.0.1:9030/mcp`
 - If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
 - MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
 
-## Delegated tasks and page state (0.8.11)
+## Delegated tasks and page state (0.9.0)
 
 - Agents only call MCP tools to submit/query/wait; the plugin launches Chrome, creates/recovers/activates pages, monitors and delivers. Agents must not run `ensure-page.mjs` / `start.bat` or manipulate Chrome.
 - After idle reclaim, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` without creating a page; submit `glm_ask` / `glm_review` directly.

@@ -9,6 +9,7 @@ import { collectChromeSnapshot, probeCdp, listPages } from './chrome-provider.mj
 import { resolveProfile } from './profile.mjs';
 import { findChromePath } from './chrome-path.mjs';
 import { readTasks, finalizeTask } from './task-store.mjs';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -41,9 +42,7 @@ function writeJsonAtomic(file, obj) {
 
 function log(event) {
   try {
-    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    try { if (fs.statSync(LOG_FILE).size > 10 * 1024 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(LOG_FILE, event, { rootDir: path.dirname(LOG_FILE) });
   } catch { /* ignore */ }
 }
 

@@ -17,6 +17,7 @@ import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDel
 import { dropPendingAllocations } from './lib/agent-sessions.mjs';
 import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
 import { checkLocalRequest } from './lib/local-origin.mjs';
+import { sumLogBytes } from './lib/log-rotate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -37,18 +38,41 @@ function isAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
+function normalizeOversizedLogs(dir, maxBytes = 2 * 1024 * 1024) {
+  const normalized = [];
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/\.log(?:\.\d+)?$/i.test(name)) continue;
+      const f = path.join(dir, name);
+      try {
+        const st = fs.statSync(f);
+        if (st.isFile() && st.size > maxBytes) {
+          fs.truncateSync(f, maxBytes);
+          normalized.push(name + ':' + st.size + '->' + maxBytes);
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return normalized;
+}
+
 function readVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '0.8.2');
-  } catch { return '0.8.2'; }
+    return String(pkg.version || '0.0.0');
+  } catch { return '0.0.0'; }
 }
 
 const VERSION = readVersion();
 const startedAt = Date.now();
 let lastTickAt = startedAt;
+let lastHeartbeatAt = startedAt;
 let lastPatrolAt = 0;
 let lastPatrol = null;
+let schedulerRunning = false;
+let startupMigrated = false;
+let schedulerLastError = '';
+const SCHEDULER_INTERVAL_MS = 2000;
 // 0.8.8：stdio 与 HTTP 只能有一个执行进程；stdio 锁存在且存活时 HTTP 拒绝启动。
 try {
   const stdioLock = path.join(ROOT, 'output', 'mcp.lock');
@@ -128,8 +152,20 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && req.url === '/health') {
       const agents = listAgents();
+      let queueDepth = 0;
+      let activeTasks = 0;
+      try {
+        for (const t of Object.values(readTasks().tasks || {})) {
+          const st = String((t && t.status) || '').toLowerCase();
+          if (st === 'queued') queueDepth++;
+          else if (st === 'running') activeTasks++;
+        }
+      } catch { /* ignore */ }
+      const logBytes = sumLogBytes(path.join(ROOT, 'output'));
       sendJson(res, 200, {
         ok: true,
+        plugin: 'plugin-glm',
+        ready: !!(schedulerRunning && startupMigrated),
         pid: process.pid,
         port: PORT,
         version: VERSION,
@@ -139,6 +175,16 @@ const server = http.createServer(async (req, res) => {
         ownerPid: OWNER_PID,
         ownerStartedAt: OWNER_STARTED_AT,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+        scheduler: {
+          running: schedulerRunning,
+          intervalMs: SCHEDULER_INTERVAL_MS,
+          heartbeatAt: new Date(lastHeartbeatAt).toISOString(),
+          lastTickAt: new Date(lastTickAt).toISOString(),
+          queueDepth,
+          activeTasks,
+          lastError: schedulerLastError,
+        },
+        logBytes: { agentAudit: logBytes.agentAudit, scheduler: logBytes.scheduler, total: logBytes.total },
         lastTickAt: new Date(lastTickAt).toISOString(),
         tickAgeSec: Math.max(0, Math.round((Date.now() - lastTickAt) / 1000)),
         lastPatrolAt: lastPatrolAt ? new Date(lastPatrolAt).toISOString() : '',
@@ -247,32 +293,30 @@ const stopServer = (reason) => {
 server.on('error', (err) => {
   if (err && err.code === 'EADDRINUSE') {
     const old = lockInfo() || {};
-    log(`MCP 服务已在运行 PID=${old.pid || 0} mode=${old.mode || 'unknown'}，本实例退出`);
-    process.exit(0);
+    // 端口已被占用：只有确认 9030 上是本 ROOT 的 plugin-glm 实例才幂等退出 0；
+    // 旧版（无 plugin 字段）/其它 root/外部服务一律非 0（43），不得误当自身。
+    const req = http.get({ host: '127.0.0.1', port: PORT, path: '/health', timeout: 800 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        let j = null;
+        try { j = JSON.parse(body); } catch { /* ignore */ }
+        const norm = (p) => String(p || '').replace(/\//g, '\\').replace(/\\+$/g, '').toLowerCase();
+        const same = !!(j && j.ok === true && j.plugin === 'plugin-glm' && norm(j.root) === norm(ROOT));
+        log(`MCP 端口 ${PORT} 已被占用（${same ? '本实例' : '旧版/其它服务'}），${same ? '幂等退出 0' : '以 43 退出'} pid=${old.pid || 0}`);
+        process.exit(same ? 0 : 43);
+      });
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch { /* ignore */ } log('MCP 端口被占用且 health 超时，以 43 退出'); process.exit(43); });
+    req.on('error', () => { log('MCP 端口被占用且非可识别 health，以 43 退出'); process.exit(43); });
+    return;
   }
   log('HTTP 服务错误：' + (err && err.message));
   process.exit(1);
 });
 
-// 0.8.6：迁移必须在 listen 之前同步完成，保证任何工具写入前存量共享 cid 已处理。
-try {
-  const migrated = migrateSharedCids();
-  if (migrated.length) log('migrated shared cids: ' + JSON.stringify(migrated));
-} catch (e) {
-  log('migrate shared cids failed: ' + String((e && e.message) || e));
-  // 迁移失败时继续监听会让后续写入被不变量拒绝；直接拒绝启动。
-  process.exit(1);
-}
-
-// 0.8.8：崩溃恢复——上次进程遗留的 running 任务回 queued，reason=interrupted，不重发。
-try {
-  const recovered = await recoverInterruptedTasks();
-  if (recovered.length) log('recovered interrupted tasks: ' + JSON.stringify(recovered));
-} catch (e) {
-  log('recover interrupted tasks failed: ' + String((e && e.message) || e));
-}
-
-server.listen(PORT, HOST, () => {
+server.listen(PORT, HOST, async () => {
   // 0.8.8：listen 后再查 stdio 锁，堵住“同时启动都通过检查”的竞态。
   try {
     const stdioLock = path.join(ROOT, 'output', 'mcp.lock');
@@ -293,7 +337,26 @@ server.listen(PORT, HOST, () => {
     mode: MODE,
     version: VERSION,
   });
+  try {
+    const normalized = normalizeOversizedLogs(path.join(ROOT, 'output'));
+    if (normalized.length) log('normalized oversized logs: ' + JSON.stringify(normalized));
+  } catch { /* ignore */ }
   log(`plugin-glm MCP 服务启动 version=${VERSION} mode=${MODE} ownerPid=${OWNER_PID} http://${HOST}:${PORT}/mcp pid=${process.pid}`);
+  // 0.9.0：迁移与崩溃恢复必须在 listen 成功之后执行，避免 EADDRINUSE 重复实例在退出前写台账。
+  try {
+    const migrated = migrateSharedCids();
+    if (migrated.length) log('migrated shared cids: ' + JSON.stringify(migrated));
+  } catch (e) {
+    log('migrate shared cids failed: ' + String((e && e.message) || e));
+    process.exit(1);
+  }
+  try {
+    const recovered = await recoverInterruptedTasks();
+    if (recovered.length) log('recovered interrupted tasks: ' + JSON.stringify(recovered));
+  } catch (e) {
+    log('recover interrupted tasks failed: ' + String((e && e.message) || e));
+  }
+  startupMigrated = true;
   // 0.8.9：启动后补登记记录里的 targetId，再启动 watchdog（每 15s 空闲回收/adopt/孤儿扫描）。
   setTimeout(() => {
     adoptRecordedTabs()
@@ -311,13 +374,15 @@ server.listen(PORT, HOST, () => {
   }, 800).unref();
   setTimeout(() => {
     resumeOrphanedTasks({ boot: true })
-      .then((r) => { lastTickAt = Date.now(); if (r.resumed.length || r.abandoned.length) log('resume orphaned tasks: ' + JSON.stringify(r)); })
-      .catch((e) => log('resume orphaned tasks failed: ' + String(e && e.message || e)));
+      .then((r) => { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; if (r.resumed.length || r.abandoned.length) log('resume orphaned tasks: ' + JSON.stringify(r)); })
+      .catch((e) => { schedulerLastError = String(e && e.message || e).slice(0, 200); log('resume orphaned tasks failed: ' + String(e && e.message || e)); });
     resumeDoneApplies()
       .then((ids) => { if (ids.length) log('resume done applies: ' + JSON.stringify(ids)); })
       .catch((e) => log('resume done applies failed: ' + String(e && e.message || e)));
   }, 1500).unref();
-  // 0.8.11：每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（默认 30s，可配 patrolIntervalSec）。
+  schedulerRunning = true;
+  lastHeartbeatAt = Date.now();
+  // 0.9.0：每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（默认 30s，可配 patrolIntervalSec）。
   let patrolMs = 30000;
   try {
     const pc = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
@@ -342,10 +407,10 @@ server.listen(PORT, HOST, () => {
   };
   const reconcileTimer = setInterval(() => {
     resumeOrphanedTasks()
-      .then(() => { lastTickAt = Date.now(); })
-      .catch((e) => log('reconcile failed: ' + String(e && e.message || e)));
+      .then(() => { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; })
+      .catch((e) => { schedulerLastError = String(e && e.message || e).slice(0, 200); log('reconcile failed: ' + String(e && e.message || e)); });
     if (!lastPatrolAt || Date.now() - lastPatrolAt >= patrolMs) runPatrol();
-  }, 2000);
+  }, SCHEDULER_INTERVAL_MS);
   reconcileTimer.unref();
   const doneApplyTimer = setInterval(() => {
     resumeDoneApplies().catch((e) => log('done apply scan failed: ' + String(e && e.message || e)));

@@ -6,11 +6,27 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const AGENTS_FILE = path.join(ROOT, 'output', 'agents.json');
-const HEALTH = 'http://127.0.0.1:9030/health';
+function healthUrl() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const rawHost = String(c.mcpHost || '127.0.0.1').trim().toLowerCase();
+    const host = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(rawHost) ? rawHost : '127.0.0.1';
+    const hp = host === '::1' ? '[::1]' : host;
+    const portN = Number(c.mcpPort);
+    const port = Number.isInteger(portN) && portN > 0 && portN < 65536 ? portN : 9030;
+    return `http://${hp}:${port}/health`;
+  } catch { return 'http://127.0.0.1:9030/health'; }
+}
+function normPath(p) {
+  return String(p || '').replace(/\//g, '\\').replace(/\\+$/g, '').toLowerCase();
+}
+function isPluginHealth(h) {
+  return !!(h && h.ok === true && h.plugin === 'plugin-glm' && h.root && normPath(h.root) === normPath(ROOT));
+}
 
 function getHealth() {
   return new Promise((resolve) => {
-    const req = http.get(HEALTH, (res) => {
+    const req = http.get(healthUrl(), (res) => {
       let text = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { text += c; });
@@ -30,7 +46,9 @@ function readAgents() {
   } catch (e) { return { agents: {}, error: 'agents.json: ' + String((e && e.message) || e) }; }
 }
 
-const health = await getHealth();
+const rawHealth = await getHealth();
+const health = isPluginHealth(rawHealth) ? rawHealth : null;
+const foreignHealth = rawHealth && !health ? rawHealth : null;
 const localResult = readAgents();
 const local = localResult.agents;
 const json = process.argv.includes('--json');
@@ -60,8 +78,8 @@ const staleAgents = Object.entries(local).filter(([, r]) => {
 const tabsSummary = { managed: Object.keys(tabs).length, staleAgents: staleAgents.length, readError };
 
 if (!health) {
-  if (json) console.log(JSON.stringify({ ok: false, running: false, agents: local }, null, 2));
-  else console.log('MCP server: not running');
+  if (json) console.log(JSON.stringify({ ok: false, running: false, foreignHealth: foreignHealth ? { plugin: foreignHealth.plugin || '', version: foreignHealth.version || '', root: foreignHealth.root || '' } : null, agents: local }, null, 2));
+  else console.log(foreignHealth ? ('MCP server: foreign health on port (not plugin-glm this root)') : 'MCP server: not running');
   process.exit(0);
 }
 

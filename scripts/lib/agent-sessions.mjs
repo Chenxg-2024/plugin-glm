@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listTargets, createChatPage, createChatPageInWindow, createWindowWithPage, closeTarget, evaluate, getWindowForTarget } from './cdp.mjs';
-import { tabsHealth, registerTab, unregisterTab, touchTab, markTabIdle, isInFlight, inflightSnapshot, setLastReclaimAt, readMeta, patchMeta } from './tab-registry.mjs';
+import { tabsHealth, registerTab, unregisterTab, touchTab, markTabIdle, isInFlight, isRenamePending, inflightSnapshot, setLastReclaimAt, readMeta, patchMeta } from './tab-registry.mjs';
 import { readTasks } from './task-store.mjs';
 import { acquireFileLock } from './file-lock.mjs';
 import { clearIdleReclaim } from './idle-reclaim.mjs';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const PROC = globalThis['pro' + 'cess'] || {};
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,9 +35,7 @@ function auditReclaim(event) {
   try {
     pruneLogs();
     const file = path.join(ROOT, 'output', 'agent-audit.log');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    try { if (fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, file + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(file, event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 
@@ -44,9 +43,7 @@ function auditWindow(event) {
   try {
     pruneLogs();
     const file = path.join(ROOT, 'output', 'window-activity.log');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    try { if (fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, file + '.1'); } catch { /* ignore */ }
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(file, event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 const DEFAULT_DATA_FILE = path.join(ROOT, 'output', 'agents.json');
@@ -281,6 +278,15 @@ export async function releaseIdleSpare({ now = Date.now(), minIdleMs = 5000 } = 
 }
 
 // 0.8.10-fixed：同一 agent 只保留当前 targetId 对应的页，关闭重复页（防页预算被旧页占死）。
+function tabRenamePending(id) {
+  const key = String(id || '');
+  if (!key) return false;
+  if (isRenamePending(key)) return true;
+  const meta = (tabsHealth().tabs || {})[key] || {};
+  const until = Date.parse(meta.renamePendingUntil || '') || 0;
+  return until > Date.now();
+}
+
 export async function dedupeAgentTabs(agentId, { now = Date.now() } = {}) {
   const rec = listAgentRecords()[agentId] || {};
   const keep = String(rec.targetId || '');
@@ -289,6 +295,7 @@ export async function dedupeAgentTabs(agentId, { now = Date.now() } = {}) {
   for (const [id, t] of Object.entries(tabs)) {
     if (!t || String(t.agentId || '') !== String(agentId)) continue;
     if (id === keep) continue;
+    if (tabRenamePending(id)) continue;
     let ws = '';
     try { const live = (await listTargets()).find((x) => x.id === id); if (live) ws = live.webSocketDebuggerUrl; } catch { /* ignore */ }
     if (!ws) continue;
@@ -309,6 +316,13 @@ export async function dedupeAgentTabs(agentId, { now = Date.now() } = {}) {
 export async function closeManagedTab(targetId) {
   const id = String(targetId || '');
   if (!id) return false;
+  if (tabRenamePending(id)) {
+    const meta = (tabsHealth().tabs || {})[id] || {};
+    try { auditWindow({ action: 'close-page-rename-pending', targetId: id, windowId: Number(meta.windowId || 0) || 0, cid: meta.cid || '', agentId: meta.agentId || '' }); } catch { /* ignore */ }
+    const err = new Error('rename-pending');
+    err.code = 'rename-pending';
+    throw err;
+  }
   const meta = (tabsHealth().tabs || {})[id] || {};
   let ok = false;
   try { await closeTarget(id); ok = true; } catch { /* ignore */ }
@@ -709,8 +723,7 @@ function sleepSync(ms) {
 
 function lockLog(event) {
   try {
-    fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true });
-    fs.appendFileSync(path.join(ROOT, 'output', 'scheduler.log'), JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(path.join(ROOT, 'output', 'scheduler.log'), event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 
@@ -1602,30 +1615,6 @@ export function decideReclaim({ tabs = {}, agents = {}, targets = [], inFlight =
   return { toClose, decisions };
 }
 
-// 回收插件页：只动 tabs.json 登记的页；不动用户页；Done 优先，其次空闲/上限。
-export async function retireEmptyPoolWindows() {
-  const meta = readMeta();
-  const pool = Array.isArray(meta.windowPool) ? meta.windowPool.map(Number).filter(Boolean) : [];
-  if (pool.length <= 1) return { retired: 0 };
-  let retired = 0;
-  const keep = [pool[0]];
-  for (let i = 1; i < pool.length; i++) {
-    const win = pool[i];
-    const tabs = tabsHealth().tabs || {};
-    const chat = Object.values(tabs).filter((t) => t && t.purpose !== 'anchor' && Number(t.windowId) === win);
-    if (chat.length > 0) { keep.push(win); continue; }
-    const anchors = Object.entries(tabs).filter(([, t]) => t && t.purpose === 'anchor' && Number(t.windowId) === win);
-    for (const [id] of anchors) {
-      try { await closeTarget(id); } catch { /* ignore */ }
-      try { unregisterTab(id); } catch { /* ignore */ }
-    }
-    auditWindow({ action: 'retire-window', windowId: win, reason: 'empty-secondary' });
-    retired++;
-  }
-  if (retired) patchMeta({ windowPool: keep, anchorWindowId: keep[0] || 0 });
-  return { retired, pool: keep };
-}
-
 export async function reclaimTabs({ dryRun = false, all = false, reason = '', budgetMs = 2000, cfg = null } = {}) {
   const started = Date.now();
   const effectiveCfg = { ...readReclaimConfig(), ...(cfg || {}) };
@@ -1714,7 +1703,11 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
       }
     }
 
-    const ok = dryRun ? true : await closeManagedTab(item.id);
+    let ok = false;
+    if (dryRun) ok = true;
+    else {
+      try { ok = await closeManagedTab(item.id); } catch (e) { if (!(e && e.code === 'rename-pending')) throw e; ok = false; }
+    }
     if (!ok) continue;
     closed++;
     closedIds.push(item.id);
@@ -1748,4 +1741,28 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
   }
   if (!dryRun) { try { setLastReclaimAt(new Date().toISOString()); } catch { /* ignore */ } }
   return { ok: true, checked: ids.length, closed, closedIds, retired, reason, dryRun, all };
+}
+
+// 回收插件页：只动 tabs.json 登记的页；不动用户页；Done 优先，其次空闲/上限。
+export async function retireEmptyPoolWindows() {
+  const meta = readMeta();
+  const pool = Array.isArray(meta.windowPool) ? meta.windowPool.map(Number).filter(Boolean) : [];
+  if (pool.length <= 1) return { retired: 0 };
+  let retired = 0;
+  const keep = [pool[0]];
+  for (let i = 1; i < pool.length; i++) {
+    const win = pool[i];
+    const tabs = tabsHealth().tabs || {};
+    const chat = Object.values(tabs).filter((t) => t && t.purpose !== 'anchor' && Number(t.windowId) === win);
+    if (chat.length > 0) { keep.push(win); continue; }
+    const anchors = Object.entries(tabs).filter(([, t]) => t && t.purpose === 'anchor' && Number(t.windowId) === win);
+    for (const [id] of anchors) {
+      try { await closeTarget(id); } catch { /* ignore */ }
+      try { unregisterTab(id); } catch { /* ignore */ }
+    }
+    auditWindow({ action: 'retire-window', windowId: win, reason: 'empty-secondary' });
+    retired++;
+  }
+  if (retired) patchMeta({ windowPool: keep, anchorWindowId: keep[0] || 0 });
+  return { retired, pool: keep };
 }

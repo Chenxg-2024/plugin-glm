@@ -2,7 +2,9 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.8.11` · [English](README.en.md)
+当前版本：`0.9.0` · [English](README.en.md)
+
+> 0.9.0：与 `agent-local-memory`（ALM）协同协议 v0.4（plugin-glm 侧配合项已实现，ALM 1.5.13 联调验收待完成）——`install.ps1 -Managed/-DataDir` 受管/预置安装（独立安装探测 ALM ≥1.5.13 与 `mcp capabilities` 后委托，否则空壳预置 `.preseed.json`）、随包 `mcp-plugin.json`、`/health` 返回 `plugin/ready/scheduler/logBytes`、非交互 `stop.bat`、`AGENT_MEMORY_NODE` 节点注入、`output` 日志轮转与脱敏、由 ALM 宿主托管启动（OpenCode 经 ALM 写入的 `mcp["plugin-glm"]` 远程入口调用）。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。使用需遵守 chatglm.cn 的服务条款。
 
@@ -58,7 +60,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.8.11）
+## 委托任务与页面状态（0.9.0）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

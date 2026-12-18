@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.8.11",
+  "version": "0.9.0",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",
@@ -12,6 +12,7 @@
     "docs/USAGE.md",
     "install.bat",
     "install.ps1",
+    "mcp-plugin.json",
     "package.json",
     "programfiles/skills/plugin-glm/SKILL.md",
     "scripts/cdp-probe.mjs",
@@ -45,6 +46,7 @@
     "scripts/lib/instance-guard.ps1",
     "scripts/lib/local-origin.mjs",
     "scripts/lib/lockfile.mjs",
+    "scripts/lib/log-rotate.mjs",
     "scripts/lib/mcp-rpc-handler.mjs",
     "scripts/lib/profile-default.ps1",
     "scripts/lib/profile.mjs",
@@ -90,6 +92,7 @@
     "scripts/test-0.8.10-startup.mjs",
     "scripts/test-0.8.9-adopt.mjs",
     "scripts/test-0.8.9-core.mjs",
-    "scripts/test-0.8.9-dedup.mjs"
+    "scripts/test-0.8.9-dedup.mjs",
+    "scripts/test-0.9.0-collab.mjs"
   ]
 }

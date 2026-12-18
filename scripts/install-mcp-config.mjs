@@ -8,9 +8,22 @@ const cfgPath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
 const mcpScript = path.join(root, 'scripts', 'glm-mcp.mjs');
 
 const useStdio = process.argv.includes('--stdio');
+let mcpHost = '127.0.0.1';
+let mcpPort = 9030;
+for (const f of ['config.json', 'config.example.json']) {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(root, f), 'utf8').replace(/^\uFEFF/, ''));
+    const h = String(c.mcpHost || '').trim().toLowerCase();
+    if (['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) mcpHost = h;
+    const p = Number(c.mcpPort);
+    if (Number.isInteger(p) && p > 0 && p < 65536) mcpPort = p;
+    break;
+  } catch { /* try next */ }
+}
+const hostForUrl = mcpHost === '::1' ? '[::1]' : mcpHost;
 const remoteEntry = {
   type: 'remote',
-  url: 'http://127.0.0.1:9030/mcp',
+  url: `http://${hostForUrl}:${mcpPort}/mcp`,
   enabled: true,
 };
 const stdioEntry = {

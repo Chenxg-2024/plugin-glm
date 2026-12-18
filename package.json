@@ -1,6 +1,6 @@
 {
   "name": "plugin-glm",
-  "version": "0.8.11",
+  "version": "0.9.0",
   "type": "module",
   "description": "Single MCP service for chatglm.cn GLM-5.4 deep-thinking review and adjudication with per-agent sessions",
   "engines": {
@@ -9,7 +9,7 @@
   "scripts": {
     "status": "node scripts/smoke.mjs --status",
     "server": "node scripts/glm-mcp-server.mjs",
-    "test": "node scripts/test-0.8.10-repair.mjs && node scripts/test-0.8.10-lock.mjs && node scripts/test-0.8.10-p1-regressions.mjs --no-real && node scripts/test-0.8.10-sending.mjs && node scripts/test-0.8.10-p3.mjs && node scripts/test-0.8.10-security.mjs && node scripts/test-0.8.10-review-reuse.mjs && node scripts/test-0.8.10-profile.mjs && node scripts/test-0.8.10-instance-guard.mjs && node scripts/test-0.8.10-autonomy.mjs"
+    "test": "node scripts/test-0.8.10-repair.mjs && node scripts/test-0.8.10-lock.mjs && node scripts/test-0.8.10-p1-regressions.mjs --no-real && node scripts/test-0.8.10-sending.mjs && node scripts/test-0.8.10-p3.mjs && node scripts/test-0.8.10-security.mjs && node scripts/test-0.8.10-review-reuse.mjs && node scripts/test-0.8.10-profile.mjs && node scripts/test-0.8.10-instance-guard.mjs && node scripts/test-0.8.10-autonomy.mjs && node scripts/test-0.8.10-monitor.mjs && node scripts/test-0.8.10-monitor-unknown.mjs && node scripts/test-0.8.10-guard.mjs && node scripts/test-0.9.0-collab.mjs"
   },
   "license": "MIT"
 }

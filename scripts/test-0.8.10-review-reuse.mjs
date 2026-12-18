@@ -27,7 +27,7 @@ const projB = writeProj('proj-b');
 const a4 = reviewSessionAgentId([projA], '0.8.10', 'project');
 const a4b = reviewSessionAgentId([projA], '0.8.10', 'project');
 const a3 = reviewSessionAgentId([projA], '0.8.10-fixed-v3', 'project');
-const a11 = reviewSessionAgentId([projA], '0.8.11', 'project');
+const a11 = reviewSessionAgentId([projA], '0.9.0', 'project');
 const b4 = reviewSessionAgentId([projB], '0.8.10', 'project');
 ok('canonical-stable', a4 === a4b && /^plugin-review-[0-9a-f]{6}-[0-9a-f]{4}$/.test(a4), a4);
 ok('canonical-version-normalized', a4 === a3, a4 + ' vs ' + a3);

@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "id": "plugin-glm",
+  "name": "plugin-glm",
+  "version": "0.9.0",
+  "transport": "remote",
+  "url": "http://127.0.0.1:9030/mcp",
+  "health": {
+    "type": "http",
+    "url": "http://127.0.0.1:9030/health",
+    "expect": 200,
+    "sameOrigin": true,
+    "expectBody": {
+      "plugin": "plugin-glm"
+    }
+  },
+  "lifecycle": {
+    "start": {
+      "command": "cmd.exe",
+      "args": ["/c", "scripts\\start.bat", "-mcp-bg"],
+      "cwd": ".",
+      "timeoutMs": 45000
+    },
+    "stop": {
+      "command": "cmd.exe",
+      "args": ["/c", "scripts\\stop.bat"],
+      "cwd": ".",
+      "timeoutMs": 30000
+    }
+  },
+  "skill": {
+    "path": "programfiles/skills/plugin-glm/SKILL.md",
+    "name": "plugin-glm",
+    "level": 1,
+    "scope": "global",
+    "triggers": ["plugin-glm", "评审", "复核"]
+  },
+  "agents": ["opencode", "codex", "workbuddy", "pi", "loomy"],
+  "autostartDefault": false,
+  "runtimePaths": ["config.json", "output"],
+  "installer": {
+    "command": "powershell.exe",
+    "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "install.ps1", "-NonInteractive", "-Yes", "-WriteMcp"],
+    "cwd": ".",
+    "timeoutMs": 180000
+  }
+}

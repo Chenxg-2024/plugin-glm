@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readGuardState } from './chrome-guard.mjs';
 import { listTargets } from './cdp.mjs';
 import { acquireFileLock } from './file-lock.mjs';
+import { appendJsonLog } from './log-rotate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -42,8 +43,7 @@ function lockPath() { return TABS_FILE + '.lock'; }
 
 function lockLog(event) {
   try {
-    fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true });
-    fs.appendFileSync(path.join(ROOT, 'output', 'scheduler.log'), JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n', 'utf8');
+    appendJsonLog(path.join(ROOT, 'output', 'scheduler.log'), event, { rootDir: path.join(ROOT, 'output') });
   } catch { /* ignore */ }
 }
 
@@ -171,6 +171,8 @@ export function touchTab(targetId, patch = {}) {
     if (patch.cid !== undefined) d.tabs[id].cid = String(patch.cid);
     if (patch.visibleSince !== undefined) d.tabs[id].visibleSince = String(patch.visibleSince);
     if (patch.windowId !== undefined) d.tabs[id].windowId = Number(patch.windowId) || 0;
+    if (patch.renamePendingUntil !== undefined) d.tabs[id].renamePendingUntil = String(patch.renamePendingUntil || '');
+    if (patch.renameStartedAt !== undefined) d.tabs[id].renameStartedAt = String(patch.renameStartedAt || '');
     return d.tabs[id];
   });
 }
@@ -296,4 +298,22 @@ export function isInFlight(targetId) {
 }
 export function inflightSnapshot() {
   return [...inflight];
+}
+
+// 0.9.0：后台改名待处理页精确标记（不阻塞普通任务 in-flight 的 close 调用）。
+const renamePending = new Set();
+export function markRenamePending(targetId) {
+  const id = String(targetId || '');
+  if (id) renamePending.add(id);
+  return id;
+}
+export function unmarkRenamePending(targetId) {
+  const id = String(targetId || '');
+  if (id) renamePending.delete(id);
+}
+export function isRenamePending(targetId) {
+  return renamePending.has(String(targetId || ''));
+}
+export function renamePendingSnapshot() {
+  return [...renamePending];
 }
