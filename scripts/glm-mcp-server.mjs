@@ -12,12 +12,14 @@ import { makeRpcHandler } from './lib/mcp-rpc-handler.mjs';
 import { listAgents, reclaimTabs, adoptRecordedTabs, migrateSharedCids } from './lib/agent-sessions.mjs';
 import { readGuardState } from './lib/chrome-guard.mjs';
 import { adoptStartupPage } from './lib/tab-registry.mjs';
-import { recoverInterruptedTasks, readTasks } from './lib/task-store.mjs';
-import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds } from './lib/server-tools.mjs';
+import { recoverInterruptedTasks, readTasks, healTaskStorageLockOnStartup } from './lib/task-store.mjs';
+import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds, launchRecordedTask, probeBlockedTasksForScheduler } from './lib/server-tools.mjs';
 import { dropPendingAllocations } from './lib/agent-sessions.mjs';
 import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
 import { checkLocalRequest } from './lib/local-origin.mjs';
 import { sumLogBytes } from './lib/log-rotate.mjs';
+import { startSchedulerLoop, stopSchedulerLoop, schedulerHealth } from './lib/task-scheduler.mjs';
+import { diagnosticsBytes, healDiagnosticsLockOnStartup } from './lib/task-diagnostics.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -71,6 +73,10 @@ let lastPatrolAt = 0;
 let lastPatrol = null;
 let schedulerRunning = false;
 let startupMigrated = false;
+let startupRecoveryPending = false;
+let startupRecoveryError = '';
+let startupRecoveryRetrying = false;
+let lastStartupRecoveryTryAt = 0;
 let schedulerLastError = '';
 const SCHEDULER_INTERVAL_MS = 2000;
 // 0.8.8：stdio 与 HTTP 只能有一个执行进程；stdio 锁存在且存活时 HTTP 拒绝启动。
@@ -152,16 +158,29 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && req.url === '/health') {
       const agents = listAgents();
-      let queueDepth = 0;
-      let activeTasks = 0;
-      try {
-        for (const t of Object.values(readTasks().tasks || {})) {
-          const st = String((t && t.status) || '').toLowerCase();
-          if (st === 'queued') queueDepth++;
-          else if (st === 'running') activeTasks++;
-        }
-      } catch { /* ignore */ }
+      const sched = await schedulerHealth();
       const logBytes = sumLogBytes(path.join(ROOT, 'output'));
+      const diagBytes = diagnosticsBytes();
+      const schedOut = {
+        running: !!(sched.running || schedulerRunning),
+        intervalMs: sched.intervalMs || SCHEDULER_INTERVAL_MS,
+        heartbeatAt: sched.heartbeatAt || (lastHeartbeatAt ? new Date(lastHeartbeatAt).toISOString() : ''),
+        lastTickAt: sched.lastTickAt || new Date(lastTickAt).toISOString(),
+        queueDepth: sched.queueDepth,
+        oldestQueuedSec: sched.oldestQueuedSec,
+        activeTasks: sched.activeTasks,
+        retryingTasks: sched.retryingTasks,
+        blockedTasks: sched.blockedTasks,
+        retryQueued: sched.retryQueued,
+        agedPromoted: sched.agedPromoted,
+        starvationForced: sched.starvationForced,
+        diagLockFailures: sched.diagLockFailures,
+        diagCleanupSkipped: sched.diagCleanupSkipped,
+        diagWriteRejected: Number(sched.diagWriteRejected || 0),
+        lastRecoveryAction: sched.lastRecoveryAction,
+        lastError: sched.lastError || schedulerLastError,
+        lastDiagId: sched.lastDiagId,
+      };
       sendJson(res, 200, {
         ok: true,
         plugin: 'plugin-glm',
@@ -175,17 +194,10 @@ const server = http.createServer(async (req, res) => {
         ownerPid: OWNER_PID,
         ownerStartedAt: OWNER_STARTED_AT,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-        scheduler: {
-          running: schedulerRunning,
-          intervalMs: SCHEDULER_INTERVAL_MS,
-          heartbeatAt: new Date(lastHeartbeatAt).toISOString(),
-          lastTickAt: new Date(lastTickAt).toISOString(),
-          queueDepth,
-          activeTasks,
-          lastError: schedulerLastError,
-        },
-        logBytes: { agentAudit: logBytes.agentAudit, scheduler: logBytes.scheduler, total: logBytes.total },
-        lastTickAt: new Date(lastTickAt).toISOString(),
+        scheduler: { ...schedOut },
+        startup: { recoveryPending: startupRecoveryPending, lastRecoveryError: startupRecoveryError },
+        logBytes: { agentAudit: logBytes.agentAudit, scheduler: logBytes.scheduler, diagnostics: diagBytes, total: logBytes.total },
+        lastTickAt: schedOut.lastTickAt,
         tickAgeSec: Math.max(0, Math.round((Date.now() - lastTickAt) / 1000)),
         lastPatrolAt: lastPatrolAt ? new Date(lastPatrolAt).toISOString() : '',
         patrolAgeSec: lastPatrolAt ? Math.max(0, Math.round((Date.now() - lastPatrolAt) / 1000)) : null,
@@ -282,6 +294,7 @@ const stopServer = (reason) => {
     ownerTimer = null;
   }
   stopWatchdog();
+  try { stopSchedulerLoop(); } catch { /* ignore */ }
   for (const res of sseClients) { try { res.end(); } catch { /* ignore */ } }
   sseClients.clear();
   log(`收到 ${reason}，服务停止`);
@@ -338,6 +351,14 @@ server.listen(PORT, HOST, async () => {
     version: VERSION,
   });
   try {
+    const healed = healDiagnosticsLockOnStartup();
+    if (healed && healed.healed) log('diagnostics.lock startup self-heal: ' + JSON.stringify(healed));
+  } catch { /* ignore */ }
+  try {
+    const healedTaskLock = healTaskStorageLockOnStartup();
+    if (healedTaskLock && healedTaskLock.healed) log('tasks.json.lock startup self-heal: ' + JSON.stringify(healedTaskLock));
+  } catch { /* ignore */ }
+  try {
     const normalized = normalizeOversizedLogs(path.join(ROOT, 'output'));
     if (normalized.length) log('normalized oversized logs: ' + JSON.stringify(normalized));
   } catch { /* ignore */ }
@@ -350,13 +371,27 @@ server.listen(PORT, HOST, async () => {
     log('migrate shared cids failed: ' + String((e && e.message) || e));
     process.exit(1);
   }
+  startupRecoveryPending = false;
+  startupRecoveryError = '';
   try {
     const recovered = await recoverInterruptedTasks();
     if (recovered.length) log('recovered interrupted tasks: ' + JSON.stringify(recovered));
   } catch (e) {
-    log('recover interrupted tasks failed: ' + String((e && e.message) || e));
+    startupRecoveryPending = true;
+    startupRecoveryError = String((e && e.message) || e).slice(0, 200);
+    log('recover interrupted tasks failed (pending retry): ' + startupRecoveryError);
   }
   startupMigrated = true;
+  try {
+    const loopStarted = startSchedulerLoop({ runner: launchRecordedTask, probeBlocked: probeBlockedTasksForScheduler, skipTaskIds: localTaskIds });
+    schedulerRunning = !!loopStarted;
+    if (!loopStarted) log('scheduler loop not started (another instance owns lock or disabled)');
+    else log('scheduler loop started interval=' + SCHEDULER_INTERVAL_MS + 'ms');
+  } catch (e) {
+    schedulerRunning = false;
+    schedulerLastError = String((e && e.message) || e).slice(0, 200);
+    log('scheduler loop start failed: ' + schedulerLastError);
+  }
   // 0.8.9：启动后补登记记录里的 targetId，再启动 watchdog（每 15s 空闲回收/adopt/孤儿扫描）。
   setTimeout(() => {
     adoptRecordedTabs()
@@ -380,8 +415,6 @@ server.listen(PORT, HOST, async () => {
       .then((ids) => { if (ids.length) log('resume done applies: ' + JSON.stringify(ids)); })
       .catch((e) => log('resume done applies failed: ' + String(e && e.message || e)));
   }, 1500).unref();
-  schedulerRunning = true;
-  lastHeartbeatAt = Date.now();
   // 0.9.0：每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（默认 30s，可配 patrolIntervalSec）。
   let patrolMs = 30000;
   try {
@@ -405,7 +438,26 @@ server.listen(PORT, HOST, async () => {
       .catch((e) => log('patrol failed: ' + String(e && e.message || e)))
       .finally(() => { patrolRunning = false; });
   };
+  const retryStartupRecovery = async () => {
+    if (!startupRecoveryPending || startupRecoveryRetrying) return;
+    const nowMs = Date.now();
+    if (nowMs - lastStartupRecoveryTryAt < 15000) return;
+    lastStartupRecoveryTryAt = nowMs;
+    startupRecoveryRetrying = true;
+    try {
+      const recovered = await recoverInterruptedTasks();
+      startupRecoveryPending = false;
+      startupRecoveryError = '';
+      if (recovered && recovered.length) log('retry recovered interrupted tasks: ' + JSON.stringify(recovered));
+    } catch (e) {
+      startupRecoveryError = String((e && e.message) || e).slice(0, 200);
+      log('retry recover interrupted tasks failed: ' + startupRecoveryError);
+    } finally {
+      startupRecoveryRetrying = false;
+    }
+  };
   const reconcileTimer = setInterval(() => {
+    retryStartupRecovery().catch(() => {});
     resumeOrphanedTasks()
       .then(() => { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; })
       .catch((e) => { schedulerLastError = String(e && e.message || e).slice(0, 200); log('reconcile failed: ' + String(e && e.message || e)); });

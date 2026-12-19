@@ -28,6 +28,10 @@ try {
   appendJsonLog(path.join(lr, 'redact.log'), { action: 'test', [keyName]: 'secret-value-123', tiny: 'ok' }, { rootDir: lr });
   const redText = fs.readFileSync(path.join(lr, 'redact.log'), 'utf8');
   ok('log-redact-sensitive-key', redText.includes('[masked]') && !redText.includes('secret-value-123') && redText.includes('"tiny":"ok"'), redText.slice(0, 200));
+  const syntheticJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig12345';
+  const bearerRed = redactForLog({ authorization: 'Bearer synthetic-value-12345', note: 'jwt=' + syntheticJwt + ' end' });
+  const bearerJson = JSON.stringify(bearerRed);
+  ok('log-redact-bearer-jwt', !bearerJson.includes('synthetic-value-12345') && !bearerJson.includes(syntheticJwt) && bearerJson.includes('[masked]'), bearerJson.slice(0, 240));
   const summary = sumLogBytes(lr);
   ok('log-sum-bytes', summary.agentAudit > 0 && summary.total >= summary.agentAudit && typeof summary.scheduler === 'number', JSON.stringify(summary));
   const bigDir = path.join(TMP, 'biglogs');

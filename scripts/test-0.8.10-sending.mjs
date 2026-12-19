@@ -30,8 +30,8 @@ const c = getTask(claimed);
 const s = getTask(sending);
 ok('pre-send-recovers-queued', c.status === 'queued' && c.reason === 'interrupted' && c.resumePhase === 'claimed', JSON.stringify({ status: c.status, reason: c.reason, resumePhase: c.resumePhase }));
 ok('pre-send-resumable-once', c.status === 'queued' && !/sending|sent|generating/.test(String(c.resumePhase || '')), 'candidate for one resume');
-ok('post-send-not-queued', s.status === 'timeout' && s.reason === 'resume-uncertain', JSON.stringify({ status: s.status, reason: s.reason }));
-ok('post-send-no-resend', s.deliveryState === 'expired' && String(s.result || '') === '', JSON.stringify({ delivery: s.deliveryState, result: s.result }));
+ok('post-send-not-queued', s.status === 'blocked' && s.phase === 'blocked_runtime' && s.reason === 'resume-uncertain' && s.errorCode === 'resume-uncertain', JSON.stringify({ status: s.status, phase: s.phase, reason: s.reason, errorCode: s.errorCode }));
+ok('post-send-no-resend', s.deliveryState !== 'available' && String(s.result || '') === '' && s.status !== 'timeout' && s.status !== 'failed', JSON.stringify({ delivery: s.deliveryState, result: s.result, status: s.status }));
 ok('recover-lists-both', recovered.includes(claimed) && recovered.includes(sending), JSON.stringify(recovered));
 
 console.log(JSON.stringify({ pass, fail }));

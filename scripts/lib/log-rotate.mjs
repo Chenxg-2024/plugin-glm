@@ -17,6 +17,8 @@ const INLINE_SECRET_RE = new RegExp('((?:' + SENSITIVE_WORDS.join('|') + ')\\s*[
 // 敏感键名列表（api_key / token / authorization / secret / password 等）在运行时脱敏为 [masked]。
 export function redactText(value, maxChars = MAX_VALUE_CHARS) {
   let s = String(value === undefined || value === null ? '' : value);
+  s = s.replace(/\bBearer\s+[^\s,;'"]+/gi, 'Bearer [masked]');
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, '[masked]');
   s = s.replace(INLINE_SECRET_RE, '$1[masked]');
   if (s.length > maxChars) s = s.slice(0, maxChars) + '…';
   return s;

@@ -57,7 +57,7 @@ ok('static-menu-visible-guard', (() => {
 })());
 ok('static-start-mcp-exempt', startMcpBat.includes('-ClientEntry') && !startMcpBat.includes('GuardCheck') && !startMcpBat.includes('-RequestMode'));
 ok('static-client-entry-exempt', !glmMcp.includes('GuardCheck') && !glmMcpServer.includes('GuardCheck'));
-ok('static-install-guard', installPs.includes('-GuardCheck -RequestMode install') && installPs.includes('exit 2') && installBat.includes('if "%ERRORLEVEL%"=="2" exit /b 2'));
+ok('static-install-guard', installPs.includes('-GuardCheck -RequestMode install') && installPs.includes('exit 2') && /if errorlevel 2 goto rc2/.test(installBat.replace(/\r/g, '')) && installBat.includes('pause'), 'install guard/exit2/menu');
 ok('static-takeover-log', startPs.includes('instance-guard-takeover-background') && startPs.includes('Test-PluginActiveTasksWarning') && startPs.includes('instance-guard-takeover-timeout'));
 ok('static-ps1-bom', (() => {
   const bad = [];

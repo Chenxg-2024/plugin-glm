@@ -2,7 +2,9 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.9.0` · [English](README.en.md)
+当前版本：`0.10.0` · [English](README.en.md)
+
+> 0.10.0：协同协议 v0.5 双签生效（plugin-glm 0.10.0 联调合约）——调度器/任务生命周期 P0：`answer-stopped`/`reply-timeout`/队列与页面超时不再判死，`glm_cancel`/`glm_decide_duplicate`，重复任务默认只复用同键 done 结果（`reused:true,reusedTaskId,candidates[]`）或挂接进行中任务，优先级 aging/防饥饿与租约接管，诊断快照 `output/diagnostics`（脱敏、≤20MiB/每任务≤5/单文件≤256KiB），`/health.scheduler` 追加指标与 `logBytes.diagnostics`；安装器写入前 8 项只读自检 fail-closed（退出码新增 7/8，43 区分 `legacy-plugin-running/port-occupied/instance-running`，端口取 target config 的 `mcpHost/mcpPort`）、`-SelfCheckOnly`、交互六项菜单、`MANIFEST.sha256` 随包；**Chrome profile 配置升级不清空、全部复用**（既有 `config.json` 的 `chromeProfileDir/chromePath/cdpPort/chromeLauncher/openChromeScript` 与 `output/profile.json` 原样保留；兼容旧字段别名与 launcher-state 兜底）。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 0.9.0：与 `agent-local-memory`（ALM）协同协议 v0.4（plugin-glm 侧配合项已实现，ALM 1.5.13 联调验收待完成）——`install.ps1 -Managed/-DataDir` 受管/预置安装（独立安装探测 ALM ≥1.5.13 与 `mcp capabilities` 后委托，否则空壳预置 `.preseed.json`）、随包 `mcp-plugin.json`、`/health` 返回 `plugin/ready/scheduler/logBytes`、非交互 `stop.bat`、`AGENT_MEMORY_NODE` 节点注入、`output` 日志轮转与脱敏、由 ALM 宿主托管启动（OpenCode 经 ALM 写入的 `mcp["plugin-glm"]` 远程入口调用）。详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -60,7 +62,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.9.0）
+## 委托任务与页面状态（0.10.0）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

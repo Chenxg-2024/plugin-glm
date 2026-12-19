@@ -45,25 +45,18 @@ const t3 = buildSessionTitle('M-0482', '锁统一测试', { version: '0.8.10', d
 ok('title-suffix-len', [...t3].length <= 30 && t3.includes('1215'), t3 + ' len=' + [...t3].length);
 ok('title-legacy-compat', buildSessionTitle('M-10000', 'x') === 'M-10000 x', buildSessionTitle('M-10000', 'x'));
 
-// no-content 干跑：不同 requestedAgentId 归并到同一 canonical，且审计保留 requestedAgentId/repairs。
+// 0.10.0：校验/无可执行内容不创建任务（v0.5）；canonical 归并规则由 reviewSessionAgentId 单测覆盖。
 const r1 = await runTool('caller-a', 'glm_review', { version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', done: true, isolate: true, async: true });
 const r2 = await runTool('caller-b', 'glm_review', { version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', done: true, async: true });
-const rc = await runTool((getTask(r1.taskId) || {}).agentId, 'glm_review', { requestedAgentId: 'caller-a', version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', async: true });
-const task1 = getTask(r1.taskId), task2 = getTask(r2.taskId), task3 = getTask(rc.taskId);
-ok('run-review-canonical-same', task1.agentId === task2.agentId && /^plugin-review-/.test(task1.agentId), JSON.stringify({ a1: task1.agentId, a2: task2.agentId }));
-ok('run-review-requested-distinct', task1.requestedAgentId === 'caller-a' && task2.requestedAgentId === 'caller-b', JSON.stringify({ r1: task1.requestedAgentId, r2: task2.requestedAgentId }));
-ok('run-review-repairs', task1.inputRepairs.some((x) => x.action === 'session-reused') && task1.inputRepairs.some((x) => x.action === 'ignored-for-review' && x.field === 'done') && task1.inputRepairs.some((x) => x.action === 'ignored-for-review' && x.field === 'isolate'), JSON.stringify(task1.inputRepairs));
-ok('run-review-reentry-keeps-requested', task3.requestedAgentId === 'caller-a' && task3.agentId === task1.agentId, JSON.stringify({ req: task3.requestedAgentId, agent: task3.agentId }));
-ok('run-review-reentry-no-dup-repair', task3.inputRepairs.filter((x) => x.action === 'session-reused').length <= 1, JSON.stringify(task3.inputRepairs));
-
-configureReviewReuseTest('agent');
-const ra = await runTool('caller-a', 'glm_review', { version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', async: true });
-const ta = getTask(ra.taskId);
-configureReviewReuseTest(null);
-ok('run-review-agent-mode', ta.agentId === 'caller-a' && ta.requestedAgentId === 'caller-a' && !ta.inputRepairs.some((x) => x.action === 'session-reused'), JSON.stringify({ agent: ta.agentId, req: ta.requestedAgentId }));
+const rc = await runTool('caller-a', 'glm_review', { requestedAgentId: 'caller-a', version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', async: true });
+ok('run-review-validation-no-task', r1.ok === false && r1.accepted === false && r1.pending === false && r1.errorCode === 'no-content' && r1.result === null && !('taskId' in r1) && r2.accepted === false && rc.accepted === false, JSON.stringify({ r1, r2, rc }));
+const a4b2 = reviewSessionAgentId([projA], '0.8.10', 'project');
+ok('run-review-canonical-same', a4 === a4b2 && /^plugin-review-/.test(a4), JSON.stringify({ a1: a4, a2: a4b2 }));
+const agentMode = reviewSessionAgentId([projA], '0.8.10', 'agent');
+ok('run-review-agent-mode', agentMode === '' && a4 !== reviewSessionAgentId([projB], '0.8.10', 'project'), JSON.stringify({ agentMode, a4 }));
 ok('static-batch-exempt', srvSrc.includes("&& !/^plugin-review-/.test(agentId)) reason = 'batch-changed'"), 'batch strict exempt');
 ok('static-reopen', /review-reopen/.test(srvSrc) && /reopened: true/.test(srvSrc), 'review reopen audit');
-ok('static-resume-requested', /requestedAgentId: t\.requestedAgentId \|\| ''/.test(srvSrc), 'resume carries requestedAgentId');
+ok('static-resume-requested', /requestedAgentId: String\(merged\.requestedAgentId/.test(srvSrc), 'task create carries requestedAgentId');
 ok('static-reserved-prefix', /reviewReuse=agent 时禁止调用方使用该前缀/.test(srvSrc), 'reserved prefix fail-closed');
 ok('static-done-reopen-title', srvSrc.includes("pn.done && pn.code === rec.code"), 'Done title reopen guard');
 ok('static-agent-limit-exempt', srvSrc.includes("!/^plugin-review-/.test(id)"), 'checkAgentLimit exempt');

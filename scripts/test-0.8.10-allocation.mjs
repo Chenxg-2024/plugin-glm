@@ -86,14 +86,14 @@ await createTask({ taskId: 't-run', agentId: 'a', status: 'queued' });
 await updateTask('t-run', { status: 'running' });
 await finalizeTask('t-run', 'done', 'answer', '');
 const td = getTask('t-run');
-ok('finalize-done', td.status === 'done' && td.phase === 'terminal' && td.deliveryState === 'available' && td.result === 'answer');
+ok('finalize-done', td.status === 'done' && td.phase === 'completed' && td.deliveryState === 'available' && td.result === 'answer');
 await markDelivered('t-run', 'test');
 ok('mark-delivered', getTask('t-run').deliveryState === 'delivered' && !!getTask('t-run').deliveredAt);
 
 await createTask({ taskId: 't-cancel', agentId: 'a', status: 'queued' });
 await updateTask('t-cancel', { status: 'running' });
 await finalizeTask('t-cancel', 'canceled', '', 'user-cancel');
-ok('cancel-expired', getTask('t-cancel').deliveryState === 'expired' && getTask('t-cancel').phase === 'terminal');
+ok('cancel-expired', getTask('t-cancel').deliveryState === 'expired' && getTask('t-cancel').phase === 'canceled' && getTask('t-cancel').status === 'canceled');
 
 // 存量迁移
 await createTask({ taskId: 't-legacy', agentId: 'a', status: 'done', result: 'legacy' });

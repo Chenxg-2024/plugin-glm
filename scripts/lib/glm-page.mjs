@@ -691,80 +691,262 @@ export async function startPrompt(wsUrl, prompt, expectedCid = '') {
 // waitForReply 与 pageAnswerState 必须共用此表达式，禁止各自内联。
 export const DETECT_GENERATING_JS = "!!(document.querySelector('button.send-button') && /send-button--stop/.test(String(document.querySelector('button.send-button').className || '')))";
 
+// 0.10.0：等待回答（页面快照、目标新增助手消息限定、停止去抖确证、四类页面消息判定、不交付半截）。
+// 生成中/文本增长证据：真实 stopped 至少观察到 generating 或文本增长；未观察到时只算误判继续等待。
+const REPLY_WATCH_SOURCE = `
+function __glmFp(s) {
+  s = String(s || '').replace(/\\s+/g, ' ').trim();
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16).padStart(8, '0') + ':' + s.length;
+}
+function __glmReadPage(beforeUsers, beforeAnswers) {
+  const userNodes = [...document.querySelectorAll('.user-message-item')];
+  const users = userNodes.length;
+  const answers = [...document.querySelectorAll('.assistant-message-item')];
+  const answersCount = answers.length;
+  const targetIndex = answersCount - 1;
+  const target = targetIndex >= beforeAnswers ? answers[targetIndex] : null;
+  const extracted = (target && typeof extractAnswerText === 'function') ? extractAnswerText(target) : { text: '', thinking: '' };
+  const text = String((extracted && extracted.text) || '');
+  const thinking = String((extracted && extracted.thinking) || '');
+  const isPlaceholder = /^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(text);
+  const sendBtn = document.querySelector('button.send-button');
+  const buttonPresent = !!sendBtn;
+  const generating = ${DETECT_GENERATING_JS};
+  const buttons = target ? [...target.querySelectorAll('button')] : [];
+  const buttonTexts = buttons.map((b) => String(b.innerText || b.getAttribute('aria-label') || '').trim()).filter(Boolean).slice(0, 10);
+  const stopped = !!(target && buttons.some((b) => /重新回答/.test(String(b.innerText || ''))));
+  const loginEl = [...document.querySelectorAll('.el-dialog, .el-overlay')].find((el) => (el.offsetWidth || el.offsetHeight) && /登录|注册/.test((el.innerText || '').slice(0, 300)));
+  return { userNodes, users, answers, answersCount, targetIndex, target, text, thinking, isPlaceholder, sendBtn, buttonPresent, generating, buttons, buttonTexts, stopped, login: !!loginEl, loggedIn: loginEl ? false : null };
+}
+function __glmReplySnapshot(ctx) {
+  const btn = document.querySelector('button.think-mode-button');
+  const modelText = btn ? String(btn.innerText || '').trim() : '';
+  const uploads = [...document.querySelectorAll('.upload-card')].map((el) => ({ name: String(el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60) }));
+  return {
+    url: location.href,
+    loggedIn: ctx.loggedIn === true ? true : (ctx.loggedIn === false ? false : null),
+    modelText,
+    deepModel: /GLM-5\\.4/.test(modelText) && /深度/.test(modelText),
+    userMsgCount: ctx.users,
+    assistantCount: ctx.answersCount,
+    baseline: { user: ctx.beforeUsers, assistant: ctx.beforeAnswers },
+    generating: !!ctx.generating,
+    stopped: !!ctx.stopped,
+    buttonTexts: Array.isArray(ctx.buttonTexts) ? ctx.buttonTexts : [],
+    lastAnswerLen: String(ctx.text || '').length,
+    lastAnswerFingerprint: ctx.text ? __glmFp(ctx.text) : '',
+    thinkingLen: 0,
+    thinkingFingerprint: '',
+    uploadCards: uploads.slice(0, 10),
+    pageState: ctx.pageState || '',
+  };
+}
+function __glmError(code, extra) {
+  return JSON.stringify(Object.assign({ ok: false, error: code }, extra || {}));
+}
+`;
+
+function fnvPromptText(text) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0') + ':' + s.length;
+}
+
 export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expectedCid = '') {
   const timeoutMs = Math.max(30, timeoutSec) * 1000;
-  const beforeUsers = Number(baseline.beforeUsers) || 0;
-  const beforeAnswers = Number(baseline.beforeAnswers) || 0;
+  const beforeUsers = Number(baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0) || 0;
+  const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
   const expected = jsString(String(expectedCid || ''));
+  const promptText = String(baseline.promptText || baseline.prompt || baseline.instruction || '');
+  const promptFp = promptText ? fnvPromptText(promptText) : '';
+  // 0.10.0：按调用上下文区分停止证据。worker 从发送起等待时要求观察到生成/文本增长；
+  // collector 或 recoverPage 重开后的等待允许“去抖确证”（新增回答已停止、文本非空、稳定 ≥2.5s、连续 3 次）。
+  const allowStoppedDebounce = baseline.stoppedDebounce === true;
   const expr = `(async () => {
     ${URL_PARSE_SOURCE}
     ${ANSWER_EXTRACT_SOURCE}
+    ${REPLY_WATCH_SOURCE}
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const beforeUsers = ${beforeUsers};
     const beforeAnswers = ${beforeAnswers};
     const expectedCid = ${expected};
-    let adoptedCid = expectedCid;
+    const promptFp = ${jsString(promptFp)};
+    const allowStoppedDebounce = ${allowStoppedDebounce ? 'true' : 'false'};
     const started = Date.now();
     let last = '';
-    let stableAt = 0;
+    let stableAt = started;
+    let observedGenerating = false;
+    let observedGrowth = false;
+    let stoppedStreak = 0;
+    let stoppedSince = 0;
+    let duplicateSend = false;
+    let adoptedCid = expectedCid;
     while (Date.now() - started < ${timeoutMs}) {
       if (typeof parseChatUrl === 'function') {
         const cidNow = parseChatUrl(location.href).cid;
         if (expectedCid) {
-          if (cidNow !== expectedCid) return JSON.stringify({ ok: false, error: 'conversation-drift-during-wait', url: location.href, currentCid: cidNow });
+          if (cidNow !== expectedCid) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow });
         } else if (adoptedCid) {
-          if (cidNow !== adoptedCid) return JSON.stringify({ ok: false, error: 'conversation-drift-during-wait', url: location.href, currentCid: cidNow });
+          if (cidNow !== adoptedCid) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow });
         } else if (cidNow) {
           adoptedCid = cidNow;
         }
       }
-      const dialog = [...document.querySelectorAll('.el-dialog, .el-overlay')]
-        .some(el => (el.offsetWidth || el.offsetHeight) && /登录|注册/.test((el.innerText || '').slice(0, 300)));
-      if (dialog) return JSON.stringify({ ok: false, error: 'login-required', adoptedCid });
-      const users = document.querySelectorAll('.user-message-item').length;
-      const answers = [...document.querySelectorAll('.assistant-message-item')];
-      const node = answers[answers.length - 1];
-      const extracted = extractAnswerText(node);
-      const text = extracted.text;
-      const isPlaceholder = /^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(text);
-      const buttonPresent = !!document.querySelector('button.send-button');
-      const generating = ${DETECT_GENERATING_JS};
-      const stopped = !!(node && [...node.querySelectorAll('button')].some(b => /重新回答/.test(String(b.innerText || ''))));
-      if (users > beforeUsers && answers.length > beforeAnswers && stopped) {
-        return JSON.stringify({ ok: false, error: 'answer-stopped', text, phase: 'stopped', adoptedCid });
+      const st = __glmReadPage(beforeUsers, beforeAnswers);
+      const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
+      if (st.login) return __glmError('login-required', { adoptedCid, page: snap });
+      // 页面四类判定：正常消息数 / 多 1 条同摘要重复发送 / 额外非本任务消息→页面干扰
+      if (st.users > beforeUsers + 1) {
+        let extraSame = false;
+        if (st.users === beforeUsers + 2 && promptFp) {
+          const extraNode = st.userNodes[beforeUsers + 1];
+          extraSame = !!extraNode && __glmFp(extraNode.innerText || '') === promptFp;
+        }
+        if (extraSame) duplicateSend = true;
+        else return __glmError('page-user-interference', { phase: 'blocked_page-interference', adoptedCid, page: snap });
       }
-      if (buttonPresent && !generating && users > beforeUsers && answers.length > beforeAnswers && text && !isPlaceholder) {
-        if (text === last) {
-          if (Date.now() - stableAt > 3500) {
-            return JSON.stringify({ ok: true, text, elapsedSec: Math.round((Date.now() - started) / 1000), adoptedCid });
+      if (st.generating) { observedGenerating = true; stoppedStreak = 0; stoppedSince = 0; }
+      if (st.text !== last) {
+        if (last && st.text.length > last.length) observedGrowth = true;
+        last = st.text;
+        stableAt = Date.now();
+        stoppedStreak = 0;
+        stoppedSince = 0;
+      }
+      // 停止判定限定在本次新增助手消息（index >= beforeAnswers）；必须观察到生成或文本增长（或允许去抖确证的恢复等待中文本非空），连续 3 次且跨 >=2.5s。
+      if (st.stopped && !st.generating && !st.isPlaceholder) {
+        if (!stoppedStreak) stoppedSince = Date.now();
+        stoppedStreak++;
+        const stableFor = stableAt ? Date.now() - stableAt : 0;
+        if (stoppedStreak >= 3 && Date.now() - stoppedSince >= 2500 && stableFor >= 2500) {
+          const debounceOk = allowStoppedDebounce && !!String(st.text || '').trim();
+          if (observedGenerating || observedGrowth || debounceOk) {
+            return __glmError('answer-stopped-real', { phase: 'stopped', text: st.text, observedGenerating, observedGrowth, stoppedDebounce: debounceOk && !(observedGenerating || observedGrowth), adoptedCid, page: snap });
           }
-        } else {
-          last = text;
-          stableAt = Date.now();
+          // 无生成/增长证据：answer-stopped-false-positive；继续等待，不判 stopped。
+        }
+      } else if (!st.stopped || st.generating || st.isPlaceholder) {
+        if (stoppedStreak) { stoppedStreak = 0; stoppedSince = 0; }
+      }
+      const usersOk = st.users === beforeUsers + 1 || (duplicateSend && st.users === beforeUsers + 2);
+      if (st.buttonPresent && !st.generating && usersOk && st.answersCount > beforeAnswers && st.target && st.text && !st.isPlaceholder && !st.stopped) {
+        if (st.text === last && Date.now() - stableAt >= 3500) {
+          return JSON.stringify({ ok: true, text: st.text, elapsedSec: Math.round((Date.now() - started) / 1000), adoptedCid, duplicateSend: !!duplicateSend, page: snap });
         }
       }
       await sleep(900);
     }
-    const usersNow = document.querySelectorAll('.user-message-item').length;
-    const answersNow = document.querySelectorAll('.assistant-message-item').length;
-    const phase = usersNow <= beforeUsers ? 'send-lost' : (answersNow <= beforeAnswers ? 'sent-no-reply' : 'generating');
-    try { const stopBtn = document.querySelector('button.send-button.send-button--stop'); if (stopBtn) stopBtn.click(); } catch { /* ignore */ }
-    return JSON.stringify({ ok: false, error: 'reply-timeout', text: last, adoptedCid, phase });
+    const fin = __glmReadPage(beforeUsers, beforeAnswers);
+    const snapFin = __glmReplySnapshot({ loggedIn: fin.loggedIn, beforeUsers, beforeAnswers, users: fin.users, answersCount: fin.answersCount, generating: fin.generating, stopped: fin.stopped, buttonTexts: fin.buttonTexts, text: fin.text, pageState: '' });
+    const phase = fin.stopped ? 'stopped' : (fin.users <= beforeUsers ? 'send-lost' : (fin.answersCount <= beforeAnswers ? 'sent-no-reply' : 'generating'));
+    return __glmError('reply-timeout', { text: last, adoptedCid, phase, page: snapFin });
   })()`;
   const wait = JSON.parse(await evaluate(wsUrl, expr, Math.max(60, timeoutSec) + 30));
-  if (!wait.ok) {
-    if (wait.error === 'login-required') throw new Error('登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。');
-    if (wait.error === 'conversation-drift-during-wait') {
-      const err = new Error('等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。');
-      err.code = 'conversation-drift-during-wait';
-      throw err;
-    }
-    if (wait.error === 'answer-stopped') {
-      throw new Error('回复已停止（阶段 stopped），不交付半截答案；请用户本人确认会话，或通过 MCP 用 force:true 重新提交。');
-    }
-    throw new Error('等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）');
+  if (wait.ok) return wait;
+  const msg = wait.error === 'login-required'
+    ? '登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。'
+    : (wait.error === 'conversation-drift-during-wait'
+      ? '等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。'
+      : (wait.error === 'page-user-interference'
+        ? 'page-user-interference：页面出现非本任务的额外用户消息（本任务进入 blocked_page-interference），不删除消息、不自动重发'
+        : (wait.error === 'answer-stopped-real'
+          ? '回复已停止（阶段 stopped），不交付半截答案；保持同一任务恢复/重新生成'
+          : '等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）')));
+  const err = new Error(msg);
+  if (wait.error === 'conversation-drift-during-wait') {
+    err.code = 'conversation-drift-during-wait';
+  } else {
+    err.code = wait.error === 'reply-timeout' ? 'reply-timeout' : wait.error;
   }
-  return wait;
+  err.errorCode = err.code;
+  err.phase = wait.phase || (wait.error === 'page-user-interference' ? 'blocked_page-interference' : (wait.error === 'login-required' ? 'blocked_login' : ''));
+  err.page = wait.page || null;
+  err.observedGenerating = !!wait.observedGenerating;
+  err.observedGrowth = !!wait.observedGrowth;
+  err.partialText = String(wait.text || '');
+  err.recoverable = wait.error !== 'page-user-interference';
+  throw err;
+}
+
+// 轻量只读探测（blocked 探测/恢复条件判定）：四类分类 + 页面快照，不修改页面、不占执行槽。
+export async function probePageReply(wsUrl, { baseline = {}, expectedCid = '', promptText = '' } = {}) {
+  const beforeUsers = Number(baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0) || 0;
+  const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
+  const promptFp = promptText ? fnvPromptText(promptText) : '';
+  const expr = `(() => {
+    ${URL_PARSE_SOURCE}
+    ${ANSWER_EXTRACT_SOURCE}
+    ${REPLY_WATCH_SOURCE}
+    const beforeUsers = ${beforeUsers};
+    const beforeAnswers = ${beforeAnswers};
+    const expectedCid = ${jsString(String(expectedCid || ''))};
+    const promptFp = ${jsString(promptFp)};
+    const st = __glmReadPage(beforeUsers, beforeAnswers);
+    const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
+    const pageCid = (typeof parseChatUrl === 'function') ? parseChatUrl(location.href).cid : '';
+    let classification = 'normal';
+    if (st.login) classification = 'login-required';
+    else if (st.users > beforeUsers + 1) {
+      let extraSame = false;
+      if (st.users === beforeUsers + 2 && promptFp) {
+        const extraNode = st.userNodes[beforeUsers + 1];
+        extraSame = !!extraNode && __glmFp(extraNode.innerText || '') === promptFp;
+      }
+      classification = extraSame ? 'duplicate-send-detected' : 'page-user-interference';
+    } else if (st.users <= beforeUsers) classification = 'send-lost';
+    else if (st.stopped && !st.generating) classification = 'answer-stopped';
+    else if (st.answersCount > beforeAnswers && st.text && !st.isPlaceholder && !st.generating) classification = 'answer-ready';
+    return JSON.stringify({ ok: true, classification, cid: pageCid, drifted: !!(expectedCid && pageCid && pageCid !== expectedCid), users: st.users, answersCount: st.answersCount, generating: !!st.generating, stopped: !!st.stopped, text: st.text, page: snap });
+  })()`;
+  try {
+    const r = JSON.parse(await evaluate(wsUrl, expr, 15));
+    return r;
+  } catch (e) {
+    return { ok: false, errorCode: 'probe-failed', error: String((e && e.message) || e) };
+  }
+}
+
+// 仅点击本次新增助手消息（index >= assistantMsgBaseline）的“重新回答”，严禁作用于历史回答。
+export async function regenerateLastAnswer(wsUrl, baseline = {}, expectedCid = '') {
+  const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
+  const expr = `(() => {
+    ${URL_PARSE_SOURCE}
+    ${REPLY_WATCH_SOURCE}
+    const expectedCid = ${jsString(String(expectedCid || ''))};
+    if (typeof parseChatUrl === 'function' && expectedCid) {
+      if (parseChatUrl(location.href).cid !== expectedCid) return JSON.stringify({ ok: false, error: 'conversation-drift', url: location.href });
+    }
+    const answers = [...document.querySelectorAll('.assistant-message-item')];
+    const beforeAnswers = ${beforeAnswers};
+    const targetIndex = answers.length - 1;
+    if (targetIndex < beforeAnswers) return JSON.stringify({ ok: false, error: 'regenerate-unavailable', targetIndex, answersCount: answers.length, url: location.href });
+    const target = answers[targetIndex];
+    const btn = target ? [...target.querySelectorAll('button')].find((b) => /重新回答/.test(String(b.innerText || ''))) : null;
+    if (!btn) return JSON.stringify({ ok: false, error: 'regenerate-unavailable', targetIndex, answersCount: answers.length, url: location.href });
+    btn.click();
+    return JSON.stringify({ ok: true, clicked: true, targetIndex, answersCount: answers.length, url: location.href });
+  })()`;
+  try { return JSON.parse(await evaluate(wsUrl, expr, 15)); }
+  catch (e) { return { ok: false, error: 'regenerate-failed', errorText: String((e && e.message) || e) }; }
+}
+
+export async function pageSnapshot(wsUrl, baseline = {}) {
+  const beforeUsers = Number(baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0) || 0;
+  const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
+  const expr = `(() => {
+    ${URL_PARSE_SOURCE}
+    ${ANSWER_EXTRACT_SOURCE}
+    ${REPLY_WATCH_SOURCE}
+    const st = __glmReadPage(${beforeUsers}, ${beforeAnswers});
+    return JSON.stringify(__glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers: ${beforeUsers}, beforeAnswers: ${beforeAnswers}, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' }));
+  })()`;
+  try { return JSON.parse(await evaluate(wsUrl, expr, 15)); } catch { return null; }
 }
 
 export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = '', opts = {}) {

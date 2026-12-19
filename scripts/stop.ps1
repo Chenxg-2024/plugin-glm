@@ -1,6 +1,7 @@
-param([switch]$KeepChrome, [switch]$UseOpenChrome)
+﻿param([switch]$KeepChrome, [switch]$UseOpenChrome)
 
 $ErrorActionPreference = 'Stop'
+try { $PSNativeCommandUseErrorActionPreference = $false } catch { }
 $Here = $PSScriptRoot
 $Root = Split-Path -Parent $Here
 . (Join-Path $Here 'lib\profile-default.ps1')
@@ -10,6 +11,54 @@ catch { $Cfg = [pscustomobject]@{} }
 $cdpPort = if ($Cfg.cdpPort) { [int]$Cfg.cdpPort } else { 9024 }
 $profileDir = Resolve-ChromeProfileDir -Root $Root
 
+# 0.10.0：每次 stop 覆盖导出非终态任务摘要（只读 tasks.json + 写该文件；仅状态/长度/哈希，不含正文；失败不阻断 stop）。
+function Export-PendingTasksSummary {
+    try {
+        $outDir = Join-Path $Root 'output'
+        if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+        $tf = Join-Path $outDir 'tasks.json'
+        $pending = New-Object System.Collections.ArrayList
+        if (Test-Path -LiteralPath $tf -PathType Leaf) {
+            $raw = [System.IO.File]::ReadAllText($tf)
+            if ($raw) { $raw = $raw.TrimStart([char]0xFEFF) }
+            $data = $raw | ConvertFrom-Json
+            if ($data -and $data.tasks) {
+                foreach ($p in $data.tasks.PSObject.Properties) {
+                    $t = $p.Value
+                    if (-not $t) { continue }
+                    $st = ([string]$t.status).ToLowerInvariant()
+                    if (-not $st) { continue }
+                    if (@('done', 'failed', 'timeout', 'canceled', 'abandoned') -contains $st) { continue }
+                    $item = [ordered]@{
+                        taskId = [string]$t.taskId
+                        status = $st
+                        phase = [string]$t.phase
+                        errorCode = [string]$t.errorCode
+                        agentId = [string]$t.agentId
+                        kind = [string]$t.kind
+                        attempt = [int]($t.attempt)
+                        retryAttempts = [int]($t.retryAttempts)
+                        priority = [int]($t.priority)
+                        promptLen = ([string]$t.prompt).Length
+                        instructionLen = ([string]$t.instruction).Length
+                        resultLen = ([string]$t.result).Length
+                        requestHash = [string]$t.requestHash
+                        updatedAt = [string]$t.updatedAt
+                    }
+                    [void]$pending.Add($item)
+                }
+            }
+        }
+        $obj = [ordered]@{ schema = 1; plugin = 'plugin-glm'; exportedAt = (Get-Date).ToString('o'); count = $pending.Count; tasks = @($pending.ToArray()) }
+        $target = Join-Path $outDir 'rollback-pending-tasks.json'
+        $tmp = $target + '.' + $PID + '.tmp'
+        $json = $obj | ConvertTo-Json -Depth 6
+        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $target -Force
+        Write-Output ('rollback pending tasks exported: ' + $pending.Count)
+    } catch { Write-Output ('rollback pending export skipped: ' + $_.Exception.Message) }
+}
+
 $StateFile = Join-Path (Join-Path (Split-Path -Parent $Here) 'output') 'launcher-state.json'
 $prevState = $null
 try {
@@ -17,6 +66,8 @@ try {
         $prevState = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
     }
 } catch { }
+
+try {
 
 $chromePidBefore = 0
 if ($prevState -and $prevState.chromePid) { $chromePidBefore = [int]$prevState.chromePid }
@@ -144,21 +195,31 @@ if ($remaining.Count -eq 0 -and -not $hostStillAlive) {
 }
 
 if (-not $KeepChrome) {
-    if ($UseOpenChrome) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File ([string]$Cfg.openChromeScript) -Stop
-        Write-Output 'chrome stop requested (external)'
-    } else {
-        $stopArgs = @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass',
-            '-File', (Join-Path $Here 'lib\chrome.ps1'),
-            '-Action', 'stop',
-            '-Port', [string]$cdpPort
-        )
-        $stopArgs += @('-ProfileDir', $profileDir)
-        if ($Cfg.chromePath) { $stopArgs += @('-ChromePath', [string]$Cfg.chromePath) }
-        $r = & powershell @stopArgs
-        Write-Output ('chrome stop: ' + (@($r) -join ';'))
-    }
+    try {
+        if ($UseOpenChrome) {
+            $openScript = ''
+            try { $openScript = [string]$Cfg.openChromeScript } catch { $openScript = '' }
+            if ($openScript -and (Test-Path -LiteralPath $openScript -PathType Leaf)) {
+                $extOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $openScript -Stop 2>&1
+                $extCode = $LASTEXITCODE
+                Write-Output ('chrome stop requested (external, exit ' + $extCode + '): ' + (@($extOut) -join ';'))
+            } else {
+                Write-Output 'chrome stop skipped: openChromeScript missing'
+            }
+        } else {
+            $stopArgs = @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $Here 'lib\chrome.ps1'),
+                '-Action', 'stop',
+                '-Port', [string]$cdpPort
+            )
+            $stopArgs += @('-ProfileDir', $profileDir)
+            if ($Cfg.chromePath) { $stopArgs += @('-ChromePath', [string]$Cfg.chromePath) }
+            $r = & powershell @stopArgs 2>&1
+            $chromeStopCode = $LASTEXITCODE
+            Write-Output ('chrome stop: ' + (@($r) -join ';') + ' (exit ' + $chromeStopCode + ')')
+        }
+    } catch { Write-Output ('chrome stop warning (suppressed): ' + $_.Exception.Message) }
 }
 
 # 0.8.8: record PID stop in the registry (keep generation history for restart/handover).
@@ -171,5 +232,9 @@ if (-not $KeepChrome -and $chromePidBefore -gt 0) {
         }
     } catch { }
 }
-
+} catch {
+    try { Write-Output ('stop warning (suppressed): ' + $_.Exception.Message) } catch { }
+} finally {
+    Export-PendingTasksSummary
+}
 exit 0

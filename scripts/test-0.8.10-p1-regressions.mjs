@@ -32,7 +32,7 @@ ok('p1-sending-fail-closed', /sending-persist-failed/.test(srv) && /userMsgBasel
 ok('p2-12-half-block', /answer-stopped/.test(page) && /state\.stopped/.test(srv) && /assistantMsgBaseline/.test(srv) && /stopped:/.test(srv), 'stopped-half blocked + assistant baseline');
 ok('p1-sync-heartbeat', /LOCAL_TASKS\.add\(syncTask\.taskId\)/.test(srv) && /startTaskHeartbeat\(syncTask\.taskId\)/.test(srv) && /LOCAL_TASKS\.delete\(syncTask\.taskId\)/.test(srv), 'sync heartbeat + LOCAL_TASKS');
 ok('p2-1-retry-resume-idempotent', /st === 'queued' && String\(t\.reason \|\| ''\) === 'retry'/.test(srv), 'retry resume idempotent');
-ok('p2-1-resume-reason', /reason: t\.reason === 'retry' \? 'retry' : 'queue-wait'/.test(srv), 'resume passes record reason');
+ok('p2-1-resume-reason', /launchRecordedTask\(t\)/.test(srv) && /oldEnough \|\| t\.reason === 'interrupted'/.test(srv), 'resume launches recorded task (same taskId)');
 ok('p2-1-queue-reason', /retryTaskId: syncTask\.taskId, attempt: syncTask\.attempt, reason: 'queue-wait'/.test(srv), 'queueAsync persists queue-wait');
 ok('p3-assert-title-5', /match\(\/\^\(M\|A\|T\)-\\d\{4,5\}\$\/\)/.test(srv), 'assertSessionTitle 4-5');
 ok('p1-3-review-text', /reviewMode: 'text'/.test(srv), 'review text branch');
@@ -40,7 +40,7 @@ ok('p1-3-self-text', /if \(hasFiles\)/.test(srv) && /const reply = await waitFor
 ok('p2-1-policy', /versionPolicy \|\| readConfig\(\)\.sessionPolicy/.test(srv) && /policy === 'strict' \|\| policy === 'reject'/.test(srv), 'policy');
 ok('p2-2-budget-signature', /export function assertDeliveryBudget\(text, field\)/.test(srv) && /assertDeliveryBudget\(assertTextOnly\(args\.instruction, 'instruction'\), 'instruction'\)/.test(srv), 'budget');
 ok('p2-4-test-tmp', /mkdirSync\(path\.join\(ROOT, 'output', 'tmp'\)/.test(read('scripts/test-0.8.10-repair.mjs')), 'mkdir');
-ok('p2-5-test-entry', !/test-mcp\.mjs/.test(JSON.stringify(pkg.scripts)) && /test-0\.8\.10-repair/.test(JSON.stringify(pkg.scripts)), 'package test');
+ok('p2-5-test-entry', !/test-mcp\.mjs/.test(JSON.stringify(pkg.scripts)) && (/test-0\.8\.10-repair/.test(JSON.stringify(pkg.scripts)) || (/test-0\.8\.10-repair\.mjs/.test(read('scripts/run-tests.mjs')) && /run-tests\.mjs/.test(JSON.stringify(pkg.scripts)))), 'package test');
 ok('p2-6-status-borrow', /page = list\.find\(\(t\) => t\.type === 'page'/.test(srv), 'borrow page');
 ok('p2-7-fileExists', /fs\.statSync\(abs\)\.isFile\(\)/.test(srv) && /ok = !!fileExists\(p\)/.test(repairSrc), 'ROOT fileExists');
 ok('p2-8-cache', /normalizeTaskStatus\(out\.status\) === 'done'[\s\S]{0,80}putResult\(out\)/.test(store), 'cache hook done-only');
@@ -59,11 +59,11 @@ ok('s2-local-origin-exists', fs.existsSync(path.join(ROOT, 'scripts', 'lib', 'lo
 const recStart = srv.indexOf('export async function reconcileTaskDelivery');
 const recEnd = srv.indexOf('export async function markTaskDelivered');
 const recSlice = recStart >= 0 && recEnd > recStart ? srv.slice(recStart, recEnd) : '';
-ok('c2-no-watchdog-resend', recSlice.length > 0 && !/startPrompt/.test(recSlice) && !/resumeAttempts/.test(recSlice) && !/retrying/.test(recSlice) && /finalizeTask\(t\.taskId, 'failed', '', 'answer-aborted'\)/.test(recSlice), 'reconcile has no startPrompt/retrying');
+ok('c2-no-watchdog-resend', recSlice.length > 0 && !/startPrompt/.test(recSlice) && !/resumeAttempts/.test(recSlice) && /markTaskRetry\(/.test(recSlice) && /recover-wait|retrying/.test(recSlice), 'reconcile no startPrompt; recoverable retry/recover-wait (0.10.0)');
 const recovStart = store.indexOf('export async function recoverInterruptedTasks');
 const recovEnd = store.indexOf('export async function reconcileOrphansAtStart');
 const recovSlice = recovStart >= 0 && recovEnd > recovStart ? store.slice(recovStart, recovEnd) : '';
-ok('c2-retrying-recovered', recovSlice.includes('resumePhase') && recovSlice.includes('sending|sent|generating|monitor|wait-reply|retrying'), 'recoverInterruptedTasks treats retrying as sent');
+ok('c2-retrying-recovered', recovSlice.includes('resumePhase') && recovSlice.includes("phase === 'retrying'") && recovSlice.includes('blocked_runtime') && !/finalizeTask\([^)]*'timeout'/.test(recovSlice), 'recoverInterruptedTasks keeps retrying/blocked, no terminal kill');
 ok('n2-locks-unified', /from '\.\/file-lock\.mjs'/.test(store) && /from '\.\/file-lock\.mjs'/.test(agentLockSrc) && /from '\.\/file-lock\.mjs'/.test(tabLockSrc) && /acquireFileLock\(/.test(store) && /acquireFileLock\(/.test(agentLockSrc) && /acquireFileLock\(/.test(tabLockSrc), 'tasks/agents/tabs use file-lock');
 ok('n2-no-old-lock-unlink', !/fs\.unlinkSync\(lock\)/.test(agentLockSrc) && !/fs\.unlinkSync\(lock\)/.test(tabLockSrc) && !/fs\.unlinkSync\(lf\)/.test(store), 'old unlink lock removed');
 

@@ -16,7 +16,7 @@ const ok = (name, cond, extra = '') => { if (cond) { pass++; console.log('PASS',
 await createTask({ taskId: 'q1', agentId: 'm1', status: 'queued' });
 await updateTask('q1', { eligibleAt: new Date(Date.now() - 10 * 60000).toISOString() });
 let stats = await reconcileTaskDelivery();
-ok('queue-head-timeout', getTask('q1').status === 'timeout' && getTask('q1').errorCode === 'queue-timeout' && getTask('q1').deliveryState === 'expired', JSON.stringify(stats));
+ok('queue-head-timeout', getTask('q1').status === 'queued' && getTask('q1').errorCode !== 'queue-timeout' && getTask('q1').deliveryState !== 'expired' && getTask('q1').reason === 'queue-timeout', JSON.stringify(getTask('q1')));
 
 // 非队首不 timeout
 await createTask({ taskId: 'q2', agentId: 'm2', status: 'queued' });
@@ -30,7 +30,7 @@ await createTask({ taskId: 'r1', agentId: 'm3', status: 'queued' });
 await updateTask('r1', { status: 'running', targetId: 'missing-target', cid: '' });
 await mutateTasks((d) => { d.tasks.r1.heartbeatAt = new Date(Date.now() - 120000).toISOString(); });
 for (let i = 0; i < 4; i++) await reconcileTaskDelivery();
-ok('running-page-lost', getTask('r1').status === 'failed' && getTask('r1').errorCode === 'page-lost', JSON.stringify(getTask('r1')));
+ok('running-page-lost', getTask('r1').status === 'running' && getTask('r1').phase === 'retrying' && getTask('r1').errorCode === 'page-recovery-required' && getTask('r1').reason === 'page-lost' && getTask('r1').deliveryState !== 'expired', JSON.stringify({ s: getTask('r1').status, p: getTask('r1').phase, ec: getTask('r1').errorCode }));
 
 // done → available → delivered
 await createTask({ taskId: 'd1', agentId: 'm4', status: 'queued' });

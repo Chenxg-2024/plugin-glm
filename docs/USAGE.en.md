@@ -1,7 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.9.0`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.10.0`. Chinese: [USAGE.md](USAGE.md).
 
+> 0.10.0: may be managed by `agent-local-memory` (ALM) or preseeded when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`, 8-item read-only pre-write self-check (exit codes 7/8/43 by path), `/health` new metrics and `logBytes.diagnostics`, `MANIFEST.sha256`, recoverable task states and duplicate-task decisions. **Existing Chrome profile settings are never cleared on upgrade** (`config.json`/`output/profile.json` reused unchanged).
 > 0.9.0: may be managed by `agent-local-memory` (ALM) or preseeded to `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm` when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir`, `/health` identity/scheduler fields, non-interactive idempotent `stop.bat`.
 
 ## 1. Install

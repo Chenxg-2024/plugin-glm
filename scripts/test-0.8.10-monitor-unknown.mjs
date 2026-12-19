@@ -22,7 +22,7 @@ try {
   });
   await reconcileTaskDelivery();
   const t = getTask('u1');
-  const ok = t.status === 'failed' && t.errorCode === 'monitor-timeout' && t.phase === 'terminal';
+  const ok = t.status === 'running' && ['recover-wait', 'retrying', 'recovering_page'].includes(t.phase) && t.errorCode === 'page-recovery-required' && t.status !== 'failed' && t.status !== 'timeout';
   console.log(JSON.stringify({ ok, task: { status: t.status, errorCode: t.errorCode, phase: t.phase } }));
   process.exitCode = ok ? 0 : 1;
 } finally {

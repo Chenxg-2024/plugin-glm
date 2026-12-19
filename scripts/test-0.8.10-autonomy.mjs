@@ -156,7 +156,7 @@ ok('activation-best-effort', server.includes('activateTarget(page.id)') && serve
 ok('cache-fallback', server.includes('getCachedTaskResult') && cache.includes('export function getResult') && cache.includes('export function markDelivered') && server.includes('markCachedDelivered') && server.includes('putCachedTaskResult'));
 ok('cache-delivery-sync', taskStore.includes('markCacheDelivered(taskId') && server.includes('cacheStateSynced') && server.includes("String(cached.deliveryState || '') !== String(t.deliveryState || '')"), 'cache delivery state not synced');
 ok('patrol-30s', server.includes('export async function patrolTasksAndSessions') && server.includes('patrol-grab') && mcpServer.includes('patrolTasksAndSessions') && mcpServer.includes('patrolIntervalSec') && mcpServer.includes('lastPatrolAt') && mcpServer.includes('patrolAgeSec'), '30s patrol missing');
-ok('patrol-agent-fallback', server.includes('const tid = String(t.targetId || rec.targetId || \'\')') && server.includes("phase: 'sent'") && server.includes('LOCAL_TASKS.add(selfTask.taskId)') && taskStore.includes("t.errorCode = target === 'done' ? '' : String(reason || '')"), 'patrol page fallback / done errorCode not fixed');
+ok('patrol-agent-fallback', server.includes('const tid = String(t.targetId || rec.targetId || \'\')') && server.includes("phase: 'sent'") && server.includes('LOCAL_TASKS.add(selfTask.taskId)') && taskStore.includes("t.errorCode = target === 'done' ? '' :"), 'patrol page fallback / done errorCode not fixed');
 ok('title-drift-auto-heal', server.includes('retryTitleIsSame') && server.includes('title-drift-healed') && !server.includes('请先 glm_bind_session 重新绑定'), 'title-drift recovery missing');
 ok('queued-restart-recover', taskStore.includes("if (st === 'queued')") && taskStore.includes("t.reason = 'interrupted'") && taskStore.includes("t.queuedAt = now; t.eligibleAt = now") && taskStore.includes('BOOT_RECOVERED') && taskStore.includes('t.recoveredAt = now'), 'queued restart recovery missing');
 ok('retry-eligible-reset', taskStore.includes("if (next.status === 'queued') { t.queuedAt = now; t.eligibleAt = now; }"), 'retry eligibleAt not reset');
@@ -204,7 +204,7 @@ ok('boot-resume-fastpath', server.includes('resumeOrphanedTasks(opts = {})') && 
     ok('queued-recover-behavior', rec.includes('task-autonomy-q') && after.reason === 'interrupted' && after.resumePhase === 'received' && !!after.recoveredAt && after.eligibleAt !== q.eligibleAt, JSON.stringify({ reason: after.reason, resumePhase: after.resumePhase, recoveredAt: after.recoveredAt, eligibleAt: after.eligibleAt, oldEligibleAt: q.eligibleAt }));
     const f = await createTaskTest({ taskId: 'task-autonomy-f', agentId: 'a', kind: 'ask', status: 'failed', phase: 'failed' });
     await new Promise((r) => setTimeout(r, 20));
-    const u = await updateTaskTest('task-autonomy-f', { status: 'queued', phase: 'queue-wait', reason: 'retry' });
+    const u = await updateTaskTest('task-autonomy-f', { status: 'queued', phase: 'queued', reason: 'retry' });
     ok('retry-eligible-behavior', Date.parse(u.eligibleAt) > Date.parse(f.eligibleAt || f.createdAt) && u.queuedAt === u.eligibleAt, JSON.stringify({ eligibleAt: u.eligibleAt, old: f.eligibleAt || f.createdAt }));
   } finally {
     configureTaskStorage({ file: 'output/tasks.json', logFile: 'output/scheduler.log' });
@@ -258,12 +258,12 @@ function inFlightAndRenameReset() {
 ok('recover-p0-static',
   server.includes('export async function recoverTaskPage') && server.includes('export function canRecoverTask')
   && server.includes('ANSWER_EXTRACT_SOURCE') && server.includes('isPlaceholderAnswer(ans)')
-  && server.includes('Number(state.userMsgCount) === Number(t.userMsgBaseline || 0) + 1')
+  && server.includes('Number(state.userMsgCount) === lbCur.users + 1')
   && server.includes('patrol-page-recovered') && server.includes('handleRecoverMissing') && server.includes('reconcile-page-missing-recoverable')
   && server.includes("phase: 'recover-wait'") && server.includes('startRecoverCollector') && server.includes("'resume-collect'")
   && server.includes('export function pageUrlMatchesCid') && server.includes('pageUrlMatchesCid(hit.url, cid)')
   && server.includes('pendingAllocation') && server.includes('abortAgentSessionAllocation')
-  && taskStore.includes('if (TERMINAL.includes(normalizeTaskStatus(t.status))) { out = { lost: true }; return; }'),
+  && taskStore.includes('TERMINAL_STATES.includes(normalizeTaskStatus(t.status))'),
   'P0 recovery primitives missing');
 {
   const colSlice = server.slice(server.indexOf('export function startRecoverCollector'), server.indexOf('// 0.8.8：进程重启后'));
@@ -376,11 +376,11 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
     const t1 = getTaskTest('p0-t1'); const t2 = getTaskTest('p0-t2'); const t3 = getTaskTest('p0-t3'); const t4 = getTaskTest('p0-t4');
     ok('resume-collect-not-timeout',
       t1.status === 'running' && t1.phase === 'recover-wait' && t1.resumePhase === 'generating' && t1.deliveryState === 'pending'
-      && t2.status === 'timeout' && t2.reason === 'resume-uncertain' && t2.deliveryState === 'expired'
-      && t3.status === 'timeout' && t3.reason === 'resume-uncertain'
+      && t2.status === 'blocked' && t2.phase === 'blocked_runtime' && t2.errorCode === 'resume-uncertain'
+      && t3.status === 'blocked' && t3.phase === 'blocked_runtime' && t3.errorCode === 'resume-uncertain'
       && t4.status === 'running' && t4.phase === 'recover-wait'
       && collectorRuns.includes('p0-t1') && collectorRuns.includes('p0-t4'),
-      JSON.stringify({ t1, t2, t3, t4, collectorRuns }));
+      JSON.stringify({ t1: t1.phase, t2: [t2.status, t2.phase, t2.errorCode], t3: [t3.status, t3.phase], t4: t4.phase, collectorRuns }));
     const runsBefore = collectorRuns.length;
     await resumeOrphanedTasks({ boot: true });
     await new Promise((r) => setTimeout(r, 20));
@@ -406,7 +406,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
     });
     await reconcileTaskDelivery(); await reconcileTaskDelivery(); await reconcileTaskDelivery();
     const rr1 = getTaskTest('p0-rec1'); const rr2 = getTaskTest('p0-rec2');
-    ok('reconcile-missing-no-false-fail', rr1.status === 'running' && !rr1.errorCode && Number((rr1.monitor || {}).pageMissingTicks || 0) >= 3 && reopenTry >= 1 && rr2.status === 'failed' && rr2.errorCode === 'page-lost', JSON.stringify({ rr1: { status: rr1.status, ticks: rr1.monitor && rr1.monitor.pageMissingTicks }, rr2: { status: rr2.status, code: rr2.errorCode }, reopenTry }));
+    ok('reconcile-missing-no-false-fail', rr1.status === 'running' && !rr1.errorCode && Number((rr1.monitor || {}).pageMissingTicks || 0) >= 3 && reopenTry >= 1 && rr2.status === 'blocked' && rr2.phase === 'blocked_runtime' && rr2.errorCode === 'resume-uncertain', JSON.stringify({ rr1: { status: rr1.status, ticks: rr1.monitor && rr1.monitor.pageMissingTicks }, rr2: { status: rr2.status, code: rr2.errorCode, phase: rr2.phase }, reopenTry }));
     configurePageStateTest(null);
     configureRecoverTest(null);
     await finalizeTaskTest('p0-t1', 'done', 'cleanup', '');
@@ -506,7 +506,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
       await updateTaskTest('p2-retry', { resumePhase: 'sent', conversationId: '6b24rrrrrrrrrrrrrrrrrrrr', cid: '6b24rrrrrrrrrrrrrrrrrrrr', userMsgBaseline: 3, assistantMsgBaseline: 2, attempt: 2, monitor: { lastCheckAt: '2026-12-18T00:00:00Z', pageState: 'missing', answerState: 'none', unknownSince: '2026-12-18T00:00:00Z', pageMissingTicks: 4, resumeAttempts: 2, lastError: 'old' } });
       await prepareRetryTaskInService({ retryTaskId: 'p2-retry', reason: 'retry' });
       const r = getTaskTest('p2-retry');
-      ok('retry-clears-stale-recovery', r.status === 'queued' && r.phase === 'queue-wait' && r.reason === 'retry' && r.attempt === 3 && r.resumePhase === '' && r.conversationId === '' && r.cid === '' && r.userMsgBaseline === 0 && r.assistantMsgBaseline === 0 && Number(r.monitor && r.monitor.pageMissingTicks) === 0 && !r.monitor.unknownSince, JSON.stringify({ status: r.status, attempt: r.attempt, resumePhase: r.resumePhase, cid: r.conversationId, ub: r.userMsgBaseline, ab: r.assistantMsgBaseline, monitor: r.monitor }));
+      ok('retry-clears-stale-recovery', r.status === 'queued' && r.phase === 'queued' && r.reason === 'retry' && r.attempt === 3 && r.resumePhase === '' && r.conversationId === '' && (r.cid || '') === '' && r.userMsgBaseline === 0 && r.assistantMsgBaseline === 0 && Number(r.monitor && r.monitor.pageMissingTicks) === 0 && !r.monitor.unknownSince, JSON.stringify({ status: r.status, phase: r.phase, attempt: r.attempt, resumePhase: r.resumePhase, cid: r.conversationId, ub: r.userMsgBaseline, ab: r.assistantMsgBaseline, monitor: r.monitor }));
     }
 
     // P2-2 registered page strict URL cid (meta.cid no fallback)
@@ -538,7 +538,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
       });
       await reconcileTaskDelivery();
       const qw = getTaskTest('p2-q-wait'); const qo = getTaskTest('p2-q-other');
-      ok('queue-timeout-not-behind-running', qw.status === 'queued' && qo.status === 'timeout' && qo.errorCode === 'queue-timeout', JSON.stringify({ qw: qw.status, qo: qo.status, qoCode: qo.errorCode }));
+      ok('queue-timeout-not-behind-running', qw.status === 'queued' && qo.status === 'queued' && qo.errorCode !== 'queue-timeout' && qo.reason === 'queue-timeout' && qo.deliveryState !== 'expired', JSON.stringify({ qw: qw.status, qo: qo.status, qoCode: qo.errorCode, qoReason: qo.reason }));
       await finalizeTaskTest('p2-q-run', 'done', 'ok', '');
     }
   } finally {
@@ -556,7 +556,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
 
 ok('sse-capacity', mcpServer.includes('function sseMaxClients') && mcpServer.includes('sseClients: sseClients.size') && !mcpServer.includes('const SSE_MAX') && mcpServer.includes('Number(c.sseMaxClients)'), 'sse capacity not configurable');
 ok('status-cache-readonly', (server.match(/markCachedDelivered\(/g) || []).length === 1 && !server.includes("markTaskDelivered(task.taskId, 'poll')"), 'glm_status(taskId) must not mark delivered');
-ok('version-0900', pkg.version === '0.9.0', String(pkg.version));
+ok('version-0100', pkg.version === '0.10.0', String(pkg.version));
 
 console.log(JSON.stringify({ pass, fail }));
 process.exitCode = fail ? 1 : 0;

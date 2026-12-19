@@ -75,6 +75,22 @@ export function readConfig(root = PROJECT_ROOT) {
   return readJson(configFile(root)) || {};
 }
 
+// 旧版可能使用的 Chrome profile 字段别名；升级时“能用的全部复用”，不得清空/回落到新默认 profile。
+export function configProfileDir(cfg = {}) {
+  if (!cfg || typeof cfg !== 'object') return '';
+  for (const name of ['chromeProfileDir', 'chromeUserDataDir', 'userDataDir', 'profileDir', 'chrome_profile_dir']) {
+    const v = cfg[name];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+export function legacyStateProfileDir(root = PROJECT_ROOT) {
+  const st = readJson(path.join(root, 'output', 'launcher-state.json'));
+  if (st && typeof st.profile === 'string' && st.profile.trim()) return st.profile.trim();
+  return '';
+}
+
 export function writeProfileFile(root, dir, source = 'custom') {
   const obj = {
     profileDir: normalizeDir(dir),
@@ -114,7 +130,7 @@ export function resolveProfile({ cliDir = '', root = PROJECT_ROOT, defaultProfil
   }
 
   const cfg = readConfig(root);
-  const configValue = cfg.chromeProfileDir ? String(cfg.chromeProfileDir).trim() : '';
+  const configValue = configProfileDir(cfg);
   if (configValue) {
     return {
       profileDir: normalizeDir(configValue),
@@ -122,6 +138,19 @@ export function resolveProfile({ cliDir = '', root = PROJECT_ROOT, defaultProfil
       resolvedFrom: 'config',
       profileFile: file,
       configValue,
+      warning: profile && profile.warning ? profile.warning : '',
+    };
+  }
+
+  // 旧版 launcher-state.json 记录的 profile 作为历史兜底；只在 profile.json/config 均无有效值时复用。
+  const legacyState = legacyStateProfileDir(root);
+  if (legacyState) {
+    return {
+      profileDir: normalizeDir(legacyState),
+      source: 'legacy-state',
+      resolvedFrom: 'launcher-state',
+      profileFile: file,
+      configValue: legacyState,
       warning: profile && profile.warning ? profile.warning : '',
     };
   }
@@ -139,12 +168,21 @@ export function resolveProfile({ cliDir = '', root = PROJECT_ROOT, defaultProfil
 export function ensureProfile(opts = {}) {
   const root = opts.root || PROJECT_ROOT;
   const info = resolveProfile({ ...opts, root });
-  const existed = fs.existsSync(profileFile(root));
+  const file = profileFile(root);
+  const existed = fs.existsSync(file);
+  const rawProfile = readProfileFile(root);
+  const invalidExisting = existed && rawProfile && !rawProfile.profileDir;
   if (!existed && (info.source === 'migrated' || info.source === 'default')) {
     writeProfileFile(root, info.profileDir, info.source);
+  } else if (invalidExisting && ['migrated', 'legacy-state'].includes(info.source)) {
+    // profile.json 为空/损坏但旧配置/旧 launcher-state 有可用 profile：保留旧目录，修复 profile.json 而非清空回落新默认。
+    try {
+      fs.copyFileSync(file, file + '.bak');
+    } catch { /* ignore */ }
+    writeProfileFile(root, info.profileDir, info.source === 'legacy-state' ? 'legacy-state' : 'migrated-config');
   }
   fs.mkdirSync(info.profileDir, { recursive: true });
-  return { ...info, created: !existed };
+  return { ...info, created: !existed || invalidExisting };
 }
 
 export function setProfile(dir, opts = {}) {

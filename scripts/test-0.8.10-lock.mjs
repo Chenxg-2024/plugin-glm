@@ -78,6 +78,17 @@ catch (e) { slow = /锁超时/.test(String(e && e.message || e)); }
 ok('shared-live-holder-blocked', slow, 'live holder not stolen');
 clear();
 
+// 存活 pid 绝对陈旧上限：mtime 与 at 均超过 10×staleMs 才允许接管（stale-live），避免永久 busy。
+const oldCapDate = new Date(Date.now() - 200000);
+writeLock(base, { pid: process.ppid, at: Date.now() - 200000 }, false);
+try { fs.utimesSync(base, oldCapDate, oldCapDate); } catch { /* ignore */ }
+logs.length = 0;
+let staleLiveRel = null;
+try { staleLiveRel = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 800, retryMs: 10, staleMs: 10000, log: baseLog }); } catch { staleLiveRel = null; }
+ok('shared-alive-pid-absolute-stale-takeover', !!staleLiveRel && logs.some((x) => x.action === 'lock-takeover' && /stale-live/.test(String(x.mode || ''))), JSON.stringify(logs.slice(-4)));
+if (staleLiveRel) staleLiveRel();
+clear();
+
 writeLock(base, { pid: 12345, at: Date.now() }, false);
 let epermBlocked = false;
 try {
@@ -189,6 +200,53 @@ try { acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 180, retryMs
 catch (e) { lostBlocked = /锁超时/.test(String(e && e.message || e)); }
 ok('shared-overwrite-postread-lost', lostBlocked && lostWrites > 0 && logs.some((x) => x.action === 'lock-takeover-lost'), 'writes=' + lostWrites);
 clear();
+
+// overwrite 需两次延迟回读均属于本进程；第二次读到他人 pid 时不得持有。
+{
+  logs.length = 0;
+  writeLock(base, { pid: 999999, at: Date.now() - 20000 }, true);
+  let overwritten = false;
+  let postReads = 0;
+  const fsDouble = {
+    renameSync: () => { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; },
+    writeFileSync: (p, data, opts) => { const r = fs.writeFileSync(p, data, opts); if (String(p) === base) { overwritten = true; postReads = 0; } return r; },
+    readFileSync: (p, ...rest) => {
+      if (String(p) === base && overwritten) {
+        postReads++;
+        if (postReads === 1) return fs.readFileSync(p, ...rest);
+        return JSON.stringify({ pid: process.ppid, at: Date.now() });
+      }
+      return fs.readFileSync(p, ...rest);
+    },
+  };
+  let dblBlocked = false;
+  try { acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 350, retryMs: 10, fsOps: fsDouble, log: baseLog }); }
+  catch (e) { dblBlocked = /锁超时/.test(String(e && e.message || e)); }
+  ok('shared-overwrite-double-confirm-lost', dblBlocked && logs.some((x) => x.action === 'lock-takeover-lost' && x.confirm === 2), JSON.stringify(logs.slice(-5)));
+  clear();
+}
+
+// rename 主路径归属复核：rename 前若被其他存活进程重建锁，读取被搬走文件发现非预期存活 pid → 归还并放弃。
+{
+  logs.length = 0;
+  writeLock(base, { pid: 999999, at: Date.now() - 20000 }, true);
+  let injected = false;
+  const fsRenameRace = {
+    renameSync: (from, to) => {
+      if (String(from) === base && !injected) {
+        injected = true;
+        fs.writeFileSync(base, JSON.stringify({ pid: process.ppid || 4, at: Date.now() }), 'utf8');
+      }
+      return fs.renameSync(from, to);
+    },
+  };
+  let renameRaceBlocked = false;
+  try { acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 260, retryMs: 10, fsOps: fsRenameRace, log: baseLog }); }
+  catch (e) { renameRaceBlocked = /锁超时/.test(String(e && e.message || e)); }
+  const afterInfo = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+  ok('shared-rename-recheck-restores-live-lock', renameRaceBlocked && injected && logs.some((x) => x.action === 'lock-takeover-abandoned' && /rename-recheck/.test(String(x.reason || x.mode || ''))) && afterInfo && Number(afterInfo.pid) === Number(process.ppid || 4), JSON.stringify({ renameRaceBlocked, injected, afterInfo, logs: logs.slice(-5) }));
+  clear();
+}
 
 // release 归属校验：他人存活 pid → 不删不移；损坏锁 → 按本进程锁释放
 clear();

@@ -40,6 +40,7 @@ export function acquireFileLock({
   corruptStaleMs = staleMs,
   deadPidTakeover = true,
   samePidTakeover = true,
+  maxAliveStaleMs = null,
   fsOps = null,
   log = () => {},
   timeoutMessage = '',
@@ -50,6 +51,14 @@ export function acquireFileLock({
   const F = resolveFsOps(fsOps);
   const K = typeof kill === 'function' ? kill : (pid, sig) => process.kill(pid, sig);
   const emit = (event) => { try { log({ lock: label, ...event }); } catch { /* ignore */ } };
+  const aliveCapMs = Math.max(1000, Number(maxAliveStaleMs) || Math.max(Number(staleMs) * 10, 60000));
+  function absStale(cur) {
+    if (!cur || cur.missing) return false;
+    if (!(Number(cur.mtimeAge) > aliveCapMs)) return false;
+    const atMs = parseAtMs(cur.info && cur.info.at);
+    if (Number.isFinite(atMs) && Date.now() - atMs <= aliveCapMs) return false;
+    return true;
+  }
 
   function pidState(pid) {
     const n = Number(pid);
@@ -112,21 +121,47 @@ export function acquireFileLock({
     };
   }
 
-  function tryTakeover(mode) {
+  function tryTakeover(mode, expected) {
+    const expectedInfo = expected && expected.info ? expected.info : null;
+    const expPid = expectedInfo ? Number(expectedInfo.pid) || 0 : 0;
+    const dst = lockPath + '.takeover-' + mode + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    let renamed = false;
     try {
-      F.renameSync(lockPath, lockPath + '.takeover-' + mode + '-' + Date.now());
-      emit({ action: 'lock-takeover', mode });
-      cleanupArtifacts();
-      return { ok: true, owned: false };
+      F.renameSync(lockPath, dst);
+      renamed = true;
     } catch (e) {
       if (e && e.code === 'ENOENT') return { ok: true, owned: false };
     }
-    // 写前重读：若锁已变成其他存活 pid，放弃 overwrite。
+    if (renamed) {
+      // rename 后归属复核：确认被搬走的文件确为预期锁，没有在他进程重建后被误搬；若是则归还并放弃。
+      let movedInfo = null;
+      let movedCorrupt = false;
+      try { movedInfo = JSON.parse(F.readFileSync(dst, 'utf8')); } catch { movedCorrupt = true; }
+      let movedStaleOk = false;
+      if (!movedCorrupt && mode === 'stale-live') {
+        try {
+          const stDst = F.statSync(dst);
+          movedStaleOk = absStale({ missing: false, corrupt: false, info: movedInfo, mtimeAge: Math.max(0, Date.now() - Number(stDst.mtimeMs || 0)) });
+        } catch { movedStaleOk = false; }
+      }
+      const gotPid = movedInfo ? Number(movedInfo.pid) || 0 : 0;
+      const gotAlive = gotPid > 0 && gotPid !== process.pid && pidState(gotPid) === 'alive';
+      const unexpected = !movedCorrupt && gotAlive && !(mode === 'stale-live' && gotPid === expPid && movedStaleOk);
+      if (unexpected) {
+        try { if (!fs.existsSync(lockPath)) F.renameSync(dst, lockPath); } catch { /* best effort restore */ }
+        emit({ action: 'lock-takeover-abandoned', mode: mode + '-rename', reason: 'rename-recheck', pid: gotPid });
+        return { ok: false };
+      }
+      emit({ action: 'lock-takeover', mode });
+      cleanupArtifacts();
+      return { ok: true, owned: false };
+    }
+    // 写前重读：若锁已变成其他存活 pid（且不是超过绝对上限的 stale-live），放弃 overwrite。
     const pre = readLock();
     if (pre.missing) return { ok: true, owned: false };
     if (!pre.corrupt && pre.info && pre.info.released !== true) {
       const pid = Number(pre.info.pid) || 0;
-      if (pid && pid !== process.pid && pidState(pid) === 'alive') {
+      if (pid && pid !== process.pid && pidState(pid) === 'alive' && !(mode === 'stale-live' && absStale(pre))) {
         emit({ action: 'lock-takeover-abandoned', mode: mode + '-overwrite', pid });
         return { ok: false };
       }
@@ -140,15 +175,21 @@ export function acquireFileLock({
       emit({ action: 'lock-takeover-failed', mode: mode + '-overwrite', error: String((e && e.message) || e) });
       return { ok: false };
     }
-    // 随机延迟后回读，只有锁仍属于本进程才视为持有。
+    // 延迟后两次回读确认：两次均仍属于本进程才视为持有（关闭双写者窗口）。
     sleepSync(30 + Math.floor(Math.random() * 61));
     const post = readLock();
-    if (!post.missing && !post.corrupt && post.info && Number(post.info.pid) === process.pid) {
-      emit({ action: 'lock-takeover', mode: mode + '-overwrite' });
-      return { ok: true, owned: true };
+    if (!(!post.missing && !post.corrupt && post.info && Number(post.info.pid) === process.pid)) {
+      emit({ action: 'lock-takeover-lost', mode: mode + '-overwrite', pid: post.info && Number(post.info.pid), confirm: 1 });
+      return { ok: false };
     }
-    emit({ action: 'lock-takeover-lost', mode: mode + '-overwrite', pid: post.info && Number(post.info.pid) });
-    return { ok: false };
+    sleepSync(40 + Math.floor(Math.random() * 71));
+    const post2 = readLock();
+    if (!(!post2.missing && !post2.corrupt && post2.info && Number(post2.info.pid) === process.pid)) {
+      emit({ action: 'lock-takeover-lost', mode: mode + '-overwrite', pid: post2.info && Number(post2.info.pid), confirm: 2 });
+      return { ok: false };
+    }
+    emit({ action: 'lock-takeover', mode: mode + '-overwrite', doubleConfirm: true });
+    return { ok: true, owned: true };
   }
 
   F.mkdirSync(path.dirname(lockPath), { recursive: true });
@@ -185,12 +226,15 @@ export function acquireFileLock({
         const st = pidState(pid);
         if (st === 'dead') {
           if (deadPidTakeover || stale) mode = 'stale';
+        } else if (st === 'alive' && absStale(cur)) {
+          // 存活 pid 的绝对陈旧上限：避免死锁永久 busy；写前重读仍复核陈旧性。
+          mode = 'stale-live';
         }
-        // 存活/未知 pid：不抢（慢持有者保护），等待超时。
+        // 存活/未知 pid 未超绝对上限：不抢（慢持有者保护），等待超时。
       }
     }
     if (mode) {
-      const r = tryTakeover(mode);
+      const r = tryTakeover(mode, cur);
       if (r.owned) return makeRelease();
       if (r.ok) { sleepSync(Math.max(1, Math.min(retryMs, 10))); continue; }
     }

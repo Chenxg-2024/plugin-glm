@@ -1,7 +1,8 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.9.0`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.10.0`。English: [USAGE.en.md](USAGE.en.md)。
 
+> 0.10.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置；`install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`、写入前 8 项只读自检（退出码 7/8/43 适用路径）、`/health` 新指标与 `logBytes.diagnostics`、`MANIFEST.sha256`、任务可恢复状态与重复任务决策。**升级不清空既有 Chrome profile 配置**（`config.json`/`output/profile.json` 原样复用）。
 > 0.9.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置到 `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm`；`install.ps1 -Managed/-DryRun/-DataDir`、`/health` 身份/调度字段、`stop.bat` 非交互幂等。
 
 ## 1. 安装

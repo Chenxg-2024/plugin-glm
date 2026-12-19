@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "plugin-glm",
   "name": "plugin-glm",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "transport": "remote",
   "url": "http://127.0.0.1:9030/mcp",
   "health": {
