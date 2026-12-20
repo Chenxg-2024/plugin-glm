@@ -1,0 +1,8 @@
+{
+  "rules": [
+    {
+      "id": "upload-waf-chr-concat",
+      "pattern": "chr\\(\\s*[0-9]+\\s*\\)\\s*\\+\\s*chr\\(\\s*[0-9]+\\s*\\)"
+    }
+  ]
+}

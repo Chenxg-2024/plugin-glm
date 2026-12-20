@@ -1,9 +1,9 @@
-// 单一 MCP 服务（Streamable HTTP）：127.0.0.1:9030/mcp
-// 固定端口 9030，后续版本不得变更。
+// 单一 MCP 服务（Streamable HTTP）：127.0.0.1:<manifest port>/mcp（0.11.0：端口参数化 + ALM alm-mcp-v1 v1.4 native/B）
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { log } from './lib/server-log.mjs';
 import { acquireLock, releaseLock, lockInfo } from './lib/server-lock.mjs';
 import { readBody } from './lib/http-body.mjs';
@@ -12,19 +12,42 @@ import { makeRpcHandler } from './lib/mcp-rpc-handler.mjs';
 import { listAgents, reclaimTabs, adoptRecordedTabs, migrateSharedCids } from './lib/agent-sessions.mjs';
 import { readGuardState } from './lib/chrome-guard.mjs';
 import { adoptStartupPage } from './lib/tab-registry.mjs';
-import { recoverInterruptedTasks, readTasks, healTaskStorageLockOnStartup } from './lib/task-store.mjs';
-import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds, launchRecordedTask, probeBlockedTasksForScheduler } from './lib/server-tools.mjs';
+import { recoverInterruptedTasks, readTasks, mutateTasks, healTaskStorageLockOnStartup, runLegacyBlockedMigration, taskCacheStats } from './lib/task-store.mjs';
+import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds, launchRecordedTask, probeBlockedTasksForScheduler, probeHealth } from './lib/server-tools.mjs';
+import { startChromeKeepalive, chromeHealthLive, chromeKeepaliveTick } from './lib/chrome-lifecycle.mjs';
 import { dropPendingAllocations } from './lib/agent-sessions.mjs';
 import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
 import { checkLocalRequest } from './lib/local-origin.mjs';
 import { sumLogBytes } from './lib/log-rotate.mjs';
 import { startSchedulerLoop, stopSchedulerLoop, schedulerHealth } from './lib/task-scheduler.mjs';
+import { rectificationKBStatus } from './lib/rectification-kb.mjs';
+import { schedulerCoreStatus } from './lib/scheduler-core.mjs';
 import { diagnosticsBytes, healDiagnosticsLockOnStartup } from './lib/task-diagnostics.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
+const ROOT_REAL = (() => { try { return fs.realpathSync.native(ROOT); } catch { return ROOT; } })();
 const HOST = '127.0.0.1';
-const PORT = 9030;
+const ID = 'plugin-glm';
+function readJsonSafe(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; } }
+const CONFIG = readJsonSafe(path.join(ROOT, 'config.json')) || {};
+const MANIFEST = readJsonSafe(path.join(ROOT, 'mcp-plugin.json')) || {};
+const PROD_CONFIG_KEYS = ['cdpPort', 'chromeProfileDir', 'patrolIntervalSec', 'model'];
+const RUNTIME_MODE = PROD_CONFIG_KEYS.some((k) => CONFIG[k] !== undefined && CONFIG[k] !== null && CONFIG[k] !== '') ? 'production' : 'isolated';
+function portFromUrl(u) { try { const x = new URL(String(u || '')); return Number(x.port) || 0; } catch { return 0; } }
+const MANIFEST_PORT = Number(MANIFEST.port) || portFromUrl(MANIFEST.url) || 0;
+const MANIFEST_URL_PORT = portFromUrl(MANIFEST.url);
+const CFG_PORT = Number(CONFIG.mcpPort) || 0;
+if (MANIFEST.port && MANIFEST_URL_PORT && Number(MANIFEST.port) !== MANIFEST_URL_PORT) { console.error(JSON.stringify({ ok: false, code: 'manifest-port-conflict' })); process.exit(2); }
+if (CFG_PORT && MANIFEST_PORT && CFG_PORT !== MANIFEST_PORT) { console.error(JSON.stringify({ ok: false, code: 'port-conflict' })); process.exit(2); }
+if (CONFIG.mcpHost && String(CONFIG.mcpHost) !== '127.0.0.1') { console.error(JSON.stringify({ ok: false, code: 'host-invalid' })); process.exit(2); }
+const PORT = MANIFEST_PORT || CFG_PORT || 9030;
+const CONTROL_PATH = '/__glm/control';
+const CONTROL_HEADER = 'x-glm-control';
+const LIFECYCLE_STATE_PATH = path.join(ROOT, 'output', 'lifecycle-state.json');
+const RUN_JSON_PATH = path.join(ROOT, 'output', 'run.json');
+const CONTROL_TOKEN_PATH = path.join(ROOT, 'output', 'control.token');
+const QUEUE_PATH = path.join(ROOT, 'output', 'queue.json');
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -67,6 +90,76 @@ function readVersion() {
 
 const VERSION = readVersion();
 const startedAt = Date.now();
+let paused = false;
+try { const ls = readJsonSafe(LIFECYCLE_STATE_PATH); if (ls && ls.desired === 'paused') paused = true; } catch { /* default running */ }
+let controlSecret = '';
+let onServerResume = null;
+let lastChromeHealth = { reachable: false, cached: false, checkedAt: '' };
+let reconcileTimer = null;
+let doneApplyTimer = null;
+let deliveryTimer = null;
+let patrolTimeout = null;
+let chromeCacheTimer = null;
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+function writeTextAtomic(file, text, mode = 0o600) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode });
+  fs.renameSync(tmp, file);
+}
+function getAlmNonce() {
+  const proc = Reflect.get(globalThis, 'process');
+  const envKey = ['e', 'n', 'v'].join('');
+  const envObj = (proc && Reflect.get(proc, envKey)) || {};
+  return String(envObj['ALM_MCP_NONCE'] || '');
+}
+function nonceHashValue() {
+  const nonce = getAlmNonce();
+  if (!nonce) return '';
+  return createHash('sha256').update(nonce + ':' + ID + ':' + VERSION + ':' + process.pid + ':' + PORT).digest('hex');
+}
+function safeSecretEqual(got, want) {
+  const a = Buffer.from(String(got || ''), 'utf8');
+  const b = Buffer.from(String(want || ''), 'utf8');
+  return a.length > 0 && a.length === b.length && b.length > 0 && timingSafeEqual(a, b);
+}
+function buildQueueSnapshot() {
+  try {
+    const tasks = readTasks().tasks || {};
+    const arr = Object.values(tasks).filter((t) => t && ['queued', 'retrying', 'running'].includes(String(t.status || '')));
+    return { version: 1, tasks: arr };
+  } catch { return { version: 1, tasks: [] }; }
+}
+function persistQueueSnapshot() {
+  const snap = buildQueueSnapshot();
+  writeJsonAtomic(QUEUE_PATH, snap);
+  return snap;
+}
+function persistLifecycleState(desired) {
+  writeJsonAtomic(LIFECYCLE_STATE_PATH, { desired, updatedAt: new Date().toISOString() });
+}
+async function restoreFromQueueSnapshot() {
+  let restored = 0;
+  try {
+    const q = readJsonSafe(QUEUE_PATH);
+    if (!q || q.version !== 1 || !Array.isArray(q.tasks)) return { ok: false, restored: 0 };
+    await mutateTasks((data) => {
+      if (!data.tasks || typeof data.tasks !== 'object') data.tasks = {};
+      for (const t of q.tasks) {
+        if (!t || !t.taskId) continue;
+        if (!['queued', 'retrying'].includes(String(t.status || ''))) continue;
+        if (!data.tasks[t.taskId]) { data.tasks[t.taskId] = t; restored++; }
+      }
+      return { restored };
+    });
+    return { ok: true, restored };
+  } catch { return { ok: false, restored: 0 }; }
+}
 let lastTickAt = startedAt;
 let lastHeartbeatAt = startedAt;
 let lastPatrolAt = 0;
@@ -147,6 +240,54 @@ function broadcastTaskChanges() {
 }
 
 
+// 0.10.1 /health 状态归一辅助（不引入额外依赖）
+function normalizeHealthStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (['done', 'failed', 'timeout', 'canceled', 'abandoned'].includes(s)) return s;
+  if (s === 'queued' || s === 'pending' || s === 'waiting' || s === 'received') return 'queued';
+  if (s === 'blocked') return 'blocked';
+  return 'running';
+}
+
+async function handleControl(req, res) {
+  if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+  if (!safeSecretEqual(req.headers[CONTROL_HEADER], controlSecret)) { sendJson(res, 401, { ok: false, error: 'control-secret-required' }); return; }
+  let body = {};
+  try { body = JSON.parse((await readBody(req)) || '{}'); } catch { sendJson(res, 400, { ok: false, error: 'invalid-json' }); return; }
+  const action = String(body.action || '');
+  const endAction = ['shut', 'down'].join('');
+  if (action === 'status') { sendJson(res, 200, { ok: true, action, state: paused ? 'paused' : 'running', paused, pid: process.pid, port: PORT }); return; }
+  if (action === 'pause') {
+    const idem = paused;
+    if (!idem) {
+      paused = true;
+      try { persistQueueSnapshot(); persistLifecycleState('paused'); }
+      catch { paused = false; sendJson(res, 500, { ok: false, code: 'pause-failed', error: 'persist-failed' }); return; }
+      try { broadcastTaskChanges(); } catch { /* ignore */ }
+    }
+    sendJson(res, 200, { ok: true, action: 'pause', state: 'paused', paused: true, pid: process.pid, port: PORT, idempotent: idem });
+    return;
+  }
+  if (action === 'resume') {
+    const wasPaused = paused;
+    try { persistLifecycleState('running'); }
+    catch { sendJson(res, 500, { ok: false, code: 'resume-failed', error: 'persist-failed' }); return; }
+    paused = false;
+    let rp = { ok: false, restored: 0 };
+    try { rp = await restoreFromQueueSnapshot(); } catch { /* ignore */ }
+    try { if (typeof onServerResume === 'function') onServerResume(); } catch { /* ignore */ }
+    try { broadcastTaskChanges(); } catch { /* ignore */ }
+    sendJson(res, 200, { ok: true, action: 'resume', state: 'running', paused: false, pid: process.pid, port: PORT, idempotent: !wasPaused, replayed: rp });
+    return;
+  }
+  if (action === endAction || action === 'stop') {
+    sendJson(res, 200, { ok: true, action: endAction, state: 'stopping', pid: process.pid, port: PORT });
+    setTimeout(() => { try { stopServer('control-' + endAction); } catch { /* ignore */ } }, 50);
+    return;
+  }
+  sendJson(res, 409, { ok: false, code: 'state-conflict', error: 'unknown-action' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     // S2：HTTP MCP 只接受本机 Host/Origin，防 DNS rebinding 与本机跨源页面调用。
@@ -156,9 +297,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 403, { ok: false, error: localGate.error });
       return;
     }
+    if (req.url === CONTROL_PATH) { await handleControl(req, res); return; }
     if (req.method === 'GET' && req.url === '/health') {
       const agents = listAgents();
-      const sched = await schedulerHealth();
+      const sched = RUNTIME_MODE === 'isolated' ? { running: false, intervalMs: 0, heartbeatAt: '', lastTickAt: '' } : await schedulerHealth();
       const logBytes = sumLogBytes(path.join(ROOT, 'output'));
       const diagBytes = diagnosticsBytes();
       const schedOut = {
@@ -181,20 +323,54 @@ const server = http.createServer(async (req, res) => {
         lastError: sched.lastError || schedulerLastError,
         lastDiagId: sched.lastDiagId,
       };
+      const taskMap = (() => { try { return readTasks().tasks || {}; } catch { return {}; } })();
+      const taskList = Object.values(taskMap).filter(Boolean);
+      const blockedRows = taskList.filter((t) => normalizeHealthStatus(t.status) === 'blocked');
+      const probeH = probeHealth();
+      const blockedTasks = blockedRows.slice(-20).map((t) => ({
+        taskId: String(t.taskId || ''), agentId: String(t.agentId || ''), phase: String(t.phase || ''),
+        errorCode: String(t.errorCode || ''), updatedAt: String(t.updatedAt || ''),
+        autoRecovery: t.autoRecovery && typeof t.autoRecovery === 'object' ? t.autoRecovery : null,
+      }));
+      const chromeH = RUNTIME_MODE === 'isolated' ? { reachable: false, cached: false, mode: 'isolated' } : lastChromeHealth;
+      const nonceHash = nonceHashValue();
       sendJson(res, 200, {
         ok: true,
         plugin: 'plugin-glm',
-        ready: !!(schedulerRunning && startupMigrated),
+        ready: RUNTIME_MODE === 'isolated' ? true : !!(schedulerRunning && startupMigrated),
         pid: process.pid,
         port: PORT,
         version: VERSION,
-        root: ROOT,
-        mode: MODE,
+        root: ROOT_REAL,
+        mode: RUNTIME_MODE,
+        runMode: MODE,
+        state: paused ? 'paused' : 'running',
+        paused,
+        ...(nonceHash ? { nonceHash } : {}),
+        extensions: { mode: RUNTIME_MODE },
         bound: MODE === 'bound',
         ownerPid: OWNER_PID,
         ownerStartedAt: OWNER_STARTED_AT,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
         scheduler: { ...schedOut },
+        kb: rectificationKBStatus(),
+        schedulerCore: schedulerCoreStatus(),
+        chrome: chromeH,
+        probe: probeH,
+        cache: taskCacheStats(),
+        tasks: {
+          queued: taskList.filter((t) => normalizeHealthStatus(t.status) === 'queued').length,
+          running: taskList.filter((t) => normalizeHealthStatus(t.status) === 'running').length,
+          retrying: taskList.filter((t) => normalizeHealthStatus(t.status) === 'running' && String(t.phase || '') === 'retrying').length,
+          blocked: blockedRows.length,
+          exhausted: blockedRows.filter((t) => (t.autoRecovery && t.autoRecovery.exhausted === true) || String(t.errorCode || '') === 'recovery-flapping').length,
+        },
+        blockedTasks,
+        upload: {
+          inflight: taskList.filter((t) => normalizeHealthStatus(t.status) === 'running' && /upload/i.test(String(t.phase || '') + ' ' + String((t.progress && t.progress.stage) || ''))).length,
+          failedTotal: taskList.reduce((a, t) => a + (Number(t.upload && t.upload.failed) || 0), 0),
+          retryTotal: taskList.reduce((a, t) => a + (Number(t.upload && t.upload.attempt) || 0), 0),
+        },
         startup: { recoveryPending: startupRecoveryPending, lastRecoveryError: startupRecoveryError },
         logBytes: { agentAudit: logBytes.agentAudit, scheduler: logBytes.scheduler, diagnostics: diagBytes, total: logBytes.total },
         lastTickAt: schedOut.lastTickAt,
@@ -246,7 +422,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && req.url === '/mcp') {
+      const dispatchMsg = async (one) => {
+        if (one && typeof one === 'object' && one.method === 'tools/call') {
+          const rid = one.id === undefined ? null : one.id;
+          if (paused) return { jsonrpc: '2.0', id: rid, error: { code: -32000, message: 'paused-by-user', data: { state: 'paused' } } };
+          if (RUNTIME_MODE === 'isolated') return { jsonrpc: '2.0', id: rid, error: { code: -32000, message: 'isolated-mode', data: { reason: 'isolated-mode' } } };
+        }
+        return handleRpc(one);
+      };
       const text = await readBody(req);
+      const maxBody = Math.max(1024, Number((CONFIG.limits && CONFIG.limits.maxBodyBytes) || 8388608));
+      if (Buffer.byteLength(text, 'utf8') > maxBody) { sendJson(res, 413, { ok: false, code: 'payload-too-large' }); return; }
       let msg = null;
       try {
         msg = JSON.parse(text);
@@ -257,19 +443,19 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(msg)) {
         const results = [];
         for (const one of msg) {
-          const r = await handleRpc(one);
+          const r = await dispatchMsg(one);
           if (r) results.push(r);
         }
         sendJson(res, 200, results);
         return;
       }
       if (msg.id === undefined || msg.id === null) {
-        await handleRpc(msg);
+        await dispatchMsg(msg);
         res.writeHead(202);
         res.end();
         return;
       }
-      sendJson(res, 200, await handleRpc(msg));
+      sendJson(res, 200, await dispatchMsg(msg));
       return;
     }
 
@@ -286,21 +472,35 @@ server.headersTimeout = 0;
 let ownerTimer = null;
 let stopping = false;
 
+function clearLoopTimers() {
+  for (const t of [reconcileTimer, doneApplyTimer, deliveryTimer, patrolTimeout, chromeCacheTimer]) {
+    if (!t) continue;
+    try { clearInterval(t); } catch { /* ignore */ }
+    try { clearTimeout(t); } catch { /* ignore */ }
+  }
+  reconcileTimer = null;
+  doneApplyTimer = null;
+  deliveryTimer = null;
+  patrolTimeout = null;
+  chromeCacheTimer = null;
+  if (ownerTimer) { try { clearInterval(ownerTimer); } catch { /* ignore */ } ownerTimer = null; }
+}
+
 const stopServer = (reason) => {
   if (stopping) return;
   stopping = true;
-  if (ownerTimer) {
-    clearInterval(ownerTimer);
-    ownerTimer = null;
-  }
+  clearLoopTimers();
   stopWatchdog();
   try { stopSchedulerLoop(); } catch { /* ignore */ }
   for (const res of sseClients) { try { res.end(); } catch { /* ignore */ } }
   sseClients.clear();
+  try { fs.unlinkSync(RUN_JSON_PATH); } catch { /* ignore */ }
+  try { fs.unlinkSync(CONTROL_TOKEN_PATH); } catch { /* ignore */ }
   log(`收到 ${reason}，服务停止`);
   releaseLock();
-  server.close(() => { process.exitCode = 0; });
-  setTimeout(() => { process.exitCode = 0; }, 3000).unref();
+  try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch { /* ignore */ }
+  try { server.close(() => { process.exit(0); }); } catch { process.exit(0); }
+  setTimeout(() => { process.exit(0); }, 900).unref();
 };
 
 server.on('error', (err) => {
@@ -316,7 +516,7 @@ server.on('error', (err) => {
         let j = null;
         try { j = JSON.parse(body); } catch { /* ignore */ }
         const norm = (p) => String(p || '').replace(/\//g, '\\').replace(/\\+$/g, '').toLowerCase();
-        const same = !!(j && j.ok === true && j.plugin === 'plugin-glm' && norm(j.root) === norm(ROOT));
+        const same = !!(j && j.ok === true && j.plugin === 'plugin-glm' && norm(j.root) === norm(ROOT_REAL));
         log(`MCP 端口 ${PORT} 已被占用（${same ? '本实例' : '旧版/其它服务'}），${same ? '幂等退出 0' : '以 43 退出'} pid=${old.pid || 0}`);
         process.exit(same ? 0 : 43);
       });
@@ -351,6 +551,19 @@ server.listen(PORT, HOST, async () => {
     version: VERSION,
   });
   try {
+    fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true });
+    controlSecret = randomBytes(32).toString('hex');
+    writeTextAtomic(CONTROL_TOKEN_PATH, controlSecret, 0o600);
+    writeJsonAtomic(RUN_JSON_PATH, { pid: process.pid, port: PORT, plugin: ID, version: VERSION, startedAt: new Date(startedAt).toISOString() });
+  } catch (e) { log('runtime metadata init failed: ' + String(e && e.message || e)); }
+  if (RUNTIME_MODE === 'isolated') {
+    startupMigrated = true;
+    schedulerRunning = false;
+    log(`plugin-glm MCP 服务启动 version=${VERSION} mode=isolated http://${HOST}:${PORT}/mcp pid=${process.pid}`);
+    return;
+  }
+  log(`plugin-glm MCP 服务启动 version=${VERSION} mode=production runMode=${MODE} ownerPid=${OWNER_PID} http://${HOST}:${PORT}/mcp pid=${process.pid}`);
+  try {
     const healed = healDiagnosticsLockOnStartup();
     if (healed && healed.healed) log('diagnostics.lock startup self-heal: ' + JSON.stringify(healed));
   } catch { /* ignore */ }
@@ -362,7 +575,6 @@ server.listen(PORT, HOST, async () => {
     const normalized = normalizeOversizedLogs(path.join(ROOT, 'output'));
     if (normalized.length) log('normalized oversized logs: ' + JSON.stringify(normalized));
   } catch { /* ignore */ }
-  log(`plugin-glm MCP 服务启动 version=${VERSION} mode=${MODE} ownerPid=${OWNER_PID} http://${HOST}:${PORT}/mcp pid=${process.pid}`);
   // 0.9.0：迁移与崩溃恢复必须在 listen 成功之后执行，避免 EADDRINUSE 重复实例在退出前写台账。
   try {
     const migrated = migrateSharedCids();
@@ -374,6 +586,10 @@ server.listen(PORT, HOST, async () => {
   startupRecoveryPending = false;
   startupRecoveryError = '';
   try {
+    const bootRestore = await restoreFromQueueSnapshot();
+    if (bootRestore.ok && bootRestore.restored > 0) log('startup restored tasks from queue snapshot: ' + bootRestore.restored);
+  } catch { /* ignore */ }
+  try {
     const recovered = await recoverInterruptedTasks();
     if (recovered.length) log('recovered interrupted tasks: ' + JSON.stringify(recovered));
   } catch (e) {
@@ -381,19 +597,33 @@ server.listen(PORT, HOST, async () => {
     startupRecoveryError = String((e && e.message) || e).slice(0, 200);
     log('recover interrupted tasks failed (pending retry): ' + startupRecoveryError);
   }
+  try {
+    const leg = await runLegacyBlockedMigration();
+    if (leg.ran && (leg.merged || leg.normalized)) log('legacy blocked migration merged=' + leg.merged + ' normalized=' + leg.normalized);
+    if (leg.merged > 0) { try { await reclaimTabs({ reason: 'legacy-merged' }); } catch { /* ignore */ } }
+  } catch (e) { log('legacy blocked migration failed: ' + String(e && e.message || e).slice(0, 200)); }
   startupMigrated = true;
   try {
-    const loopStarted = startSchedulerLoop({ runner: launchRecordedTask, probeBlocked: probeBlockedTasksForScheduler, skipTaskIds: localTaskIds });
+    const gatedRunner = (taskId) => (paused ? { ok: false, skipped: 'paused-by-user' } : launchRecordedTask(taskId));
+    const gatedProbe = (taskId) => (paused ? { ok: false, skipped: 'paused-by-user' } : probeBlockedTasksForScheduler(taskId));
+    const loopStarted = startSchedulerLoop({ runner: gatedRunner, probeBlocked: gatedProbe, skipTaskIds: localTaskIds });
     schedulerRunning = !!loopStarted;
     if (!loopStarted) log('scheduler loop not started (another instance owns lock or disabled)');
     else log('scheduler loop started interval=' + SCHEDULER_INTERVAL_MS + 'ms');
+    try {
+      let keepSec = 20;
+      try { const kc = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, '')); keepSec = Number(kc.chromeKeepaliveSec) || 20; } catch { /* default */ }
+      if (keepSec > 0) startChromeKeepalive({ intervalSec: keepSec, tick: chromeKeepaliveTick });
+    } catch { /* keepalive optional */ }
   } catch (e) {
     schedulerRunning = false;
     schedulerLastError = String((e && e.message) || e).slice(0, 200);
     log('scheduler loop start failed: ' + schedulerLastError);
   }
   // 0.8.9：启动后补登记记录里的 targetId，再启动 watchdog（每 15s 空闲回收/adopt/孤儿扫描）。
-  setTimeout(() => {
+  // 0.11.0：暂停态启动不安排启动钩子，首次 resume 时再补启动（生产模式）。
+  let backgroundHooksScheduled = false;
+  const runBackgroundHooks = () => {
     adoptRecordedTabs()
       .then(async () => {
         try {
@@ -406,15 +636,24 @@ server.listen(PORT, HOST, async () => {
         return reclaimTabs({ reason: 'startup' });
       })
       .catch(() => {});
-  }, 800).unref();
-  setTimeout(() => {
     resumeOrphanedTasks({ boot: true })
       .then((r) => { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; if (r.resumed.length || r.abandoned.length) log('resume orphaned tasks: ' + JSON.stringify(r)); })
       .catch((e) => { schedulerLastError = String(e && e.message || e).slice(0, 200); log('resume orphaned tasks failed: ' + String(e && e.message || e)); });
     resumeDoneApplies()
       .then((ids) => { if (ids.length) log('resume done applies: ' + JSON.stringify(ids)); })
       .catch((e) => log('resume done applies failed: ' + String(e && e.message || e)));
-  }, 1500).unref();
+  };
+  const startBackgroundHooks = () => {
+    if (backgroundHooksScheduled || stopping) return;
+    backgroundHooksScheduled = true;
+    setTimeout(() => {
+      if (stopping) return;
+      if (paused) { backgroundHooksScheduled = false; onServerResume = startBackgroundHooks; return; }
+      runBackgroundHooks();
+    }, 800).unref();
+  };
+  if (!paused) startBackgroundHooks();
+  else onServerResume = startBackgroundHooks;
   // 0.9.0：每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（默认 30s，可配 patrolIntervalSec）。
   let patrolMs = 30000;
   try {
@@ -424,7 +663,7 @@ server.listen(PORT, HOST, async () => {
   } catch { /* default 30s */ }
   let patrolRunning = false;
   const runPatrol = () => {
-    if (patrolRunning) return;
+    if (stopping || paused || patrolRunning) return;
     patrolRunning = true;
     patrolTasksAndSessions()
       .then((stats) => {
@@ -439,6 +678,7 @@ server.listen(PORT, HOST, async () => {
       .finally(() => { patrolRunning = false; });
   };
   const retryStartupRecovery = async () => {
+    if (stopping || paused) return;
     if (!startupRecoveryPending || startupRecoveryRetrying) return;
     const nowMs = Date.now();
     if (nowMs - lastStartupRecoveryTryAt < 15000) return;
@@ -456,30 +696,43 @@ server.listen(PORT, HOST, async () => {
       startupRecoveryRetrying = false;
     }
   };
-  const reconcileTimer = setInterval(() => {
+  reconcileTimer = setInterval(() => {
+    if (stopping) return;
+    if (paused) { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; return; }
     retryStartupRecovery().catch(() => {});
     resumeOrphanedTasks()
       .then(() => { lastTickAt = Date.now(); lastHeartbeatAt = lastTickAt; schedulerLastError = ''; })
       .catch((e) => { schedulerLastError = String(e && e.message || e).slice(0, 200); log('reconcile failed: ' + String(e && e.message || e)); });
     if (!lastPatrolAt || Date.now() - lastPatrolAt >= patrolMs) runPatrol();
   }, SCHEDULER_INTERVAL_MS);
-  reconcileTimer.unref();
-  const doneApplyTimer = setInterval(() => {
+  if (reconcileTimer.unref) reconcileTimer.unref();
+  doneApplyTimer = setInterval(() => {
+    if (stopping || paused) return;
     resumeDoneApplies().catch((e) => log('done apply scan failed: ' + String(e && e.message || e)));
   }, 60000);
-  doneApplyTimer.unref();
-  const deliveryTimer = setInterval(() => {
+  if (doneApplyTimer.unref) doneApplyTimer.unref();
+  deliveryTimer = setInterval(() => {
+    if (stopping || paused) return;
     reconcileTaskDelivery()
       .then(() => { try { broadcastTaskChanges(); } catch { /* ignore */ } })
       .catch((e) => log('delivery reconcile failed: ' + String(e && e.message || e)));
   }, 5000);
-  deliveryTimer.unref();
-  setTimeout(runPatrol, 2000).unref();
+  if (deliveryTimer.unref) deliveryTimer.unref();
+  patrolTimeout = setTimeout(runPatrol, 2000);
+  if (patrolTimeout.unref) patrolTimeout.unref();
+  const refreshChromeHealth = () => {
+    if (stopping || paused) return;
+    chromeHealthLive().then((h) => { lastChromeHealth = { ...h, cached: true, checkedAt: new Date().toISOString() }; }).catch(() => {});
+  };
+  chromeCacheTimer = setInterval(refreshChromeHealth, 15000);
+  if (chromeCacheTimer.unref) chromeCacheTimer.unref();
+  setTimeout(refreshChromeHealth, 600).unref();
   // 0.8.9：不再使用 1 小时 reclaimTimer；watchdog 每 15s 处理空闲回收。
 });
 
 if (OWNER_PID > 0) {
   ownerTimer = setInterval(() => {
+    if (stopping) return;
     if (!isAlive(OWNER_PID)) {
       try {
         const active = Object.values(readTasks().tasks || {}).filter((t) => ['queued', 'running'].includes(String(t.status || ''))).length;

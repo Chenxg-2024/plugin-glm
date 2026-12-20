@@ -374,12 +374,13 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
     await resumeOrphanedTasks({ boot: true });
     await new Promise((r) => setTimeout(r, 30));
     const t1 = getTaskTest('p0-t1'); const t2 = getTaskTest('p0-t2'); const t3 = getTaskTest('p0-t3'); const t4 = getTaskTest('p0-t4');
+    // 0.10.2：running+sending 且带 cid（复用页正证据）→ 有 cid 按 collector recover-wait（不再误判不确定）；无 cid 的生成中任务仍保守 resume-uncertain。
     ok('resume-collect-not-timeout',
       t1.status === 'running' && t1.phase === 'recover-wait' && t1.resumePhase === 'generating' && t1.deliveryState === 'pending'
-      && t2.status === 'blocked' && t2.phase === 'blocked_runtime' && t2.errorCode === 'resume-uncertain'
+      && t2.status === 'running' && t2.phase === 'recover-wait' && t2.resumePhase === 'sending' && t2.resumeUncertain === false
       && t3.status === 'blocked' && t3.phase === 'blocked_runtime' && t3.errorCode === 'resume-uncertain'
       && t4.status === 'running' && t4.phase === 'recover-wait'
-      && collectorRuns.includes('p0-t1') && collectorRuns.includes('p0-t4'),
+      && collectorRuns.includes('p0-t1') && collectorRuns.includes('p0-t2') && collectorRuns.includes('p0-t4'),
       JSON.stringify({ t1: t1.phase, t2: [t2.status, t2.phase, t2.errorCode], t3: [t3.status, t3.phase], t4: t4.phase, collectorRuns }));
     const runsBefore = collectorRuns.length;
     await resumeOrphanedTasks({ boot: true });
@@ -410,6 +411,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
     configurePageStateTest(null);
     configureRecoverTest(null);
     await finalizeTaskTest('p0-t1', 'done', 'cleanup', '');
+    await finalizeTaskTest('p0-t2', 'done', 'cleanup', '');
     await finalizeTaskTest('p0-t4', 'done', 'cleanup', '');
     await finalizeTaskTest('p0-rec1', 'done', 'cleanup', '');
 
@@ -556,7 +558,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
 
 ok('sse-capacity', mcpServer.includes('function sseMaxClients') && mcpServer.includes('sseClients: sseClients.size') && !mcpServer.includes('const SSE_MAX') && mcpServer.includes('Number(c.sseMaxClients)'), 'sse capacity not configurable');
 ok('status-cache-readonly', (server.match(/markCachedDelivered\(/g) || []).length === 1 && !server.includes("markTaskDelivered(task.taskId, 'poll')"), 'glm_status(taskId) must not mark delivered');
-ok('version-0100', pkg.version === '0.10.0', String(pkg.version));
+ok('version-0.11.0', pkg.version === '0.11.0', String(pkg.version));
 
 console.log(JSON.stringify({ pass, fail }));
 process.exitCode = fail ? 1 : 0;

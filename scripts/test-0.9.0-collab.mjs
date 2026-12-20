@@ -50,11 +50,19 @@ try {
   const mf = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp-plugin.json'), 'utf8'));
   const skillExists = fs.existsSync(path.join(ROOT, 'programfiles', 'skills', 'plugin-glm', 'SKILL.md'));
   ok('manifest-fields', mf.schema === 1 && mf.id === 'plugin-glm' && mf.version === pkg.version && mf.transport === 'remote'
+    && mf.url === 'http://127.0.0.1:9030/mcp' && mf.port === 9030
     && mf.health && mf.health.url === 'http://127.0.0.1:9030/health' && mf.health.expectBody && mf.health.expectBody.plugin === 'plugin-glm'
     && Array.isArray(mf.runtimePaths) && mf.runtimePaths.includes('config.json') && mf.runtimePaths.includes('output')
-    && mf.lifecycle && mf.lifecycle.start && mf.lifecycle.start.args.includes('scripts\\start.bat') && mf.lifecycle.start.args.includes('-mcp-bg')
-    && mf.lifecycle.stop && mf.lifecycle.stop.args.includes('scripts\\stop.bat') && mf.lifecycle.start.timeoutMs >= 45000
-    && mf.skill && mf.skill.path === 'programfiles/skills/plugin-glm/SKILL.md' && skillExists && mf.autostartDefault === false, JSON.stringify({ version: mf.version, pkg: pkg.version, skillExists }));
+    && mf.lifecycle && mf.lifecycle.start && mf.lifecycle.start.command === 'node' && mf.lifecycle.start.args[0] === 'scripts/glm-mcp-server.mjs' && mf.lifecycle.start.timeoutMs >= 15000 && /^[a-f0-9]{64}$/.test(mf.lifecycle.start.sha256 || '')
+    && mf.lifecycle.stop && mf.lifecycle.stop.command === 'node' && mf.lifecycle.stop.args[0] === 'scripts/alm-stop.mjs'
+    && mf.lifecycle.pause && mf.lifecycle.pause.command === 'node' && mf.lifecycle.pause.args[0] === 'scripts/alm-pause.mjs'
+    && mf.lifecycle.resume && mf.lifecycle.resume.command === 'node' && mf.lifecycle.resume.args[0] === 'scripts/alm-resume.mjs'
+    && mf.pauseMode === 'native' && mf.pauseLevel === 'B' && mf.identity && mf.identity.mode === 'nonce'
+    && Array.isArray(mf.permissions) && mf.permissions.join(',') === 'network.loopback,fs.plugin_root'
+    && Array.isArray(mf.envPassthrough) && mf.envPassthrough.length === 0
+    && mf.queue && mf.queue.persistence && mf.queue.persistence.path === 'output/queue.json' && mf.queue.persistence.format === 'json'
+    && !mf.skill && !mf.agents && !mf.admission && !mf.installer
+    && skillExists && mf.autostartDefault === false, JSON.stringify({ version: mf.version, pkg: pkg.version, skillExists }));
 
   const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
   const instPs = read('install.ps1');

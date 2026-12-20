@@ -3,7 +3,11 @@ name: plugin-glm
 description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
 ---
 
-# plugin-glm（0.10.0）
+# plugin-glm（0.11.0）
+
+> 0.11.0：在 0.10.2 基础上完成 ALM `alm-mcp-v1` v1.4 合规与升级。manifest 升级 v1.4（`node` 直接 start/stop/pause/resume + 入口真实 sha256；`pauseMode:"native"`/`pauseLevel:"B"`/`identity.mode:"nonce"`/`queue.persistence output/queue.json`；仅 `network.loopback`+`fs.plugin_root`；11 工具能力清单；省略 skill/agents/admission/installer）。端口以 `mcp-plugin.json` 为唯一权威（默认 9030；ALM 沙箱随机端口），`config.json.mcpHost/mcpPort` 不一致 fail-closed exit 2。含生产键 config → production（功能与 11 工具、v0.5 协议不变）；仅 mcpHost/mcpPort/缺失 → isolated 零副作用（不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`，`/health` `ready:true,mode:"isolated"`）。`/health` 增 `plugin/version/pid/port/root/mode/state/paused`，有 `ALM_MCP_NONCE` 时返回 `nonceHash`（无则省略）。`POST /__glm/control` + `output/control.token` 支持 native/B pause/resume/stop：pause 只拦 `tools/call`（`-32000 paused-by-user`），队列完整快照 `output/queue.json` + `output/lifecycle-state.json`，resume 恢复缺失 queued/retrying、pid/端口不变；stop 清理 run.json/control.token 保留 lifecycle-state/queue。控制脚本只走回环 HTTP，不杀外部进程/Chrome。
+
+> 0.10.2：P0 修复——复用会话页 `userMsgBaseline>0` 不再被当“已发送”，`sending` 且无 `sendSubmitAt/sendBinding` 一律未发送可安全重排，消除上传失败→`resume-uncertain` 死循环；新增失败整改知识库与受理前预检（`invalid-files` + detail `platform-waf-blocked: …` + `rectification`；不创建任务/不上传/不重试）；明确委托方只有调用/委托权、无调试权（禁止读插件目录/跑内部脚本/操作 Chrome/拆大量 probe 调试）。整改资料以响应内 `rectification` 为准；`docs/知识库-失败整改.md` 为维护者/用户可读的 WAF 安全版，委托方无需读取插件目录。详见本节职责边界。
 
 > 0.10.0：协同协议 v0.5 双签生效（调度器/任务生命周期 P0 重构）。新增 `glm_cancel`/`glm_decide_duplicate`；`answer-stopped`/`reply-timeout`/队列与页面超时不再判死，可恢复状态为 `running+retrying`、`blocked_login/model/runtime/page-interference`、`running+recover-wait`；不可恢复仅 `glm_cancel`、显式 `hardTimeoutSec>0` 的 `timeout(hard-timeout)` 与极端数据损坏。响应语义：`ok:true` = 请求受理且无错误（含 `async:true` 入队、阻塞、同步等待超时）；未完成 `pending:true,result:null`；非成功终态 `ok:false,pending:false,result:null,errorCode`；参数/校验拒绝 `accepted:false` 无 taskId。重复任务默认 `duplicatePolicy:"reuse"`：同键 done+非空结果直接复用（`reused:true,reusedTaskId,candidates[]`），进行中挂接不重复发送，失败/超时/取消等终态自动新建并带 `duplicateOf`；同文件修订（realpath+size+sha256 变化）必须新任务；`duplicatePolicy:"ask"` 先持久化 `awaiting-duplicate-decision`，再用 `glm_decide_duplicate` 决议。诊断 `output/diagnostics/*.json` 脱敏白名单（仅计数/布尔/长度/指纹/摘要，不含正文/请求原文/完整页面），单文件≤256KiB、每任务≤5、目录≤20MiB；`/health.scheduler` 含 `oldestQueuedSec/retryingTasks/blockedTasks/retryQueued/agedPromoted/starvationForced/diagLockFailures/diagCleanupSkipped/lastRecoveryAction/lastDiagId`，`logBytes.diagnostics` 单独统计且不并入 `.log` 20MiB total。安装器 8 项只读自检 fail-closed（exit 7 末行 JSON）、退出码沿用 0/1/2/5/6/43 并新增 7/8（43 区分 `legacy-plugin-running`/`port-occupied`/`instance-running`，端口取 target `config.json` 的 `mcpHost/mcpPort`）、`-SelfCheckOnly`、无参数 TTY 六项菜单、`MANIFEST.sha256` 随包并由安装器逐文件校验；受管 `-Managed` 零宿主写入与零服务启动验证（exit 8 由 ALM 整单回滚），独立模式 exit 8 不回滚并输出清单。**Chrome profile P0**：升级/安装不清空、不覆盖既有 `config.json` 的 Chrome profile 参数与 `output/profile.json`/`launcher-state.json`，全部复用；`profile.mjs` 兼容旧字段别名并以旧 launcher-state 兜底。测试：`test-0.9.0-collab.mjs`、`test-0.10.0-scheduler.mjs`、`test-0.10.0-installer.mjs` + 既有 `npm test`。
 
@@ -49,7 +53,8 @@ MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）�
 
 ## 职责边界（v8）
 
-- **agent 只走 MCP 工具**：提交 `glm_ask`/`glm_review`/`glm_self_review`、查状态、等结果；**不得执行** `scripts\start.bat`、`stop.bat`、`ensure-page.mjs`、手动开关/操作 Chrome，不直接修改 `output/tasks.json` 或 `task-results-cache.json`。
+- **agent 只走 MCP 业务工具（无调试权）**：只允许调用 11 个插件 MCP 工具提交/查询/等待/用户授权操作（`glm_ask`/`glm_review`/`glm_self_review`/`glm_wait`/`glm_status`/`glm_sessions`/`glm_bind_session`/`glm_new_chat`/`glm_mark_done`/`glm_cancel`/`glm_decide_duplicate`）。**不得读取或修改插件目录源码/配置/日志/`tasks.json`/缓存，不得执行插件目录任何脚本（`scripts/scheduler.mjs`、`run-tests.mjs`、`smoke.mjs`、`ensure-page.mjs`、`start.bat`/`stop.bat` 等），不得操作 Chrome/CDP，不得把失败任务拆成大量 probe 小任务“调试插件”**；这些仅属于插件自身或维护者（用户授权）职责。
+- **失败整改知识库**：收到 `invalid-files`（detail `platform-waf-blocked: …`）或上传/WAF 失败时，插件返回结构化 `rectification`（`kbId`/`errorCode`/`compliantRewrites` 合规改法示例/`nextSteps` 按序闭环/原因/标准/复验，自包含）或 `nextAction`；委托方把 `errorCode + compliantRewrites + nextSteps` 转交材料提供方/用户整改（如把逐字符拼接引号的表达式改为直接字符字面量 `s.strip("\"'")` 或常量，禁止插入空串/拆分 chr/编码混淆绕过 WAF），等待插件自动恢复或重新委托，**不要自行调试/绕过平台安全策略**；`docs/知识库-失败整改.md` 为维护者/用户可读（WAF 安全版），委托方无需读取插件目录，直接使用响应内 `rectification`。
 - **插件负责生命周期**：自动拉起 Chrome、建/恢复页面、激活标签页、排队/发送/监控/恢复/交付；任务运行中页面受 in-flight 保护，空闲回收不会关任务页。
 - **登录**：页面存在且 `loginState=out` 时由用户本人登录；agent 只提示，不自行拉起登录窗口。`loginState=no-page` / `pageReady=false` 不是登录失败，直接提交任务。
 - **异步交付**：提交后得到 `taskId`，调用 `glm_wait` 取结果（推荐）或 `glm_status(taskId)` 只读查询；不要用轮询本地文件代替交付。`glm_wait` 终态自动 `delivered`；`glm_status(taskId)` 不写交付状态；SSE 订阅可收到 `notifications/glm/task` 完成通知。调度器每 30s 主动巡检查询浏览器会话/任务/缓存交付状态（`patrolIntervalSec=30`）；SSE 默认上限 `sseMaxClients=64`。
@@ -110,8 +115,8 @@ MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）�
 - **返回与并发**：`glm_ask` 不同 agent 可并行、同一 agent 串行；`glm_review` 固定 canonical 会话串行；`glm_self_review` 固定复用 `plugin-self-review-*` 会话串行（仅 `isolate:true` 或用户明确要求隔离时才独立并行）；回复完成后完整文本/会话编号/名称原路返回，不丢结果。版本号变化默认自动归档旧会话并新建新版本会话（`versionPolicy=auto`），不向宿主抛版本冲突。
 - **送达监控**：发送前写 `phase='sending'` + 消息基线，写失败 fail-closed 拒绝发送；同进程发送后 5 秒无用户消息自动重发一次，仍失败返回 `send-lost`+阶段；已送达但超时返回 `timeout`+阶段；生成中不返回 ok，停止半截（出现「重新回答」）判 `answer-stopped`，不交付半截；进程崩溃恢复时可能已发送任务标 `timeout(resume-uncertain)` 不重发；watchdog 不自动重发已发送任务，回答中止直接 `failed/answer-aborted`（`expired`）。
 - **任务编排**：agent 只提交任务；插件记录 taskId、找会话、开/复用页面、发送、监控、重试、回传。不同 agent 并行，同一 agent 串行；全局并发默认 4；**0.8.9 起窗口定死 1 个**；同步调用原路返回，异步可查 taskId。
-- **调度大厅**：CLI `node scripts/scheduler.mjs status/tasks/task/log/cancel/kill/abandon/retry/reclaim/cache`；`cache [ttlSec] [agentId]` 查询最近 15 分钟任务回复全文；结果缓存落 `output/task-results-cache.json`，由 task 完成钩子自动收集，`collect-task-results.mjs` 可回填。
-- **任务状态机**：`queued`（排队）→ `running`（执行中）→ `done`/`failed`/`timeout`；`running` 心跳异常显示 `hung`，超过 `taskMaxTtlSec=3600` 自动转 `timeout`；`canceled` 与 `abandoned` 为终态；重启时 `sending/sent/generating/monitor/wait-reply` 阶段标 `timeout(resume-uncertain)` 不重发；未发送阶段（`claimed` 等）→ `queued(interrupted)` 恢复一次且 attempt 不 +1；显式 `scheduler retry` 才 attempt+1，`retry queued` 重入幂等；迟到回复存 lateResult 不交付；`deliveryState=available` 仅 done 且 result 非空。所有状态/心跳/时间写 tasks.json 与 scheduler.log。
+- **调度大厅（维护者专用，委托方禁止执行）**：仅维护者/用户授权终端可运行 `node scripts/scheduler.mjs --maintainer status/tasks/task/log/cancel/kill/abandon/retry/reclaim/cache`（**必须显式 `--maintainer`，未带参数一律返回 `maintainer-only` exit 9 且不读/不改任务**）；委托方（agent）无调试权，不得执行该脚本或读取 `output/` 内部文件；`cache [ttlSec] [agentId]` 查询最近 15 分钟任务回复全文，结果缓存落 `output/task-results-cache.json`，由 task 完成钩子自动收集，`collect-task-results.mjs` 可回填（均为维护者工具）。
+- **任务状态机**：`queued`（排队）→ `running`（执行中）→ `done`/`failed`/`timeout`；`running` 心跳异常显示 `hung`，超过 `taskMaxTtlSec=3600` 自动转 `timeout`；`canceled` 与 `abandoned` 为终态；0.10.2 重启/页面丢失时：已发送或有 `sendSubmitAt/sendBinding` 的任务保守保留（`resume-uncertain` 不重发），`sending/uploading/page-wait` 等发送前阶段（无正向提交标记）安全重排为 `queued/retrying`；旧阶段 `monitor/wait-reply` 仍按已发送保守处理；显式 `scheduler --maintainer retry` 才 attempt+1，`retry queued` 重入幂等；迟到回复存 lateResult 不交付；`deliveryState=available` 仅 done 且 result 非空。所有状态/心跳/时间写 tasks.json 与 scheduler.log。
 - **调度键**：`glm_ask` 用 `agentId`（同一 agent 在同项目+版本+batch 下复用会话，不同业务 agent 不共享）；`glm_review` 固定 `plugin-review-<项目>-<版本>`（调用方 agentId 只记 requestedAgentId）；`glm_self_review` 固定 `plugin-self-review-*`；仅版本不同、`isolate`、用户要求“新开会话/严禁上下文污染”才隔离。
 - **窗口**：窗口定死 1 个共享窗口；同一 agent 固定标签页；空闲 3 分钟、完成 1 分钟回收；用户窗口不动。
 
@@ -137,6 +142,9 @@ MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）�
 | `loginState=unknown` / `pageReady=false` / `loginState=no-page` | 空闲回收或尚未建页属正常；直接调用 `glm_ask`/`glm_review`，插件自动拉起、建页、激活；禁止执行 `ensure-page.mjs`、`start.bat` 或手动打开页面 |
 | `truncated` / 文字超 75K | 仅 `prompt`/`instruction` 受 75,000 字符线，超限自动截断并留痕；附件走上传通道，单文件 ≤20MB，不计文字预算 |
 | `path-redacted` / 本机路径 | 自动替换 `[本机路径已移除]`；附件请用 `glm_review` 上传 |
+| `invalid-files` + detail `platform-waf-blocked: …` + `rectification`（可选 `reasonCode:"platform-waf-blocked"`） | 附件内容命中 GLM 平台 WAF（知识库 `upload-waf-chr-concat`，如两个 `chr(数字)` 用 `+` 相连）；**禁止**改名/换大小/拆批/反复重试/调试插件；把响应内 `rectification` 的整改方向与标准转交材料提供方/用户，整改后重新提交（`docs/知识库-失败整改.md` 仅维护者/用户可读，委托方无需读取） |
+| `blocked_runtime/upload-failed` / `upload-timeout` / `platform-waf-blocked` | 先看 `rectification`/`nextAction` 与失败文件名：`platform-waf-blocked` 表示上传适配器从页面资源项捕获 `chat_upload` HTTP 405（确定性平台 WAF 信号，不自动重试），按 `rectification` 整改；`upload-failed/upload-timeout` 命中知识库按条目整改，否则保留任务等待插件自动退避恢复或由用户取消后重提；**不得运行 `scripts/scheduler.mjs` 等内部脚本、不得改 `tasks.json`、不得用几十个 probe 小任务调试插件** |
+| 任务在 `retrying`/`sent` 等状态 | 复用会话页 `userMsgBaseline>0` 是页面历史消息基线，不代表本任务已发送；上传失败无 `sendSubmitAt/sendBinding` 会按未发送重排（P0 已修），委托方只需 `glm_wait`/`glm_status` 等待，不要自行判“插件死循环” |
 | `session-busy-generating` | 页面仍在生成；先 `glm_new_chat` 或 `glm_bind_session(reason:"reopen")`，再重试 |
 | `generating-unknown` | 无法确认页面空闲（探测失败/按钮缺失），已拒绝发送；先 `glm_status` 或 `glm_new_chat` |
 | `answer-stopped` | 回复被停止，不交付半截；用户本人确认会话，或 agent 通过 MCP 用 `force:true` 重新提交 |
@@ -226,7 +234,7 @@ MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）�
   附件走上传通道，单文件 ≤ 20MB，不计文字预算；长文拆分或减少附件。
 - **插件自评审/文件评审**：自评审只能用 `glm_self_review`（独立 `plugin-self-review-*` 会话）；文件评审用 `glm_review`（固定 `plugin-review-*`）；禁止占用 `plan-review`/`planaudit` 等业务或用户会话。
 - 登录三态：`in` 放行、`out` 拒绝（含 profile 路径）、`unknown` 拒绝；`pageReady=false` / `loginState=no-page` 不是登录失败，直接提交任务；`out` 由用户本人登录（agent 不执行 `start.bat -visible`）。
-- HTTP MCP 只接受本机 Host/Origin（`127.0.0.1`/`localhost` + 端口 9030），拒绝外域/其他端口/`null` Origin；不返回 CORS 头；GET 路由保持无副作用；不支持反向代理/自定义域名。
+- HTTP MCP 只接受本机 Host/Origin（`127.0.0.1`/`localhost` + 当前端口；端口以 `mcp-plugin.json` 为准，默认 9030，ALM 沙箱可改写为随机回环端口），拒绝外域/其他端口/`null` Origin；不返回 CORS 头；GET 路由保持无副作用；不支持反向代理/自定义域名。
 - 新对话只用【对话】模式，工具已强制；`glm_ask`/`glm_review`/`glm_new_chat` 会校验并切回 `GLM-5.4 深度`（`glm_status`/`glm_sessions` 只读，不改变页面）。
 - **用户/维护者操作（非 agent 职责，agent 不执行、仅提示用户）**：关闭 `-visible`/`-mcp` 窗口会停止该窗口启动的 MCP，Chrome 保留；`-mcp-bg` 后台服务不受窗口影响；全关用 `start.bat -stop`（含 hidden 宿主）；MCP 被别处持有时用 `-mcp -takeover` 接管；正常关闭 Chrome 后，`glm_ask` 会自动 hidden 拉起（不启动 MCP）；卡死/崩溃不自动重启。
 - 任务执行中页面受 in-flight 保护，idle watchdog 不关闭；页面丢失/漂移时插件重开原会话页并按原 baseline 恢复等待，不重发消息；最多恢复 2 次。

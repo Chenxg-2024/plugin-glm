@@ -21,8 +21,14 @@ function canonicalFsPath(p) {
   return s;
 }
 
+const ROOT_CANON_CACHE = new Map();
 export function normalizeRootDir(root = '') {
-  return canonicalFsPath(root || ROOT);
+  const raw = String(root || ROOT);
+  const hit = ROOT_CANON_CACHE.get(raw);
+  if (hit) return hit;
+  const out = canonicalFsPath(raw);
+  if (ROOT_CANON_CACHE.size < 200) ROOT_CANON_CACHE.set(raw, out);
+  return out;
 }
 
 // self-review 的 isolate 随机后缀不参与重复判定；其它工具使用原 agentId。
@@ -54,15 +60,38 @@ export function fileContentDigest(file) {
   return { name: info.name, size: info.size, sha256: hash, path: info.canonicalPath };
 }
 
+import { digestFiles } from './fast-digest.mjs';
+
 export async function computeRequestHash({
   tool = '', agentId = '', kind = 'ask', root = '', version = '', batch = '', title = '',
-  prompt = '', instruction = '', files = [], done = false, model = '', allowExternal = false,
+  prompt = '', instruction = '', files = [], done = false, model = '', allowExternal = false, fileDigests = null,
 } = {}) {
-  const fileDigests = [];
-  for (const f of Array.isArray(files) ? files : []) {
-    const d = fileContentDigest(f);
-    fileDigests.push({ path: d.path, name: d.name, size: d.size, sha256: d.sha256 });
+  let fileDigestsRows = [];
+  if (Array.isArray(fileDigests) && fileDigests.length) {
+    // P2-4：fileDigests 为内部性能参数（仅 runTool 由 digestFiles(rawFiles) 结果透传）；仍做 (name,size,sha256) 对齐校验，
+    // 不与 files 对齐/摘要格式非法直接拒绝。
+    const list = Array.isArray(files) ? files : [];
+    if (!list.length || list.length !== fileDigests.length) throw new Error('fileDigests 与 files 数量不一致');
+    fileDigestsRows = fileDigests.map((d, i) => {
+      const raw = String(list[i] || '').trim();
+      if (!raw) throw new Error('文件路径为空');
+      const p = path.isAbsolute(raw) ? raw : path.resolve(ROOT, raw);
+      let st;
+      try { st = fs.statSync(p); } catch { throw new Error('文件不存在：' + p); }
+      if (!st.isFile()) throw new Error('不是文件：' + p);
+      if (st.size > 20 * 1024 * 1024) throw new Error('单文件超过 20MB：' + p);
+      if (!d || Number(d.size) !== Number(st.size) || String(d.name || '') !== path.basename(p) || !/^[0-9a-f]{64}$/i.test(String(d.sha256 || ''))) {
+        throw new Error('fileDigests 与 files 不对齐（name/size/sha256 校验失败）：' + p);
+      }
+      return { path: d.path, name: d.name, size: Number(d.size), sha256: String(d.sha256) };
+    });
+  } else {
+    const list = await digestFiles(Array.isArray(files) ? files : []);
+    for (const d of list) {
+      fileDigestsRows.push({ path: d.path, name: d.name, size: d.size, sha256: d.sha256 });
+    }
   }
+  const fileDigestsCanonical = fileDigestsRows;
   const toolName = String(tool || (kind === 'review' ? 'glm_review' : (kind === 'self-review' ? 'glm_self_review' : 'glm_ask')));
   const canonical = {
     tool: toolName,
@@ -74,7 +103,7 @@ export async function computeRequestHash({
     title: normalizeRequestText(title),
     prompt: normalizeRequestText(prompt),
     instruction: normalizeRequestText(instruction),
-    files: fileDigests.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name) || a.sha256.localeCompare(b.sha256) || a.size - b.size),
+    files: fileDigestsCanonical.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name) || a.sha256.localeCompare(b.sha256) || a.size - b.size),
     model: String(model || ''),
     allowExternal: !!allowExternal,
     done: !!done,

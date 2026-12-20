@@ -1,4 +1,4 @@
-// 0.10.0 调度器/生命周期/去重/诊断/响应语义离线测试（不依赖真实 Chrome/CDP/登录）。
+// 0.10.1 调度器/生命周期/去重/诊断/响应语义离线测试（不依赖真实 Chrome/CDP/登录）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,7 +23,7 @@ import {
 import {
   runTool, callTool, localTaskIds, selfReviewAgentId, configureRecoverCollectorTest, startRecoverCollector,
   recoveryCollectingSnapshot, probeBlockedTasksForScheduler, buildRunArgsFromTask, classifyTaskFailure, taskGateStats, configureRecoverTest,
-  resumeOrphanedTasks, startTaskHeartbeat, configureHeartbeatTest,
+  resumeOrphanedTasks, startTaskHeartbeat, configureHeartbeatTest, configureLaunchTest,
 } from './lib/server-tools.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -195,6 +195,8 @@ try {
     await createTask({ taskId: id, agentId: 'ag-tk', kind: 'ask', prompt: 'tk', status: 'running', phase: ph, conversationId: cid });
   }
   const nowTk = Date.now();
+  // 0.10.2：sending 无提交标记 = 上传/发送前窗口可重排；此处给 tk-sending 写 sendSubmitAt 以继续验证“可能已发送”的保守 blocked 分支。
+  await updateTask('tk-sending', { sendSubmitAt: new Date(nowTk - 39000).toISOString() });
   {
     const f = taskStoragePath();
     const d = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -222,7 +224,7 @@ try {
   configureTaskStorage({ file: path.join(TMP, 'recover-tasks.json'), logFile: path.join(TMP, 'scheduler.log') });
   await createTask({ taskId: 'r-queued', agentId: 'rg', kind: 'ask', prompt: 'q', status: 'queued', phase: 'received' });
   await createTask({ taskId: 'r-sent', agentId: 'rg', kind: 'ask', prompt: 's', status: 'running', phase: 'generating', conversationId: 'cid-r1', userMsgBaseline: 0, assistantMsgBaseline: 0 });
-  await createTask({ taskId: 'r-sending', agentId: 'rg2', kind: 'ask', prompt: 's2', status: 'running', phase: 'sending' });
+  await createTask({ taskId: 'r-sending', agentId: 'rg2', kind: 'ask', prompt: 's2', status: 'running', phase: 'sending', sendSubmitAt: '2026-12-19T00:00:00.000Z' });
   await createTask({ taskId: 'r-retrying', agentId: 'rg3', kind: 'ask', prompt: 'r', status: 'running', phase: 'retrying', retryAttempts: 2 });
   await createTask({ taskId: 'r-blocked', agentId: 'rg4', kind: 'ask', prompt: 'b', status: 'blocked', phase: 'blocked_login', errorCode: 'login-required' });
   await createTask({ taskId: 'r-await', agentId: 'rg5', kind: 'ask', prompt: 'a', status: 'queued', phase: 'awaiting-duplicate-decision' });
@@ -579,7 +581,7 @@ try {
   const retryGuard = await markTaskRetry('api-await-guard', { reason: 'x', errorCode: 'x' });
   const guardTask = getTask('api-await-guard');
   ok('markTaskRetry-cannot-unprotect-awaiting', guardTask.status === 'queued' && guardTask.phase === 'awaiting-duplicate-decision' && (await claimTask('api-await-guard', { ownerPid: process.pid, now: Date.now() })) === null && retryGuard && retryGuard.status === 'queued', JSON.stringify(guardTask));
-  await createTask({ taskId: 'mr-sending', agentId: 'agent-mr', kind: 'ask', prompt: 'm', status: 'running', phase: 'sending' });
+  await createTask({ taskId: 'mr-sending', agentId: 'agent-mr', kind: 'ask', prompt: 'm', status: 'running', phase: 'sending', sendSubmitAt: '2026-12-19T00:00:00.000Z' });
   const mrSend = await markTaskRetry('mr-sending', { reason: 'reply-timeout', errorCode: 'reply-timeout' });
   const mrSendT = getTask('mr-sending');
   ok('markTaskRetry-sending-routed-blocked', mrSendT.status === 'blocked' && mrSendT.phase === 'blocked_runtime' && mrSendT.errorCode === 'resume-uncertain' && mrSendT.resumePhase === 'sending' && mrSendT.resumeUncertain === true && (await claimTask('mr-sending', { ownerPid: process.pid, now: Date.now() + 1000 })) === null, JSON.stringify({ mrSend, mrSendT }));
@@ -621,7 +623,7 @@ try {
 
   {
     configureTaskStorage({ file: path.join(TMP, 'orphan-tasks.json'), logFile: path.join(TMP, 'scheduler.log') });
-    await createTask({ taskId: 'orph-sending', agentId: 'o1', kind: 'ask', prompt: 's', status: 'running', phase: 'sending' });
+    await createTask({ taskId: 'orph-sending', agentId: 'o1', kind: 'ask', prompt: 's', status: 'running', phase: 'sending', sendSubmitAt: '2026-12-19T00:00:00.000Z' });
     await createTask({ taskId: 'orph-nocid', agentId: 'o2', kind: 'ask', prompt: 'n', status: 'running', phase: 'generating' });
     await createTask({ taskId: 'orph-cid', agentId: 'o3', kind: 'ask', prompt: 'c', status: 'running', phase: 'generating', conversationId: 'cid-orph' });
     await createTask({ taskId: 'orph-ans', agentId: 'o4', kind: 'ask', prompt: 'a', status: 'running', phase: 'answer_stopped', conversationId: 'cid-ans', errorCode: 'answer-stopped-real' });
@@ -731,10 +733,11 @@ try {
       await waitUntil(() => loginCollectorRuns.includes('blocked-login-cid'), 2000);
       const loginT = getTask('blocked-login-cid');
       ok('probe-blocked-login-cid-collector-no-resend', loginProbe.action === 'requeued' && loginT.status === 'running' && loginT.phase === 'recover-wait' && Number(loginT.resendCount || 0) === 0 && !loginT.resumeUncertain && loginCollectorRuns.includes('blocked-login-cid'), JSON.stringify({ loginProbe, loginT, loginCollectorRuns }));
-      await createTask({ taskId: 'blocked-login-nocid', agentId: 'agent-login2', kind: 'ask', prompt: 'p', status: 'blocked', phase: 'blocked_login', errorCode: 'login-required', resumePhase: 'sending', resendCount: 0 });
+      // 0.10.1：sending+无 cid/baseline 视为肯定未发送（安全重排）；不确定路径用 sent 阶段（可能已发送但无 cid）验证保持 resume-uncertain。
+      await createTask({ taskId: 'blocked-login-nocid', agentId: 'agent-login2', kind: 'ask', prompt: 'p', status: 'blocked', phase: 'blocked_login', errorCode: 'login-required', resumePhase: 'sent', resendCount: 0 });
       const loginProbe2 = await probeBlockedTasksForScheduler(getTask('blocked-login-nocid'), { force: true });
       const loginT2 = getTask('blocked-login-nocid');
-      ok('probe-blocked-login-nocid-uncertain-blocked', loginProbe2.action === 'blocked-uncertain' && loginT2.status === 'blocked' && loginT2.phase === 'blocked_runtime' && loginT2.errorCode === 'resume-uncertain' && loginT2.resumeUncertain === true && Number(loginT2.resendCount || 0) === 0 && loginT2.resumePhase === 'sending' && (await claimTask('blocked-login-nocid', { ownerPid: process.pid, now: Date.now() + 1000 })) === null, JSON.stringify({ loginProbe2, loginT2 }));
+      ok('probe-blocked-login-nocid-uncertain-blocked', loginProbe2.action === 'blocked-uncertain' && loginT2.status === 'blocked' && loginT2.phase === 'blocked_runtime' && loginT2.errorCode === 'resume-uncertain' && loginT2.resumeUncertain === true && Number(loginT2.resendCount || 0) === 0 && loginT2.resumePhase === 'sent' && (await claimTask('blocked-login-nocid', { ownerPid: process.pid, now: Date.now() + 1000 })) === null, JSON.stringify({ loginProbe2, loginT2 }));
     } finally {
       configureRecoverTest(null);
       configureRecoverCollectorTest(null);
@@ -746,7 +749,7 @@ try {
     ok('startup-recovery-pending-health-static', mcpSrc.includes('startup: { recoveryPending: startupRecoveryPending, lastRecoveryError: startupRecoveryError }') && mcpSrc.includes('startupRecoveryPending = true') && mcpSrc.includes('retryStartupRecovery') && mcpSrc.includes('recover interrupted tasks failed (pending retry)'));
     ok('self-review-catch-classified-static', serverSrc.includes('const info = classifyTaskFailure(e, cur);') && serverSrc.includes('e.taskClassified = true') && serverSrc.includes('if (e && e.taskClassified) return;') && serverSrc.includes("if (kind === 'self-review') args.taskId = String(task.taskId || '');"));
     ok('waitForReply-stopped-debounce-static', fs.readFileSync(path.join(HERE, 'lib', 'glm-page.mjs'), 'utf8').includes("const allowStoppedDebounce = baseline.stoppedDebounce === true;"));
-    ok('resume-cid-first-routing-static', serverSrc.includes('login-model-recovered-uncertain') && serverSrc.includes('monitor-timeout-uncertain') && serverSrc.includes('mPreSend') && serverSrc.includes('preSendLogin') && serverSrc.includes('const dU = await writeTaskDiagnostic') && mcpSrc.includes('startupRecoveryPending'));
+    ok('resume-cid-first-routing-static', serverSrc.includes('login-model-recovered-uncertain') && serverSrc.includes('monitor-timeout-uncertain') && serverSrc.includes('const evM = hasSentEvidence(t)') && serverSrc.includes('hasSentEvidence') && serverSrc.includes('legacy-unsent-inferred') && serverSrc.includes('const dU = await writeTaskDiagnostic') && mcpSrc.includes('startupRecoveryPending'));
   }
 
   // ---------- 批次 B3 修复回归：resume-uncertain 标志统一 / blocked+cid 禁止重发 / 心跳仅运行态 ----------
@@ -759,13 +762,16 @@ try {
       const old = new Date(Date.now() - 300000).toISOString();
       d.tasks['ro-r-sending'].heartbeatAt = old; d.tasks['ro-r-sending'].updatedAt = old; d.tasks['ro-r-sending'].createdAt = old;
     });
+    configureLaunchTest(() => true);
     const roRes = await resumeOrphanedTasks({ boot: true });
+    configureLaunchTest(null);
     const rq = getTask('ro-q-sent'); const rs = getTask('ro-r-sending');
     const rqClaim = await claimTask('ro-q-sent', { ownerPid: process.pid, now: Date.now() + 1000 });
     const rsClaim = await claimTask('ro-r-sending', { ownerPid: process.pid, now: Date.now() + 1000 });
     const rqRetry = await markTaskRetry('ro-q-sent', { reason: 'probe' });
     const rsRetry = await markTaskRetry('ro-r-sending', { reason: 'probe' });
-    ok('orphan-resume-uncertain-atomic-flag-gates', roRes.abandoned.includes('ro-q-sent') && roRes.abandoned.includes('ro-r-sending') && rq.status === 'blocked' && rq.phase === 'blocked_runtime' && rq.errorCode === 'resume-uncertain' && rq.resumeUncertain === true && rq.resumePhase === 'sent' && rs.status === 'blocked' && rs.phase === 'blocked_runtime' && rs.errorCode === 'resume-uncertain' && rs.resumeUncertain === true && rs.resumePhase === 'sending' && rqClaim === null && rsClaim === null && !!rqRetry && rqRetry.needsConfirm === true && !!rsRetry && rsRetry.needsConfirm === true && getTask('ro-q-sent').status === 'blocked' && getTask('ro-r-sending').status === 'blocked' && /glm_cancel/.test(String(rq.nextAction || '')), JSON.stringify({ roRes, rq: { status: rq.status, phase: rq.phase, errorCode: rq.errorCode, ru: rq.resumeUncertain, rp: rq.resumePhase, rqRetry }, rs: { status: rs.status, phase: rs.phase, errorCode: rs.errorCode, ru: rs.resumeUncertain, rp: rs.resumePhase, rsRetry }, rqClaim: !!rqClaim, rsClaim: !!rsClaim }));
+    // 0.10.2：queued+resumePhase=sent 无可信发送证据仍保守 resume-uncertain；running+sending 无提交标记 = 上传/发送前窗口，安全重排（不再 blocked）。
+    ok('orphan-resume-uncertain-atomic-flag-gates', roRes.abandoned.includes('ro-q-sent') && !roRes.abandoned.includes('ro-r-sending') && roRes.resumed.includes('ro-r-sending') && rq.status === 'blocked' && rq.phase === 'blocked_runtime' && rq.errorCode === 'resume-uncertain' && rq.resumeUncertain === true && rq.resumePhase === 'sent' && rs.status === 'queued' && rs.phase === 'queued' && rs.resumeUncertain === false && !rs.errorCode && rqClaim === null && !!rsClaim && !!rqRetry && rqRetry.needsConfirm === true && getTask('ro-q-sent').status === 'blocked' && /glm_cancel/.test(String(rq.nextAction || '')) && !!rsRetry && rsRetry.status === 'running' && rsRetry.phase === 'retrying' && rsRetry.resumeUncertain === false, JSON.stringify({ roRes, rq: { status: rq.status, phase: rq.phase, errorCode: rq.errorCode, ru: rq.resumeUncertain, rp: rq.resumePhase, rqRetry }, rs: { status: rs.status, phase: rs.phase, errorCode: rs.errorCode, ru: rs.resumeUncertain, rsRetry }, rqClaim: !!rqClaim, rsClaim: !!rsClaim }));
 
     await createTask({ taskId: 'mr-blocked-cid', agentId: 'agent-mr2', kind: 'ask', prompt: 'p', status: 'blocked', phase: 'blocked_login', errorCode: 'login-required', conversationId: 'cid-mbc', cid: 'cid-mbc', resumePhase: 'sent' });
     const mrBlockedCid = await markTaskRetry('mr-blocked-cid', { reason: 'run-limit', errorCode: 'run-limit' });

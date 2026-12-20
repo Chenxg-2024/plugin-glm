@@ -1,9 +1,16 @@
 # Usage
 
-Applies to `plugin-glm 0.10.0`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.11.0`. Chinese: [USAGE.md](USAGE.md).
 
-> 0.10.0: may be managed by `agent-local-memory` (ALM) or preseeded when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`, 8-item read-only pre-write self-check (exit codes 7/8/43 by path), `/health` new metrics and `logBytes.diagnostics`, `MANIFEST.sha256`, recoverable task states and duplicate-task decisions. **Existing Chrome profile settings are never cleared on upgrade** (`config.json`/`output/profile.json` reused unchanged).
+> 0.11.0: ALM v1.4 `native`/`B` lifecycle (`node` direct start/stop/pause/resume, `identity.mode:"nonce"`, full queue snapshot in `output/queue.json` and `output/lifecycle-state.json`); port comes from `mcp-plugin.json` (config conflicts fail closed with exit 2); isolated sandbox has zero side effects (no Chrome/background loops/child processes/external HTTP, `tools/call` returns `-32000 isolated-mode`); `/health` adds `plugin/version/pid/port/root/mode/state/paused` and `nonceHash`; install/upgrade/rollback remain ALM/user-owned.
+> 0.10.1: may be managed by `agent-local-memory` (ALM) or preseeded when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`, 8-item read-only pre-write self-check (exit codes 7/8/43 by path), `/health` new metrics and `logBytes.diagnostics`, `MANIFEST.sha256`, recoverable task states and duplicate-task decisions. **Existing Chrome profile settings are never cleared on upgrade** (`config.json`/`output/profile.json` reused unchanged).
 > 0.9.0: may be managed by `agent-local-memory` (ALM) or preseeded to `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm` when ALM is absent; `install.ps1 -Managed/-DryRun/-DataDir`, `/health` identity/scheduler fields, non-interactive idempotent `stop.bat`.
+
+## 0. Delegator boundary and failure rectification (since 0.10.2, mandatory)
+
+- **Call/delegate only, no debugging rights**: use plugin MCP business tools only; do not read or modify plugin source/config/logs/`tasks.json`/caches; do not run any plugin script (`scheduler.mjs`, `run-tests.mjs`, `ensure-page.mjs`, `start.bat`/`stop.bat`, etc.); do not operate Chrome/CDP; do not split a failed task into many probe requests to debug the plugin.
+- **Check the `rectification` KB and follow `nextSteps` to close the loop**: failures return structured `rectification` (`kbId`/`errorCode`/`compliantRewrites`/`nextSteps`/cause/standards/verification; self-contained) or `nextAction`; e.g. `invalid-files` with `reasonCode:"platform-waf-blocked"` and detail `platform-waf-blocked: …` means attachment content hits GLM upload pre-WAF (`upload-waf-chr-concat`: two chr calls joined directly by a half-width plus sign return HTTP 405). Apply `compliantRewrites` (direct character literals/constants such as `s.strip("\"'")`, or descriptive text), recompute sha256, and re-delegate; do not bypass via empty-string insertion/split chr/encoding obfuscation, and do not rename/resize/split batches/retry blindly. The upload adapter detects `chat_upload` HTTP 405 and blocks the task as `platform-waf-blocked` without auto-retry; unknown signatures return `platform-waf-generic` manual-review guidance. Delegators relay `errorCode + compliantRewrites + nextSteps` to the material provider/user; `docs/知识库-失败整改.md` is maintainer/user readable (WAF-safe), delegators need not read the plugin directory.
+- **Plugin-owned lifecycle**: Chrome/pages/upload/scheduler/retry/self-healing, log rotation (≤20MiB), diagnostics (≤5 per task / ≤20MiB dir), temp/cache cleanup are owned by the plugin; delegators only call `glm_wait`/`glm_status`.
 
 ## 1. Install
 

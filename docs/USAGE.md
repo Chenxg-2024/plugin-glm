@@ -1,9 +1,16 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.10.0`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.11.0`。English: [USAGE.en.md](USAGE.en.md)。
 
-> 0.10.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置；`install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`、写入前 8 项只读自检（退出码 7/8/43 适用路径）、`/health` 新指标与 `logBytes.diagnostics`、`MANIFEST.sha256`、任务可恢复状态与重复任务决策。**升级不清空既有 Chrome profile 配置**（`config.json`/`output/profile.json` 原样复用）。
+> 0.11.0：ALM v1.4 `native`/`B` lifecycle（`node` 直接 start/stop/pause/resume、`identity.mode:"nonce"`、`output/queue.json` 完整队列快照与 `output/lifecycle-state.json`）；端口以 `mcp-plugin.json` 为权威（config 冲突 fail-closed exit 2）；隔离沙箱零副作用（不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`）；`/health` 增 `plugin/version/pid/port/root/mode/state/paused` 与 `nonceHash`；安装/升级/回滚仍由 ALM 或用户本人执行。
+> 0.10.1：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置；`install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`、写入前 8 项只读自检（退出码 7/8/43 适用路径）、`/health` 新指标与 `logBytes.diagnostics`、`MANIFEST.sha256`、任务可恢复状态与重复任务决策。**升级不清空既有 Chrome profile 配置**（`config.json`/`output/profile.json` 原样复用）。
 > 0.9.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置到 `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm`；`install.ps1 -Managed/-DryRun/-DataDir`、`/health` 身份/调度字段、`stop.bat` 非交互幂等。
+
+## 0. 委托方权限与失败整改（0.10.2 起，必须遵守）
+
+- **只可调用/委托，没有调试权**：只使用 MCP 业务工具；不得读取或修改插件目录源码、配置、日志、`tasks.json`、缓存；不得运行插件目录任何脚本（`scheduler.mjs`、`run-tests.mjs`、`ensure-page.mjs`、`start.bat`/`stop.bat` 等）；不得手动操作 Chrome/CDP；不得用拆大量 probe 小任务的方式调试插件。
+- **失败先查 `rectification` 资料库并按 `nextSteps` 闭环**：插件返回结构化 `rectification`（`kbId`/`errorCode`/`compliantRewrites` 合规改法/`nextSteps` 按序闭环/原因/标准/复验，自包含）或 `nextAction`；例如 `invalid-files` + `reasonCode:"platform-waf-blocked"` + detail `platform-waf-blocked: …` 表示附件内容命中 GLM 上传前置 WAF（`upload-waf-chr-concat`：两个 chr 调用直接用半角加号相连会 HTTP 405），按 `compliantRewrites` 改为直接字符字面量/常量（如 `s.strip("\"'")`）或描述性文本、重算 sha256、重新委托；**不要插入空串/拆分 chr/编码混淆绕过，不要改名/换大小/拆批/反复重试**。上传适配器捕获 `chat_upload` HTTP 405 时会阻塞为 `platform-waf-blocked`（不自动重试），无已知规则命中时返回 `platform-waf-generic` 人工核查指引。委托方把 `errorCode + compliantRewrites + nextSteps` 转交材料提供方/用户；`docs/知识库-失败整改.md` 仅维护者/用户可读（WAF 安全版），委托方无需读取插件目录。
+- **插件自治**：Chrome/页面/上传/调度/重试/自愈与日志（≤20MiB）、诊断（每任务≤5/目录≤20MiB）、临时/缓存清理均由插件负责；委托方只用 `glm_wait`/`glm_status` 等待或查询。
 
 ## 1. 安装
 

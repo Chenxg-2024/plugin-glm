@@ -9,9 +9,23 @@ import { tabsHealth } from './lib/tab-registry.mjs';
 import { listChromeInstances, reconcileChrome } from './lib/chrome-registry.mjs';
 import { listTargets, getWindowForTarget } from './lib/cdp.mjs';
 
+// 0.10.2 R5：调度器内部 CLI 维护者门禁——委托方/其他 agent 不得直接运行调试插件；
+// 未带 --maintainer 一律拒绝（只读 status/tasks/task/log 也需维护者显式参数），避免绕过 MCP 生命周期与审计。
+const RAW_ARGS = process.argv.slice(2).filter((a) => a !== '--maintainer');
+const MAINTAINER_MODE = process.argv.includes('--maintainer');
+const HELP_TEXT = 'usage (maintainer-only, requires --maintainer): node scripts/scheduler.mjs --maintainer <status|tasks|task <id>|log [scheduler]|cancel|kill <id>|abandon <id>|retry <id>|reclaim|cache [ttlSec] [agentId]>';
+if (RAW_ARGS.includes('--help')) {
+  // --help 不触发任何任务/页面/日志读取（R5 P2-2），也不需要维护者门禁。
+  console.log(HELP_TEXT);
+  process.exit(0);
+}
+if (!MAINTAINER_MODE) {
+  console.log(JSON.stringify({ ok: false, errorCode: 'maintainer-only', message: '调度器内部 CLI 仅维护者可用（需 --maintainer）；委托方请只使用 MCP 工具 glm_status/glm_wait/glm_cancel/glm_decide_duplicate，不得直接调试插件' }));
+  process.exit(9);
+}
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const cmd = String(process.argv[2] || 'status');
-const arg = process.argv[3] || '';
+const cmd = String(RAW_ARGS[0] || 'status');
+const arg = RAW_ARGS[1] || '';
 const tasks = readTasks().tasks || {};
 const agents = listAgentRecords();
 const tabs = tabsHealth().tabs || {};
@@ -249,8 +263,8 @@ if (cmd === 'status') {
   const t = getTask(arg);
   console.log(JSON.stringify(await retry(t), null, 2));
 } else if (cmd === 'cache') {
-  const ttl = Number(process.argv[3]) || 900;
-  const agentId = String(process.argv[4] || '');
+  const ttl = Number(RAW_ARGS[1]) || 900;
+  const agentId = String(RAW_ARGS[2] || '');
   const list = listCachedResults({ agentId, ttlSec: ttl, limit: 100 });
   console.log(JSON.stringify({ ttlSec: ttl, agentId, count: list.length, results: list }, null, 2));
 } else if (cmd === 'reclaim') {
@@ -260,6 +274,6 @@ if (cmd === 'status') {
   const r = await reclaimTabs({ all: true, reason: 'scheduler-cli' });
   console.log(JSON.stringify({ pruned: Math.max(0, before - after), reclaim: r }, null, 2));
 } else {
-  console.log('usage: node scripts/scheduler.mjs <status|tasks|task <id>|log [scheduler]|cancel|kill <id>|abandon <id>|retry <id>|reclaim|cache [ttlSec] [agentId]>');
+  console.log(HELP_TEXT);
   process.exitCode = 1;
 }

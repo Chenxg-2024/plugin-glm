@@ -120,18 +120,13 @@ let createPageChain = Promise.resolve();
 
 function activeDemandAgents(agentId = '') {
   const set = new Set();
-  const now = Date.now();
-  let windowSec = 180;
-  try { windowSec = Math.max(60, Number(readReclaimConfig().pageBudgetWindowSec) || 180); } catch { /* ignore */ }
-  const windowMs = windowSec * 1000;
   try {
     const tasks = readTasks().tasks || {};
     for (const t of Object.values(tasks)) {
-      if (!t) continue;
+      if (!t || t.mergedInto) continue;
       const st = String(t.status || '').toLowerCase();
-      const active = st === 'queued' || st === 'running';
-      const finished = Date.parse(t.finishedAt || t.updatedAt || '') || 0;
-      if (active || (finished && now - finished <= windowMs)) set.add(String(t.agentId || ''));
+      // 0.10.1：demand = 去重活跃 agent 数（仅 queued/运行态，含 retrying/recover-wait/page-wait）；不再把历史失败/阻塞计入窗口。
+      if (st === 'queued' || st === 'running') set.add(String(t.agentId || ''));
     }
   } catch { /* ignore */ }
   if (agentId) set.add(String(agentId));
@@ -143,9 +138,54 @@ export function computePageBudget(demandCount, cfg = null) {
   const n = Math.max(0, Number(demandCount) || 0);
   if (!n) return 0;
   const per = Math.max(1, Number(c.pageBudgetPerDemand) || 2);
-  const windowCap = Math.max(1, Number(c.maxChatTabsPerWindow) || 6);
-  const max = Math.max(1, Math.min(windowCap, Number(c.pageBudgetMax) || 4));
-  return Math.min(max, Math.max(1, n * per));
+  const windowCap = Math.max(2, Number(c.maxChatTabsPerWindow) || 6);
+  // 0.10.1：budget = min(maxChatTabsPerWindow, max(2, demand × pageBudgetPerDemand))
+  return Math.min(windowCap, Math.max(2, n * per));
+}
+
+// 0.10.1 页面容量预约（租约 60s；进程重启清空）：并发建页不超 budget（managed + reserved <= budget）。
+const PAGE_SLOTS = new Map();
+let PAGE_SLOT_SEQ = 0;
+function cleanPageSlots(now = Date.now()) {
+  for (const [id, rec] of PAGE_SLOTS) {
+    if (!rec || Number(rec.expiresAt) <= now) PAGE_SLOTS.delete(id);
+  }
+}
+export function configurePageSlotsTest(reset = true) { if (reset) { PAGE_SLOTS.clear(); PAGE_SLOT_SEQ = 0; } }
+export function pageSlotsHealth(now = Date.now()) {
+  cleanPageSlots(now);
+  return { count: PAGE_SLOTS.size, reserved: [...PAGE_SLOTS.values()].map((v) => ({ ...v })) };
+}
+export function pageBudgetSnapshot(agentId = '', cfg = null, now = Date.now()) {
+  cleanPageSlots(now);
+  const tabs = tabsHealth().tabs || {};
+  const managed = Object.values(tabs).filter((x) => x && x.purpose !== 'anchor' && x.reclaimPolicy !== 'never').length;
+  const demand = activeDemandAgents(agentId);
+  const budget = computePageBudget(demand.size, cfg);
+  return { managed, reserved: PAGE_SLOTS.size, demand: demand.size, budget, available: Math.max(0, budget - managed - PAGE_SLOTS.size) };
+}
+export function reservePageSlot(agentId = '', { purpose = 'task', ttlMs = 60000, now = Date.now(), cfg = null } = {}) {
+  cleanPageSlots(now);
+  const snap = pageBudgetSnapshot(agentId, cfg, now);
+  if (snap.managed + snap.reserved >= snap.budget) return { ok: false, reason: 'page-budget-full', ...snap };
+  const id = 'slot-' + (++PAGE_SLOT_SEQ) + '-' + Math.random().toString(36).slice(2, 8);
+  const rec = { reservationId: id, agentId: String(agentId || ''), purpose: String(purpose || 'task'), createdAt: now, expiresAt: now + Math.max(1000, Number(ttlMs) || 60000) };
+  PAGE_SLOTS.set(id, rec);
+  return { ok: true, ...rec, snapshot: pageBudgetSnapshot(agentId, cfg, now) };
+}
+export function releasePageSlot(reservationId) {
+  return PAGE_SLOTS.delete(String(reservationId || ''));
+}
+export async function acquirePageSlot(agentId = '', { taskId = '', timeoutMs = 120000, cfg = null, onWait = null, sleep = null } = {}) {
+  const t0 = Date.now();
+  const wait = typeof sleep === 'function' ? sleep : ((ms) => new Promise((r) => setTimeout(r, ms)));
+  for (;;) {
+    const r = reservePageSlot(agentId, { purpose: taskId ? 'task' : 'acquire', cfg, now: Date.now() });
+    if (r.ok) return r;
+    if (typeof onWait === 'function') { try { await onWait(r); } catch { /* ignore */ } }
+    if (Date.now() - t0 >= Math.max(100, Number(timeoutMs) || 120000)) return { ok: false, reason: 'page-budget-timeout', waitMs: Date.now() - t0 };
+    await wait(500);
+  }
 }
 
 export async function calibrateWindowId() {
@@ -184,8 +224,11 @@ async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new
   const managed = countManaged();
   const demand = activeDemandAgents(agentId);
   const budget = computePageBudget(demand.size, cfg);
-  if (!allowOverBudget && managed >= budget) {
-    throw new Error('page-budget-full：可回收页已达 ' + budget + ' 页（需求 ' + demand.size + '），任务应排队');
+  cleanPageSlots(Date.now());
+  const ownReserved = [...PAGE_SLOTS.values()].filter((v) => String(v.agentId || '') === String(agentId || '') && agentId).length;
+  const otherReserved = Math.max(0, PAGE_SLOTS.size - ownReserved);
+  if (!allowOverBudget && managed + otherReserved >= budget) {
+    throw new Error('page-budget-full：可回收页已达 ' + budget + ' 页（需求 ' + demand.size + '，预约 ' + otherReserved + '），任务应排队');
   }
   const meta = readMeta();
   const pool = Array.isArray(meta.windowPool) ? meta.windowPool.map(Number).filter(Boolean) : [];

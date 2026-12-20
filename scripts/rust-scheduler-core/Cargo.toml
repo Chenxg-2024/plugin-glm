@@ -1,0 +1,26 @@
+[package]
+name = "scheduler-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "plugin-glm 0.10.2 Rust scheduler core: parallel preflight digest+KB scan and planSchedule"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "3", features = ["async"] }
+napi-derive = "3"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+regex = "1"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = true
+
+[workspace]

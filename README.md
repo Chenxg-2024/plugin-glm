@@ -2,13 +2,22 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.10.0` · [English](README.en.md)
+当前版本：`0.11.0` · [English](README.en.md)
 
-> 0.10.0：协同协议 v0.5 双签生效（plugin-glm 0.10.0 联调合约）——调度器/任务生命周期 P0：`answer-stopped`/`reply-timeout`/队列与页面超时不再判死，`glm_cancel`/`glm_decide_duplicate`，重复任务默认只复用同键 done 结果（`reused:true,reusedTaskId,candidates[]`）或挂接进行中任务，优先级 aging/防饥饿与租约接管，诊断快照 `output/diagnostics`（脱敏、≤20MiB/每任务≤5/单文件≤256KiB），`/health.scheduler` 追加指标与 `logBytes.diagnostics`；安装器写入前 8 项只读自检 fail-closed（退出码新增 7/8，43 区分 `legacy-plugin-running/port-occupied/instance-running`，端口取 target config 的 `mcpHost/mcpPort`）、`-SelfCheckOnly`、交互六项菜单、`MANIFEST.sha256` 随包；**Chrome profile 配置升级不清空、全部复用**（既有 `config.json` 的 `chromeProfileDir/chromePath/cdpPort/chromeLauncher/openChromeScript` 与 `output/profile.json` 原样保留；兼容旧字段别名与 launcher-state 兜底）。详见 [CHANGELOG.md](CHANGELOG.md)。
+> 0.11.0：ALM `alm-mcp-v1` v1.4 合规（`native`/`B` pause-resume）：manifest v1.4（`node` 直接 lifecycle、入口真实 sha256、`identity.mode:"nonce"`、`queue.persistence output/queue.json`、最小权限 `network.loopback`+`fs.plugin_root`、11 工具能力清单）；端口以 `mcp-plugin.json` 为权威（默认 9030，ALM 沙箱可随机回环端口，`config.json` 冲突 fail-closed exit 2）；配置驱动 production/isolated（isolated 零副作用：不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`）；`/health` 增 `plugin/version/pid/port/root/mode/state/paused`（有 `ALM_MCP_NONCE` 时返回 `nonceHash`）；`POST /__glm/control` + `output/control.token` 支持 pause/resume/stop（暂停期 `tools/call` 返回 `-32000 paused-by-user`、`output/queue.json` 完整队列快照、`output/lifecycle-state.json` 持久化、pid/端口不变、resume 恢复缺失 queued/retrying 不重发 running/已发送；stop 清理 run.json/control.token 保留 lifecycle-state/queue）。11 工具、v0.5 协议与 `schemaVersion:2` 不变。
+
+> 0.10.1：协同协议 v0.5 双签生效（plugin-glm 0.10.1 联调合约）——调度器/任务生命周期 P0：`answer-stopped`/`reply-timeout`/队列与页面超时不再判死，`glm_cancel`/`glm_decide_duplicate`，重复任务默认只复用同键 done 结果（`reused:true,reusedTaskId,candidates[]`）或挂接进行中任务，优先级 aging/防饥饿与租约接管，诊断快照 `output/diagnostics`（脱敏、≤20MiB/每任务≤5/单文件≤256KiB），`/health.scheduler` 追加指标与 `logBytes.diagnostics`；安装器写入前 8 项只读自检 fail-closed（退出码新增 7/8，43 区分 `legacy-plugin-running/port-occupied/instance-running`，端口取 target config 的 `mcpHost/mcpPort`）、`-SelfCheckOnly`、交互六项菜单、`MANIFEST.sha256` 随包；**Chrome profile 配置升级不清空、全部复用**（既有 `config.json` 的 `chromeProfileDir/chromePath/cdpPort/chromeLauncher/openChromeScript` 与 `output/profile.json` 原样保留；兼容旧字段别名与 launcher-state 兜底）。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 0.9.0：与 `agent-local-memory`（ALM）协同协议 v0.4（plugin-glm 侧配合项已实现，ALM 1.5.13 联调验收待完成）——`install.ps1 -Managed/-DataDir` 受管/预置安装（独立安装探测 ALM ≥1.5.13 与 `mcp capabilities` 后委托，否则空壳预置 `.preseed.json`）、随包 `mcp-plugin.json`、`/health` 返回 `plugin/ready/scheduler/logBytes`、非交互 `stop.bat`、`AGENT_MEMORY_NODE` 节点注入、`output` 日志轮转与脱敏、由 ALM 宿主托管启动（OpenCode 经 ALM 写入的 `mcp["plugin-glm"]` 远程入口调用）。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 非官方开源项目，与智谱 / GLM / chatglm.cn 无关联。使用需遵守 chatglm.cn 的服务条款。
+> **0.10.2（安全/边界修复）**：修复复用会话页 `userMsgBaseline>0` 被误判“已发送”→ 上传失败任务被 `resume-uncertain` 死锁的 P0（baseline 不再作为发送证据，仅认 cid/已发送阶段/`conversationUserCount>baseline`/`sendSubmitAt|sendBinding`）；新增失败整改知识库与受理前预检（`invalid-files` detail `platform-waf-blocked: …` + `rectification`，不创建任务不上传）；明确**委托方只有调用/委托权、没有调试权**（不得读插件目录/跑内部脚本/操作 Chrome/拆大量 probe 调试）。
+
+## 委托方权限边界与失败整改知识库（0.10.2 起）
+
+- **只可调用与委托**：委托方（agent）只可调用插件 MCP 业务工具（提交 `glm_ask`/`glm_review`/`glm_self_review`、查询 `glm_status`/`glm_sessions`、等待 `glm_wait`、用户授权的 `glm_cancel`/`glm_decide_duplicate`）。**无调试权**：不得读取或修改插件目录源码、配置、日志、`tasks.json`、缓存；不得执行插件目录任何脚本（含 `scripts/scheduler.mjs`、`run-tests.mjs`、`smoke.mjs`、`ensure-page.mjs`、`start.bat`/`stop.bat`）；不得操作 Chrome/CDP；不得把失败任务拆成大量 probe 小任务“调试插件”。
+- **插件识别失败并给整改资料库（含下一步闭环）**：附件/平台失败由插件识别后返回结构化 `rectification`（`kbId`、`errorCode/errorCodeAtRuntime`、`compliantRewrites` 合规改法示例、`nextSteps` 按序闭环、原因/标准/复验，自包含）或 `nextAction`。预检命中时直接返回 `ok:false,accepted:false,errorCode:"invalid-files",reasonCode:"platform-waf-blocked",detail:"platform-waf-blocked: …",rectification:{…}`，**不创建任务、不上传、不重试**。已知条目：`upload-waf-chr-concat`（GLM 上传接口前置 Aliyun WAF 对内容中“两个 chr 调用直接用半角加号相连”返回 HTTP 405；合规改法：把逐字符拼接引号的表达式改为直接字符字面量 `s.strip("\"'")` 或常量 `_QUOTE_CHARS = "\"'"`，或改写为描述性文本；禁止插入空串/拆分 chr/编码混淆绕过；重算 sha256；下一步：核对错误码与行号→合规改写→重算清单→重新委托→看到 `upload.done=total → waiting-answer → done` 非空即闭环；仍 405 走 `platform-waf-generic` 人工核查并反馈维护者补规则）。上传适配器捕获 `chat_upload` HTTP 405 时阻塞为 `platform-waf-blocked`（不自动重试）。完整资料库 `docs/知识库-失败整改.md` 为维护者/用户可读（WAF 安全版），委托方直接使用响应内 `rectification`。
+- **插件自治与配额**：页面/Chrome/上传流水线/调度/重试/自愈、日志轮转（≤20MiB）、诊断（每任务≤5/目录≤20MiB）、临时/缓存清理均由插件负责；委托方只按 `glm_wait`/`glm_status` 获取状态与结果。内部调度器 CLI 强制需要 `--maintainer`（无参数 `maintainer-only` exit 9），委托方禁止直接运行或调试；0.10.2 的 Rust 调度核心承担多线程预检/调度计划并在无 native 时自动回退 JS。
 
 ## 特性
 
@@ -62,7 +71,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.10.0）
+## 委托任务与页面状态（0.11.0）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

@@ -45,7 +45,7 @@ const t3 = buildSessionTitle('M-0482', '锁统一测试', { version: '0.8.10', d
 ok('title-suffix-len', [...t3].length <= 30 && t3.includes('1215'), t3 + ' len=' + [...t3].length);
 ok('title-legacy-compat', buildSessionTitle('M-10000', 'x') === 'M-10000 x', buildSessionTitle('M-10000', 'x'));
 
-// 0.10.0：校验/无可执行内容不创建任务（v0.5）；canonical 归并规则由 reviewSessionAgentId 单测覆盖。
+// 0.10.1：校验/无可执行内容不创建任务（v0.5）；canonical 归并规则由 reviewSessionAgentId 单测覆盖。
 const r1 = await runTool('caller-a', 'glm_review', { version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', done: true, isolate: true, async: true });
 const r2 = await runTool('caller-b', 'glm_review', { version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', done: true, async: true });
 const rc = await runTool('caller-a', 'glm_review', { requestedAgentId: 'caller-a', version: '0.8.10-fixed-v4', files: ['does-not-exist.md'], instruction: '', async: true });

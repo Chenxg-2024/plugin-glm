@@ -1,4 +1,4 @@
-// 0.10.0 诊断快照：脱敏/白名单字段、进程内串行队列、跨进程 output/diagnostics.lock、原子写与容量清理。
+// 0.10.1 诊断快照：脱敏/白名单字段、进程内串行队列、跨进程 output/diagnostics.lock、原子写与容量清理。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

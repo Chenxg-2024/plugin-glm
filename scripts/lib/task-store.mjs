@@ -1,20 +1,44 @@
 // 0.8.8 任务台账：tasks.json 原子读写；taskId 永不复用。
-// 0.10.0：新增 blocked/retrying 状态机、租约 CAS、优先级/重发/诊断字段与 schemaVersion:2。
+// 0.10.1：新增 blocked/retrying 状态机、租约 CAS、优先级/重发/诊断字段与 schemaVersion:2。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { putResult, markDelivered as markCacheDelivered } from './task-result-cache.mjs';
 import { acquireFileLock } from './file-lock.mjs';
 import { appendJsonLog, redactText } from './log-rotate.mjs';
+import { initialAutoRecovery, normalizeAutoRecovery, onBlocked as onRecoveryBlocked, normalizeLegacyErrorCode, exhaustedNextAction, autoRecoverySummary, rearmForUser, rearmForExternalChange } from './auto-recovery.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let FILE = path.join(ROOT, 'output', 'tasks.json');
 let LOG = path.join(ROOT, 'output', 'scheduler.log');
 export const TASK_SCHEMA_VERSION = 2;
-export function configureTaskStorage({ file = '', logFile = '' } = {}) {
+// 0.10.1：进程内解析缓存（mtimeMs+ctimeMs+size；不依赖 Windows ino）。外部直改且 size/mtime/ctime 均不变时
+// 无法察觉——提供 configureTaskStorage({cache:false}) 关闭或 invalidateTaskCache() 手动失效。
+let CACHE_ENABLED = true;
+let CACHE = { sig: '', data: null };
+let CACHE_REV = 1;
+let READ_CACHE_STATS = { hits: 0, misses: 0, parses: 0 };
+export function taskCacheRevision() { return CACHE_REV; }
+let DIR_READY = false;
+let BAK_READY = false;
+export function configureTaskStorage({ file = '', logFile = '', cache = undefined } = {}) {
   if (file) FILE = path.resolve(ROOT, file);
   if (logFile) LOG = path.resolve(ROOT, logFile);
+  if (cache !== undefined) CACHE_ENABLED = cache !== false;
+  invalidateTaskCache();
   BOOT_RECOVERED = false;
+}
+export function invalidateTaskCache() { CACHE = { sig: '', data: null }; CACHE_REV++; }
+export function cacheTaskStorage(enabled = true) { CACHE_ENABLED = enabled !== false; invalidateTaskCache(); }
+export function taskCacheStats() { return { enabled: CACHE_ENABLED, ...READ_CACHE_STATS }; }
+function fileSig() {
+  try {
+    const st = fs.statSync(FILE);
+    return 'f:' + st.size + ':' + st.mtimeMs + ':' + st.ctimeMs;
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return 'missing';
+    return 'err:' + String((e && e.code) || 'stat');
+  }
 }
 export function taskStoragePath() { return FILE; }
 function lockFile() { return FILE + '.lock'; }
@@ -52,13 +76,16 @@ function logEvent(event) {
 let chain = Promise.resolve();
 let BOOT_RECOVERED = false;
 
-function readUnsafe() {
+function readRaw() {
   try {
-    const d = JSON.parse(fs.readFileSync(FILE, 'utf8').replace(/^\uFEFF/, ''));
+    let text = fs.readFileSync(FILE, 'utf8');
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const d = JSON.parse(text);
     if (!d || typeof d !== 'object' || !d.tasks || typeof d.tasks !== 'object' || Array.isArray(d.tasks)) {
       throw new Error('tasks-read-failed：tasks 字段缺失或非法');
     }
     if (!d.schemaVersion) d.schemaVersion = 1;
+    READ_CACHE_STATS.parses++;
     return d;
   } catch (e) {
     if (e && e.code === 'ENOENT') return { version: 1, schemaVersion: TASK_SCHEMA_VERSION, tasks: {} };
@@ -66,12 +93,29 @@ function readUnsafe() {
   }
 }
 
+function readUnsafe() {
+  const sig = fileSig();
+  if (CACHE_ENABLED && CACHE.data && CACHE.sig === sig) {
+    READ_CACHE_STATS.hits++;
+    return CACHE.data;
+  }
+  if (CACHE_ENABLED) READ_CACHE_STATS.misses++;
+  const data = readRaw();
+  if (CACHE_ENABLED && sig !== 'missing' && !sig.startsWith('err:')) CACHE = { sig: fileSig(), data };
+  else if (CACHE_ENABLED && sig === 'missing') CACHE = { sig: 'missing', data };
+  else CACHE = { sig: '', data: null };
+  CACHE_REV++;
+  return data;
+}
+
 function writeUnsafe(data) {
-  fs.mkdirSync(path.dirname(FILE), { recursive: true });
+  if (!DIR_READY) { fs.mkdirSync(path.dirname(FILE), { recursive: true }); DIR_READY = true; }
   data.schemaVersion = TASK_SCHEMA_VERSION;
-  try { if (fs.existsSync(FILE)) fs.copyFileSync(FILE, FILE + '.bak'); } catch { /* ignore */ }
+  // 备份仅在缺失时生成（原子写+rename 为一致性主保障；避免每次写盘都复制 5MB .bak）。
+  try { if (!BAK_READY && fs.existsSync(FILE) && !fs.existsSync(FILE + '.bak')) { fs.copyFileSync(FILE, FILE + '.bak'); BAK_READY = true; } } catch { /* ignore */ }
   const tmp = FILE + '.' + process.pid + '.' + Date.now() + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  // 0.10.1：紧凑 JSON 写盘（避免 pretty 空白与额外字符串拼接拷贝）。
+  fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
   let renamed = false;
   let lastErr = null;
   for (let i = 0; i < 6; i++) {
@@ -89,8 +133,12 @@ function writeUnsafe(data) {
   }
   if (!renamed) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    CACHE = { sig: '', data: null };
     throw lastErr || new Error('tasks.json 写入重命名失败');
   }
+  if (CACHE_ENABLED) CACHE = { sig: fileSig(), data };
+  else CACHE = { sig: '', data: null };
+  CACHE_REV++;
 }
 
 export function readTasks() { return readUnsafe(); }
@@ -110,10 +158,21 @@ export function mutateTasks(fn) {
       busyReason: 'tasks.json.lock 获取失败',
     });
     try {
-      const data = readUnsafe();
+      // 0.10.1：写路径优先复用与磁盘 sig 一致的缓存对象（避免每次写盘重复 read+parse 5MB）；
+      // 任何异常/校验失败在 catch 清空缓存（磁盘未被污染，下次重读原始文件恢复）。
+      const sigBefore = CACHE_ENABLED ? fileSig() : '';
+      const data = (CACHE_ENABLED && CACHE.data && CACHE.sig === sigBefore) ? CACHE.data : readRaw();
       const result = fn(data);
+      if (result && result.__noWrite === true) {
+        if (CACHE_ENABLED) CACHE = { sig: fileSig(), data };
+        return result;
+      }
       writeUnsafe(data);
       return result;
+    } catch (e) {
+      CACHE = { sig: '', data: null };
+      CACHE_REV++;
+      throw e;
     } finally { release(); }
   };
   const next = chain.then(run, run);
@@ -131,8 +190,8 @@ export const NON_SUCCESS_TERMINAL_STATES = ['failed', 'timeout', 'canceled', 'ab
 
 // §4.2 状态-允许阶段对应表（R3c）。非法组合拒绝写入并记 invalid-state-phase。
 export const PHASE_BY_STATUS = {
-  queued: ['received', 'queued', 'awaiting-duplicate-decision'],
-  running: ['claimed', 'preparing', 'uploading', 'sending', 'sent', 'generating', 'waiting_answer', 'retrying', 'recovering_page', 'recover-wait', 'answer_stopped', 'queue-wait'],
+  queued: ['received', 'queued', 'awaiting-duplicate-decision', 'page-wait'],
+  running: ['claimed', 'preparing', 'uploading', 'sending', 'sent', 'generating', 'waiting_answer', 'retrying', 'recovering_page', 'recover-wait', 'answer_stopped', 'queue-wait', 'page-wait'],
   blocked: ['blocked_login', 'blocked_model', 'blocked_runtime', 'blocked_page-interference'],
   done: ['completed'],
   timeout: ['timeout'],
@@ -284,7 +343,7 @@ function buildTask(patch = {}, taskIdArg = '') {
     status,
     phase,
     reason: String(patch.reason || ''),
-    errorCode: String(patch.errorCode || ''),
+    errorCode: normalizeLegacyErrorCode(patch.errorCode),
     attempt: Number(patch.attempt || 1),
     retryAttempts: Number(patch.retryAttempts || 0),
     doneRequested: !!patch.doneRequested,
@@ -340,6 +399,14 @@ function buildTask(patch = {}, taskIdArg = '') {
     lateResult: String(patch.lateResult || ''),
     lateReplyAt: String(patch.lateReplyAt || ''),
     error: String(patch.error || ''),
+    // 0.10.1 P1-1：发送提交正向标记（在 startPrompt 前落盘）；sending 且无该标记/无 sendBinding/无审计发送事件才视为肯定未发送。
+    sendSubmitAt: String(patch.sendSubmitAt || ''),
+    progress: patch.progress && typeof patch.progress === 'object' ? patch.progress : { stage: 'received', updatedAt: now },
+    upload: patch.upload && typeof patch.upload === 'object' ? patch.upload : null,
+    autoRecovery: normalizeAutoRecovery(patch.autoRecovery),
+    recoveryHistory: Array.isArray(patch.recoveryHistory) ? patch.recoveryHistory.slice(-20) : [],
+    recentEvents: Array.isArray(patch.recentEvents) ? patch.recentEvents.slice(-10) : [],
+    sendBinding: patch.sendBinding && typeof patch.sendBinding === 'object' ? patch.sendBinding : null,
   };
   if (String(patch.requestHash || '')) task.requestHash = String(patch.requestHash);
   if (TERMINAL_STATES.includes(status)) {
@@ -375,7 +442,7 @@ export async function createTask(patch = {}) {
   });
   logEvent({ taskId, agentId: task.agentId, status: task.status, phase: task.phase, version: task.version, batch: task.batch, action: created ? 'create' : 'create-idempotent' });
   if (String(task.result || '').trim()) { try { putResult(task); } catch { /* ignore */ } }
-  return created ? task : (getTask(taskId) || task);
+  return created ? { ...task } : (getTask(taskId) || { ...task });
 }
 
 // 0.8.9 哈希幂等建任务：done 且未过期 → 回放；queued/running/blocked → 挂载；否则新建。
@@ -439,7 +506,7 @@ export async function createTaskDedup(patch = {}, { requestHash = '', ttlSec = 1
 }
 
 // 0.8.9 完成写 done：同一锁内读取 doneRequested，避免 attach 与 worker 竞态。
-// 0.10.0：空结果/非 done 组合 fail-closed；phase 统一 completed。
+// 0.10.1：空结果/非 done 组合 fail-closed；phase 统一 completed。
 export async function completeTask(taskId, patch = {}) {
   let out = null;
   let needsDone = false;
@@ -539,7 +606,7 @@ export async function markDoneWarning(taskId, warning) {
   });
 }
 
-// 0.8.10 终态入口：0.10.0 CAS、严格状态-阶段、空结果不得 done。
+// 0.8.10 终态入口：0.10.1 CAS、严格状态-阶段、空结果不得 done。
 export async function finalizeTask(taskId, status, payload = '', reason = '', options = {}) {
   const target = normalizeTaskStatus(status);
   if (!TERMINAL_STATES.includes(target)) throw new Error('invalid-terminal-status');
@@ -689,6 +756,12 @@ function pidAlive(pid) {
 }
 
 // 租约接管：持有者进程已退出→30s 到期接管；持有者存活但连续 120s 无心跳→接管。
+// 0.10.2 P1-A：markTaskSending 在 uploadAndAsk 之前写 phase=sending，sendSubmitAt 仅在 onBeforeSubmit（上传完成、点击发送前）落盘；
+// 因此 sending 且无 sendSubmitAt/sendBinding 属于上传/发送前窗口，视同 pre-send 可安全重排（即使复用会话页已有 cid/baseline>0）。
+function sendingWithoutSubmitMark(t, phase) {
+  return String(phase || '').toLowerCase() === 'sending' && !(t && (t.sendSubmitAt || t.sendBinding));
+}
+
 export async function takeoverExpiredLeases({ now = Date.now(), deadMs = 30000, silentMs = 120000 } = {}) {
   const taken = [];
   const nowIso = new Date(now).toISOString();
@@ -714,7 +787,7 @@ export async function takeoverExpiredLeases({ now = Date.now(), deadMs = 30000, 
       }
       if (!shouldTake) continue;
       const cid = String(t.cid || t.conversationId || '');
-      const preSend = ['claimed', 'preparing', 'uploading', 'queue-wait'].includes(phase);
+      const preSend = ['claimed', 'preparing', 'uploading', 'queue-wait'].includes(phase) || sendingWithoutSubmitMark(t, phase);
       t.lease = null;
       t.reason = 'lease-takeover';
       t.takeoverFrom = { ownerPid, why: '', at: nowIso };
@@ -789,7 +862,10 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
       out = { ...t, needsConfirm: true };
       return;
     }
-    if (st === 'running' && /^(sending|sent|generating|waiting_answer)$/i.test(phase)) {
+    // 0.10.2 P1-1：sending 阶段仅在已落盘正向提交标记（sendSubmitAt/sendBinding）时才视为可能已发送；
+    // 否则（上传失败/发送前崩溃/页面丢失）继续走下方 retrying 安全重排，避免 markTaskRetry 直接打成 resume-uncertain。
+    const mayHaveSentPhase = /^(sent|generating|waiting_answer)$/i.test(phase) || (String(phase || '').toLowerCase() === 'sending' && !!(t.sendSubmitAt || t.sendBinding));
+    if (st === 'running' && mayHaveSentPhase) {
       // 已发送/可能已发送阶段禁止经 retrying 重发：按 cid 分流 recover-wait 或 blocked_runtime/resume-uncertain。
       const cid = String(t.cid || t.conversationId || '');
       const retryAttempts = Number(t.retryAttempts || 0) + 1;
@@ -852,6 +928,7 @@ export async function markTaskBlocked(taskId, phase = 'blocked_runtime', { reaso
   const valid = PHASE_BY_STATUS.blocked.includes(String(phase));
   if (!valid) throw new Error('invalid-state-phase：blocked phase=' + phase);
   let out = null;
+  let exhaustedEvt = null;
   const nowIso = new Date().toISOString();
   await mutateTasks((d) => {
     const t = d.tasks[taskId];
@@ -859,29 +936,116 @@ export async function markTaskBlocked(taskId, phase = 'blocked_runtime', { reaso
     const prevStatus = normalizeTaskStatus(t.status);
     const prevPhase = normalizeLegacyPhase(prevStatus, t.phase);
     if (TERMINAL_STATES.includes(prevStatus)) { out = { ...t }; return; }
-    // 0.10.0：进入 blocked 时保留阻塞前的运行阶段（resumePhase），供恢复分流（collector/worker/uncertain）使用；
+    // 0.10.1：进入 blocked 时保留阻塞前的运行阶段（resumePhase），供恢复分流（collector/worker/uncertain）使用；
     // blocked_* → blocked_* 的重分类不覆盖已保存的 resumePhase。
     if (prevStatus !== 'blocked' && prevPhase && !/^blocked_/i.test(prevPhase)) {
       // queued/retrying 状态携带的 resumePhase（如 interrupted 时保存的 sent）优先于其占位 phase。
       if (!(prevStatus === 'queued' && String(t.resumePhase || ''))) t.resumePhase = String(prevPhase);
     }
+    const normCode = normalizeLegacyErrorCode(errorCode || reason || phase);
     t.status = 'blocked';
     t.phase = String(phase);
-    t.reason = redactText(String(reason || errorCode || phase), 200);
-    t.errorCode = redactText(String(errorCode || reason || phase), 120);
+    t.reason = redactText(String(reason || normCode || phase), 200);
+    t.errorCode = redactText(normCode || '', 120);
     t.error = redactText(String(error || ''), 500);
     t.lease = null;
     t.blockedAt = t.blockedAt || nowIso;
     t.eligibleAt = nowIso;
     t.nextAction = redactText(String(nextAction || ''), 300);
     t.lastRecoveryAction = String(recoveryAction || ('blocked:' + phase));
+    t.autoRecovery = normalizeAutoRecovery(t.autoRecovery);
+    t.recoveryHistory = Array.isArray(t.recoveryHistory) ? t.recoveryHistory.slice(-20) : [];
     if (resumeUncertain !== undefined) t.resumeUncertain = !!resumeUncertain;
+    // 0.10.1 autoRecovery 账本：仅在“运行态→blocked_runtime 可恢复错误”首次进入时计数/排期；
+    // blocked_* 重分类（如 blocked_login→blocked_model）不重复计数。
+    if (phase === 'blocked_runtime' && prevStatus !== 'blocked') {
+      const rec = onRecoveryBlocked(t.autoRecovery, normCode, Date.parse(nowIso) || Date.now());
+      t.autoRecovery = rec.autoRecovery;
+      if (rec.cls && rec.autoRecovery.exhausted) {
+        t.nextAction = redactText(exhaustedNextAction(normCode), 300);
+        t.recoveryHistory.push({ at: nowIso, from: String(prevPhase || prevStatus), to: 'exhausted', reason: normCode, action: 'recovery-exhausted' });
+        exhaustedEvt = { taskId, errorCode: normCode, totalCount: rec.autoRecovery.totalCount, count: rec.autoRecovery.count };
+      } else if (rec.cls) {
+        t.recoveryHistory.push({ at: nowIso, from: String(prevPhase || prevStatus), to: 'blocked_runtime', reason: normCode, action: 'auto-recovery-scheduled' });
+      }
+    }
+    // 进度阶段闭合（progress.stage）
+    const stage = phase === 'blocked_login' ? 'login-required'
+      : (phase === 'blocked_model' ? 'model-required'
+        : (t.resumeUncertain === true || normCode === 'resume-uncertain' ? 'resume-uncertain' : 'recover-wait'));
+    t.progress = { ...(t.progress && typeof t.progress === 'object' ? t.progress : {}), stage, updatedAt: nowIso };
     t.updatedAt = nowIso;
     if (diagId) t.diagnostics = { ...(t.diagnostics || {}), lastDiagId: diagId };
     out = { ...t };
   });
-  if (out) logEvent({ taskId, action: 'blocked', phase: out.phase, errorCode: out.errorCode, diagId });
+  if (out) logEvent({ taskId, action: 'blocked', phase: out.phase, errorCode: out.errorCode, diagId, autoRecovery: autoRecoverySummary(out.autoRecovery) });
+  if (exhaustedEvt) logEvent({ ...exhaustedEvt, action: 'recovery-exhausted' });
   return out;
+}
+
+// 0.10.1 CAS 迁移：在 tasks.json 写锁内比对 from 快照（status/phase/errorCode?/updatedAt?），匹配才写入。
+// 0.10.1 旧 blocked 任务豁免：from.status==='blocked' 时只校验 status/phase（不强制 updatedAt/errorCode）。
+// 返回 {ok:true,task} 或 {ok:false,reason:'stale-state'}（不写盘，记 recovery-skipped 事件）。
+export async function transitionTask(taskId, { from = {}, to = {}, reason = '' } = {}) {
+  const id = String(taskId || '');
+  const t0 = getTask(id);
+  if (!t0) return { ok: false, reason: 'task-not-found' };
+  const fStatus = normalizeTaskStatus(from.status !== undefined ? from.status : t0.status);
+  const fPhase = String(from.phase !== undefined ? from.phase : t0.phase);
+  // 仅对“旧式调用”（from 未带 updatedAt/errorCode 的 blocked 快照）豁免；新调用必须传 updatedAt/errorCode 以关闭 ABA 窗口。
+  const legacyBlockedExempt = fStatus === 'blocked' && from.updatedAt === undefined && from.errorCode === undefined;
+  const fErr = from.errorCode !== undefined ? normalizeLegacyErrorCode(from.errorCode) : undefined;
+  const fUpdatedAt = from.updatedAt !== undefined ? String(from.updatedAt || '') : undefined;
+  let skipped = '';
+  let outTask = null;
+  await mutateTasks((d) => {
+    const t = d.tasks[id];
+    if (!t) { skipped = 'task-missing'; return { __noWrite: true, ok: false, reason: 'task-not-found' }; }
+    const curStatus = normalizeTaskStatus(t.status);
+    const curPhase = normalizeLegacyPhase(curStatus, t.phase);
+    const curErr = normalizeLegacyErrorCode(t.errorCode);
+    if (curStatus !== fStatus || curPhase !== fPhase) { skipped = 'stale-state'; return { __noWrite: true, ok: false, reason: 'stale-state', current: { status: curStatus, phase: curPhase } }; }
+    if (!legacyBlockedExempt) {
+      if (fErr !== undefined && curErr !== fErr) { skipped = 'stale-state'; return { __noWrite: true, ok: false, reason: 'stale-state', current: { errorCode: curErr } }; }
+      if (fUpdatedAt !== undefined && String(t.updatedAt || '') !== fUpdatedAt) { skipped = 'stale-state'; return { __noWrite: true, ok: false, reason: 'stale-state', current: { updatedAt: String(t.updatedAt || '') } }; }
+    }
+    const next = { ...(to && typeof to === 'object' ? to : {}) };
+    const nowIso = new Date().toISOString();
+    if (next.status !== undefined) next.status = normalizeTaskStatus(next.status);
+    let finalStatus = next.status !== undefined ? next.status : curStatus;
+    let finalPhase;
+    if (next.phase !== undefined) finalPhase = String(next.phase || '');
+    else if (next.status !== undefined && next.status !== curStatus) finalPhase = defaultPhaseForStatus(finalStatus);
+    else finalPhase = curPhase;
+    if (next.status !== undefined && next.status !== curStatus) {
+      const verdict = validateTaskTransition(curStatus, finalStatus, reason || String(next.reason || ''), { recovery: true });
+      if (verdict !== 'ok') return { __noWrite: true, ok: false, reason: 'illegal-transition' };
+      if (finalStatus === 'queued') { next.queuedAt = nowIso; next.eligibleAt = nowIso; }
+      if (finalStatus === 'running') next.startedAt = nowIso;
+      if (TERMINAL_STATES.includes(finalStatus)) next.finishedAt = nowIso;
+    }
+    if (!validateStatePhase(finalStatus, finalPhase)) {
+      if (next.phase === undefined && next.status !== undefined) finalPhase = defaultPhaseForStatus(finalStatus);
+      else return { __noWrite: true, ok: false, reason: 'invalid-state-phase' };
+    }
+    next.phase = finalPhase;
+    if (next.errorCode !== undefined) next.errorCode = normalizeLegacyErrorCode(next.errorCode);
+    if (next.error !== undefined) next.error = redactText(String(next.error || ''), 500);
+    if (next.nextAction !== undefined) next.nextAction = redactText(String(next.nextAction || ''), 300);
+    Object.assign(t, next, { updatedAt: nowIso, heartbeatAt: nowIso });
+    if (finalStatus === 'running' && !t.startedAt) t.startedAt = nowIso;
+    if (TERMINAL_STATES.includes(finalStatus)) t.finishedAt = t.finishedAt || nowIso;
+    t.recoveryHistory = Array.isArray(t.recoveryHistory) ? t.recoveryHistory.slice(-19) : [];
+    t.recoveryHistory.push({ at: nowIso, from: curStatus + '/' + curPhase, to: finalStatus + '/' + finalPhase, reason: String(reason || next.reason || '').slice(0, 120), action: 'transition' });
+    outTask = { ...t };
+  });
+  if (skipped) {
+    logEvent({ taskId: id, action: 'recovery-skipped', reason: skipped });
+    return { ok: false, reason: skipped === 'task-missing' ? 'task-not-found' : skipped };
+  }
+  if (!outTask) return { ok: false, reason: 'rejected' };
+  logEvent({ taskId: id, action: 'transition', from: fStatus, to: outTask.status, phase: outTask.phase, reason: String(reason || ''), recovery: true });
+  return { ok: true, task: outTask };
 }
 
 export async function markDelivered(taskId, source = 'poll') {
@@ -939,6 +1103,23 @@ function migrateOneTask(t, now) {
   if (!t.monitor) { t.monitor = { lastCheckAt: '', pageState: 'missing', answerState: 'none', unknownSince: null, pageMissingTicks: 0, resumeAttempts: 0, lastError: '' }; dirty = true; }
   if (t.lateResult === undefined) { t.lateResult = ''; dirty = true; }
   if (t.lateReplyAt === undefined) { t.lateReplyAt = ''; dirty = true; }
+  if (!t.autoRecovery || typeof t.autoRecovery !== 'object') { t.autoRecovery = initialAutoRecovery(); dirty = true; }
+  if (!Array.isArray(t.recoveryHistory)) { t.recoveryHistory = []; dirty = true; }
+  if (!Array.isArray(t.recentEvents)) { t.recentEvents = []; dirty = true; }
+  if (!t.progress || typeof t.progress !== 'object') { t.progress = { stage: 'received', updatedAt: now }; dirty = true; }
+  if (t.upload === undefined) { t.upload = null; dirty = true; }
+  if (t.sendBinding === undefined) { t.sendBinding = null; dirty = true; }
+  if (t.errorCode) {
+    const oldErr = t.errorCode;
+    const normErr = normalizeLegacyErrorCode(t.errorCode);
+    if (normErr !== t.errorCode) {
+      t.errorCode = normErr;
+      dirty = true;
+      if (oldErr === 'chrome-starting') {
+        t.progress = { ...(t.progress && typeof t.progress === 'object' ? t.progress : {}), stage: 'waiting-chrome', retryAfterSec: 5, updatedAt: now };
+      }
+    }
+  }
   const rawLower = String(t.status || '').trim().toLowerCase();
   const knownRaw = TASK_STATES.includes(rawLower) || ['killed', 'kill', 'aborted', 'abort', 'cancelled', 'abandon', 'discarded', 'discard', 'dropped', 'complete', 'completed', 'success', 'succeeded', 'in_progress', 'executing', 'working', 'pending', 'waiting', 'received', 'retried', 'error', 'errored', 'block'].includes(rawLower);
   if (rawLower && !knownRaw) {
@@ -971,6 +1152,118 @@ export async function migrateLegacyDeliveryFields() {
     d.schemaVersion = TASK_SCHEMA_VERSION;
   });
   return changed;
+}
+
+// 0.10.1 启动一次性迁移（legacyMergeDone）：旧 errorCode 归一 + 同 requestHash 的“肯定未发送”blocked 重复任务合并
+// （保留最早一条，其余 canceled/mergedInto；不限定隔离条件；无法判断的、page-interference 不合并）。
+export async function runLegacyBlockedMigration({ now = Date.now(), force = false } = {}) {
+  const nowIso = new Date(now).toISOString();
+  let merged = 0;
+  let normalized = 0;
+  let healed = 0;
+  let ran = false;
+  const healedIds = [];
+  await mutateTasks((d) => {
+    const tasks = Object.values(d.tasks || {}).filter(Boolean);
+    if (!d.legacyMergeDone || force) {
+      ran = true;
+      const groups = new Map();
+      for (const t of tasks) {
+        if (t.errorCode) {
+          const n = normalizeLegacyErrorCode(t.errorCode);
+          if (n && n !== t.errorCode) { t.errorCode = n; normalized++; t.updatedAt = nowIso; }
+        }
+        const st = normalizeTaskStatus(t.status);
+        if (st !== 'blocked') continue;
+        if (String(t.errorCode || '') === 'page-user-interference' || String(t.phase || '') === 'blocked_page-interference') continue;
+        if (!t.requestHash) continue;
+        if (String(t.result || '').trim()) continue;
+        const cid = String(t.cid || t.conversationId || '');
+        const lb = t.latestBaseline && typeof t.latestBaseline === 'object' ? t.latestBaseline : {};
+        const users = Number(lb.userMsgBaseline ?? t.userMsgBaseline ?? 0) || 0;
+        const answers = Number(lb.assistantMsgBaseline ?? t.assistantMsgBaseline ?? 0) || 0;
+        const rp = String(t.resumePhase || '').toLowerCase();
+        const unsent = !cid && users === 0 && answers === 0 && (!rp || ['received', 'queued', 'claimed', 'preparing', 'uploading', 'queue-wait', 'retrying', ''].includes(rp));
+        if (!unsent) continue;
+        const arr = groups.get(t.requestHash) || [];
+        arr.push(t);
+        groups.set(t.requestHash, arr);
+      }
+      for (const arr of groups.values()) {
+        if (arr.length < 2) continue;
+        arr.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+        const keep = arr[0];
+        for (const t of arr.slice(1)) {
+          if (String(t.mergedInto || '')) continue;
+          t.status = 'canceled';
+          t.phase = 'canceled';
+          t.reason = 'duplicate-merged';
+          t.errorCode = 'duplicate-merged';
+          t.mergedInto = String(keep.taskId);
+          t.result = '';
+          t.finishedAt = t.finishedAt || nowIso;
+          t.updatedAt = nowIso;
+          t.deliveryState = 'expired';
+          t.availableAt = t.availableAt || nowIso;
+          merged++;
+        }
+      }
+      d.legacyMergeDone = true;
+      d.legacyMergeAt = nowIso;
+    }
+    // 0.10.2 P2-10：一次性修复历史 resume-uncertain 死锁——无 cid、无正向提交标记、resumePhase 不在已发送阶段 → 肯定未发送，重排恢复。
+    if (!d.legacyResumeUncertainFixDone) {
+      for (const t of tasks) {
+        if (normalizeTaskStatus(t.status) !== 'blocked') continue;
+        if (String(t.errorCode || '') !== 'resume-uncertain') continue;
+        if (String(t.cid || t.conversationId || '')) continue;
+        if (t.sendSubmitAt || t.sendBinding) continue;
+        if (String(t.result || '').trim()) continue;
+        const rpHeal = String(t.resumePhase || '').toLowerCase();
+        if (rpHeal && ['sent', 'generating', 'waiting_answer', 'recovering_page', 'recover-wait', 'answer_stopped'].includes(rpHeal)) continue;
+        t.status = 'queued';
+        t.phase = 'queued';
+        t.reason = 'interrupted';
+        t.errorCode = '';
+        t.error = '';
+        t.resumePhase = '';
+        t.resumeUncertain = false;
+        t.nextAction = '';
+        t.lease = null;
+        t.eligibleAt = nowIso;
+        t.updatedAt = nowIso;
+        t.lastRecoveryAction = 'legacy-unsent-healed';
+        healed++;
+        healedIds.push(t.taskId);
+      }
+      d.legacyResumeUncertainFixDone = true;
+      d.legacyResumeUncertainFixAt = nowIso;
+    }
+  });
+  if (ran) logEvent({ action: 'legacy-blocked-migration', merged, normalized });
+  if (healed) logEvent({ action: 'legacy-resume-uncertain-healed', count: healed, taskIds: healedIds });
+  return { ran, merged, normalized, healed };
+}
+
+// 重新武装 autoRecovery：用户显式重下单仅重置 count/exhausted（保留 totalCount）；外部状态变化重置 totalCount。
+export async function rearmTaskRecovery(taskId, { external = false, now = Date.now() } = {}) {
+  let out = null;
+  await mutateTasks((d) => {
+    const t = d.tasks[taskId];
+    if (!t) return;
+    t.autoRecovery = external ? rearmForExternalChange(t.autoRecovery, now) : rearmForUser(t.autoRecovery, now);
+    if (external && String(t.errorCode || '') === 'recovery-flapping' && t.flappingFrom) {
+      // 外部状态变化解除 flapping：恢复原错误码（等待下一轮 probe 正常重试/耗尽判断）。
+      t.errorCode = String(t.flappingFrom);
+      t.reason = 'recovery-flapping-rearmed';
+      t.flappingFrom = '';
+      t.nextAction = '';
+    }
+    t.updatedAt = new Date(now).toISOString();
+    out = { ...t };
+  });
+  if (out) logEvent({ taskId, action: 'recovery-rearmed', external: !!external, autoRecovery: autoRecoverySummary(out.autoRecovery) });
+  return out;
 }
 
 const STRICT_PHASE_REQUIRED = true;
@@ -1014,7 +1307,12 @@ export async function updateTask(taskId, patch = {}, options = {}) {
           throw new Error(`illegal-transition：${from} → ${next.status}`);
         }
       }
+      const prevEligQueued = Date.parse(t.eligibleAt || '') || 0;
       if (next.status === 'queued') { t.queuedAt = now; t.eligibleAt = now; }
+      if (next.status === 'queued' && (Date.parse(now) || 0) <= prevEligQueued) {
+        const qi = new Date(prevEligQueued + 1).toISOString();
+        t.queuedAt = qi; t.eligibleAt = qi;
+      }
       if (next.status === 'running') t.startedAt = now;
       t.finishedAt = TERMINAL_STATES.includes(next.status) ? now : '';
     }
@@ -1089,7 +1387,9 @@ export async function touchTask(taskId) {
 }
 
 export function getTask(taskId) {
-  return readUnsafe().tasks[String(taskId || '')] || null;
+  const t = readUnsafe().tasks[String(taskId || '')] || null;
+  // P2-8：返回浅拷贝，调用方持有的旧快照不会因后续 mutate/update 更改缓存对象而被同步改写。
+  return t ? { ...t } : null;
 }
 
 export function findTaskByPrompt(promptId, agentId = '') {
@@ -1149,8 +1449,13 @@ export async function recoverInterruptedTasks({ force = false } = {}) {
           t.recoveredAt = now;
         }
         t.phase = 'queued';
-        t.queuedAt = now;
-        t.eligibleAt = now;
+        const prevEligRec = Date.parse(t.eligibleAt || t.createdAt || '') || 0;
+        t.phase = 'queued';
+        t.queuedAt = now; t.eligibleAt = now;
+        if ((Date.parse(now) || 0) <= prevEligRec) {
+          const qi = new Date(prevEligRec + 1).toISOString();
+          t.queuedAt = qi; t.eligibleAt = qi;
+        }
         t.updatedAt = now;
         t.heartbeatAt = now;
         recovered.push(t.taskId);
@@ -1193,7 +1498,7 @@ export async function recoverInterruptedTasks({ force = false } = {}) {
           recovered.push(t.taskId);
           continue;
         }
-        if (['claimed', 'preparing', 'uploading'].includes(phase) || !/sending|sent|generating|waiting_answer|answer_stopped|monitor|wait-reply/i.test(phase)) {
+        if (['claimed', 'preparing', 'uploading'].includes(phase) || sendingWithoutSubmitMark(t, phase) || !/sending|sent|generating|waiting_answer|answer_stopped|monitor|wait-reply/i.test(phase)) {
           // 发送前阶段：安全重排队。
           t.resumePhase = phase;
           t.resumeUncertain = false;
@@ -1296,7 +1601,7 @@ export async function scanOrphansPeriodic({ localTasks = [], heartbeatPeriodMs =
         events.push({ taskId: cur.taskId, action: 'orphan-answer-stopped-kept' });
         continue;
       }
-      if (['claimed', 'preparing', 'uploading', 'queue-wait'].includes(phase)) {
+      if (['claimed', 'preparing', 'uploading', 'queue-wait'].includes(phase) || sendingWithoutSubmitMark(cur, phase)) {
         cur.phase = 'retrying';
         cur.resumePhase = phase;
         cur.resumeUncertain = false;

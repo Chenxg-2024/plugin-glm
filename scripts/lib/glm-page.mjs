@@ -4,6 +4,8 @@ import path from 'node:path';
 import { ensureChatPage, evaluate, sendCommand, runCommandsFile, CDP_PORT, CHAT_URL, MODEL_NAME } from './cdp.mjs';
 import { resolveProfile } from './profile.mjs';
 import { URL_PARSE_SOURCE, parseChatUrl } from './agent-sessions.mjs';
+import { hash as nodeHash } from 'node:crypto';
+import { runUploadPipeline, normalizeUploadFiles, sizeLabel } from './upload-pipeline.mjs';
 
 const DEEP_LABEL = '深度';
 
@@ -691,9 +693,12 @@ export async function startPrompt(wsUrl, prompt, expectedCid = '') {
 // waitForReply 与 pageAnswerState 必须共用此表达式，禁止各自内联。
 export const DETECT_GENERATING_JS = "!!(document.querySelector('button.send-button') && /send-button--stop/.test(String(document.querySelector('button.send-button').className || '')))";
 
-// 0.10.0：等待回答（页面快照、目标新增助手消息限定、停止去抖确证、四类页面消息判定、不交付半截）。
+// 0.10.1：等待回答（页面快照、目标新增助手消息限定、停止去抖确证、四类页面消息判定、不交付半截）。
 // 生成中/文本增长证据：真实 stopped 至少观察到 generating 或文本增长；未观察到时只算误判继续等待。
 const REPLY_WATCH_SOURCE = `
+function __glmNorm(s) {
+  return String(s || '').replace(/\\s+/g, ' ').trim();
+}
 function __glmFp(s) {
   s = String(s || '').replace(/\\s+/g, ' ').trim();
   let h = 2166136261;
@@ -757,26 +762,95 @@ function fnvPromptText(text) {
   }
   return (h >>> 0).toString(16).padStart(8, '0') + ':' + s.length;
 }
+export function normalizePromptForFp(text) { return String(text || '').replace(/\s+/g, ' ').trim(); }
+export function promptFingerprint(text) {
+  const s = normalizePromptForFp(text);
+  const sha = nodeHash('sha256', s, 'hex').slice(0, 32);
+  return ['sha256-16', sha, String(s.length), s.slice(0, 64)].join(':');
+}
+export function parsePromptFingerprint(fp) {
+  const parts = String(fp || '').split(':');
+  if (parts.length < 4 || parts[0] !== 'sha256-16') return null;
+  const sha = parts[1] || '';
+  const len = Number(parts[2]);
+  if (!/^[0-9a-f]{32}$/.test(sha) || !Number.isFinite(len)) return null;
+  return { sha, len, prefix: parts.slice(3).join(':') };
+}
 
-export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expectedCid = '') {
-  const timeoutMs = Math.max(30, timeoutSec) * 1000;
-  const beforeUsers = Number(baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0) || 0;
-  const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
-  const expected = jsString(String(expectedCid || ''));
-  const promptText = String(baseline.promptText || baseline.prompt || baseline.instruction || '');
-  const promptFp = promptText ? fnvPromptText(promptText) : '';
-  // 0.10.0：按调用上下文区分停止证据。worker 从发送起等待时要求观察到生成/文本增长；
+// 0.10.1 RC-8 绑定采纳判定纯函数（Node 单测与页面内联共用同一函数源码；match 为页面强指纹比对结果）。
+// match: 'match' | 'mismatch' | 'missing' | ''
+export function cidAdoptStep(input = {}) {
+  const exp = String(input.expectedCid || '');
+  const ad = String(input.adoptedCid || '');
+  const now = String(input.cidNow || '');
+  const allow = input.allowCidAdopt === true;
+  const beforeUsers = Number(input.beforeUsers) || 0;
+  const beforeAnswers = Number(input.beforeAnswers) || 0;
+  const users = Number(input.users) || 0;
+  const answersCount = Number(input.answersCount) || 0;
+  const match = String(input.match || '');
+  if (exp) {
+    if (now === exp) return { action: 'keep', adoptedCid: ad || exp };
+    if (!allow || !now) return { action: 'drift', reason: 'expected-cid-changed' };
+    if (users === beforeUsers + 1 && match === 'match') {
+      if (answersCount > beforeAnswers) return { action: 'adopt', adoptedCid: now };
+      return { action: 'wait', reason: 'awaiting-answer' };
+    }
+    if (users > beforeUsers) return { action: 'drift', reason: 'fingerprint-mismatch' };
+    return { action: 'wait', reason: 'awaiting-user-message' };
+  }
+  if (ad) {
+    if (now && now !== ad) return { action: 'drift', reason: 'adopted-cid-changed' };
+    return { action: 'keep', adoptedCid: ad };
+  }
+  if (!now) return { action: 'wait', reason: 'no-cid' };
+  if (!allow) return { action: 'adopt', adoptedCid: now };
+  if (users === beforeUsers + 1 && match === 'match' && answersCount > beforeAnswers) return { action: 'adopt', adoptedCid: now };
+  if (users > beforeUsers && !(users === beforeUsers + 1 && match === 'match')) return { action: 'drift', reason: 'fingerprint-mismatch' };
+  return { action: 'wait', reason: 'awaiting-binding' };
+}
+
+// 兼容单测入口：把指纹串相等折成 match 状态后交给 cidAdoptStep（单一判定源）。
+export function evaluateCidAdoption({ expectedCid = '', adoptedCid = '', cidNow = '', allowCidAdopt = false, beforeUsers = 0, beforeAnswers = 0, users = 0, answersCount = 0, userFingerprint = '', promptFp = '' } = {}) {
+  const fp = String(userFingerprint || '');
+  const want = String(promptFp || '');
+  let match = '';
+  if (fp && fp === want) match = 'match';
+  else if (fp) match = 'mismatch';
+  else if (want) match = 'missing';
+  return cidAdoptStep({ expectedCid, adoptedCid, cidNow, allowCidAdopt, beforeUsers, beforeAnswers, users, answersCount, match });
+}
+
+// 0.10.1：等待回答/RC-8 采纳的页面表达式（导出供执行级测试；waitForReply 与测试共用同一生成源）。
+export function buildWaitForReplyExpr(input = {}) {
+  const timeoutMs = Math.max(30, Number(input.timeoutMs) || 30000);
+  const allowCidAdopt = input.allowCidAdopt === true;
+  const bindingFp = String(input.bindingFp || '');
+  const beforeUsers = Number(input.beforeUsers ?? input.userMsgBaseline ?? 0) || 0;
+  const beforeAnswers = Number(input.beforeAnswers ?? input.assistantMsgBaseline ?? 0) || 0;
+  const expected = jsString(String(input.expectedCid || ''));
+  const promptText = String(input.promptText || '');
+  const promptFp = promptText ? promptFingerprint(promptText) : '';
+  const strongWant = parsePromptFingerprint(bindingFp) || (promptFp ? parsePromptFingerprint(promptFp) : null);
+  // 0.10.1：按调用上下文区分停止证据。worker 从发送起等待时要求观察到生成/文本增长；
   // collector 或 recoverPage 重开后的等待允许“去抖确证”（新增回答已停止、文本非空、稳定 ≥2.5s、连续 3 次）。
-  const allowStoppedDebounce = baseline.stoppedDebounce === true;
+  const allowStoppedDebounce = input.allowStoppedDebounce === true;
   const expr = `(async () => {
     ${URL_PARSE_SOURCE}
+    ${cidAdoptStep.toString()}
     ${ANSWER_EXTRACT_SOURCE}
     ${REPLY_WATCH_SOURCE}
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const beforeUsers = ${beforeUsers};
     const beforeAnswers = ${beforeAnswers};
-    const expectedCid = ${expected};
-    const promptFp = ${jsString(promptFp)};
+    let expectedCid = ${expected};
+    const wantSha = ${jsString(strongWant ? strongWant.sha : '')};
+    const wantLen = ${Number(strongWant ? strongWant.len : 0)};
+    const wantPrefix = ${jsString(strongWant ? strongWant.prefix : '')};
+    const promptFnv = ${jsString(promptText ? fnvPromptText(promptText) : '')};
+    const promptLen = ${Number(promptText ? normalizePromptForFp(promptText).length : 0)};
+    const promptPrefix = ${jsString(promptText ? normalizePromptForFp(promptText).slice(0, 64) : '')};
+    const allowCidAdopt = ${allowCidAdopt ? 'true' : 'false'};
     const allowStoppedDebounce = ${allowStoppedDebounce ? 'true' : 'false'};
     const started = Date.now();
     let last = '';
@@ -787,26 +861,61 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
     let stoppedSince = 0;
     let duplicateSend = false;
     let adoptedCid = expectedCid;
+    let cidDriftTicks = 0;
     while (Date.now() - started < ${timeoutMs}) {
+      const st = __glmReadPage(beforeUsers, beforeAnswers);
       if (typeof parseChatUrl === 'function') {
         const cidNow = parseChatUrl(location.href).cid;
-        if (expectedCid) {
-          if (cidNow !== expectedCid) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow });
-        } else if (adoptedCid) {
-          if (cidNow !== adoptedCid) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow });
-        } else if (cidNow) {
-          adoptedCid = cidNow;
+        // P1-1（B 批）：强指纹匹配 = 规范化文本 length + 前 64 字符 + WebCrypto SHA-256 前 16 字节（32 hex）。
+        const userMatch = async (node) => {
+          if (!node) return 'missing';
+          const raw = String(node.innerText || '').replace(/\s+/g, ' ').trim();
+          if (!wantSha || raw.length !== wantLen || raw.slice(0, 64) !== wantPrefix) return 'mismatch';
+          try {
+            const c = globalThis.crypto;
+            if (!c || !c.subtle) return 'mismatch';
+            const d = await c.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+            const bytes = new Uint8Array(d).slice(0, 16);
+            let hx = '';
+            for (let i = 0; i < bytes.length; i++) hx += bytes[i].toString(16).padStart(2, '0');
+            return hx === wantSha ? 'match' : 'mismatch';
+          } catch { return 'mismatch'; }
+        };
+        // B-R3 P1：采纳判定与 evaluateCidAdoption 共用同一 cidAdoptStep 源码；等待分支可达（多 tick 等用户消息/回答），
+        // 只有指纹不匹配或 cid 被外部改变才 drift。
+        const inTransition = !!expectedCid && cidNow !== expectedCid;
+        const inInitialBind = !expectedCid && !adoptedCid && !!cidNow;
+        let match = '';
+        if (allowCidAdopt && cidNow && (inTransition || inInitialBind)) {
+          if (st.users === beforeUsers + 1) {
+            match = await userMatch(st.userNodes ? st.userNodes[beforeUsers] : null);
+          } else if (st.users > beforeUsers) {
+            match = 'mismatch';
+          } else {
+            match = 'missing';
+          }
+        }
+        const dec = cidAdoptStep({ expectedCid, adoptedCid, cidNow, allowCidAdopt, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, match });
+        if (dec.action === 'drift') {
+          return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow, adoptBinding: dec.reason || '' });
+        }
+        if (dec.action === 'adopt') {
+          if (expectedCid && cidNow !== expectedCid) expectedCid = '';
+          adoptedCid = dec.adoptedCid;
+          cidDriftTicks = 0;
+        } else if (dec.action === 'wait' && allowCidAdopt && inTransition && dec.reason === 'awaiting-user-message') {
+          if (++cidDriftTicks > 40) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow, adoptBinding: 'no-user-message' });
         }
       }
-      const st = __glmReadPage(beforeUsers, beforeAnswers);
       const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
       if (st.login) return __glmError('login-required', { adoptedCid, page: snap });
       // 页面四类判定：正常消息数 / 多 1 条同摘要重复发送 / 额外非本任务消息→页面干扰
       if (st.users > beforeUsers + 1) {
         let extraSame = false;
-        if (st.users === beforeUsers + 2 && promptFp) {
+        if (st.users === beforeUsers + 2 && promptFnv) {
           const extraNode = st.userNodes[beforeUsers + 1];
-          extraSame = !!extraNode && __glmFp(extraNode.innerText || '') === promptFp;
+          const exNorm = extraNode ? __glmNorm(extraNode.innerText || '') : '';
+          extraSame = !!extraNode && exNorm.length === promptLen && exNorm.slice(0, 64) === promptPrefix && __glmFp(extraNode.innerText || '') === promptFnv;
         }
         if (extraSame) duplicateSend = true;
         else return __glmError('page-user-interference', { phase: 'blocked_page-interference', adoptedCid, page: snap });
@@ -847,6 +956,21 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
     const phase = fin.stopped ? 'stopped' : (fin.users <= beforeUsers ? 'send-lost' : (fin.answersCount <= beforeAnswers ? 'sent-no-reply' : 'generating'));
     return __glmError('reply-timeout', { text: last, adoptedCid, phase, page: snapFin });
   })()`;
+  return expr;
+}
+
+export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expectedCid = '', opts = {}) {
+  const allowStoppedDebounce = baseline.stoppedDebounce === true;
+  const expr = buildWaitForReplyExpr({
+    timeoutMs: Math.max(30, timeoutSec) * 1000,
+    allowCidAdopt: !!(opts && opts.allowCidAdopt === true),
+    bindingFp: String((opts && opts.sendBinding && opts.sendBinding.sentPromptFingerprint) || ''),
+    beforeUsers: baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0,
+    beforeAnswers: baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0,
+    expectedCid: String(expectedCid || ''),
+    promptText: baseline.promptText || baseline.prompt || baseline.instruction || '',
+    allowStoppedDebounce,
+  });
   const wait = JSON.parse(await evaluate(wsUrl, expr, Math.max(60, timeoutSec) + 30));
   if (wait.ok) return wait;
   const msg = wait.error === 'login-required'
@@ -865,6 +989,8 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
     err.code = wait.error === 'reply-timeout' ? 'reply-timeout' : wait.error;
   }
   err.errorCode = err.code;
+  err.adoptedCid = String(wait.adoptedCid || '');
+  err.adoptBinding = String(wait.adoptBinding || '');
   err.phase = wait.phase || (wait.error === 'page-user-interference' ? 'blocked_page-interference' : (wait.error === 'login-required' ? 'blocked_login' : ''));
   err.page = wait.page || null;
   err.observedGenerating = !!wait.observedGenerating;
@@ -879,6 +1005,7 @@ export async function probePageReply(wsUrl, { baseline = {}, expectedCid = '', p
   const beforeUsers = Number(baseline.beforeUsers ?? baseline.userMsgBaseline ?? 0) || 0;
   const beforeAnswers = Number(baseline.beforeAnswers ?? baseline.assistantMsgBaseline ?? 0) || 0;
   const promptFp = promptText ? fnvPromptText(promptText) : '';
+  const promptNorm = promptText ? normalizePromptForFp(promptText) : '';
   const expr = `(() => {
     ${URL_PARSE_SOURCE}
     ${ANSWER_EXTRACT_SOURCE}
@@ -887,6 +1014,8 @@ export async function probePageReply(wsUrl, { baseline = {}, expectedCid = '', p
     const beforeAnswers = ${beforeAnswers};
     const expectedCid = ${jsString(String(expectedCid || ''))};
     const promptFp = ${jsString(promptFp)};
+    const promptLen = ${Number(promptNorm.length)};
+    const promptPrefix = ${jsString(promptNorm.slice(0, 64))};
     const st = __glmReadPage(beforeUsers, beforeAnswers);
     const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
     const pageCid = (typeof parseChatUrl === 'function') ? parseChatUrl(location.href).cid : '';
@@ -896,7 +1025,8 @@ export async function probePageReply(wsUrl, { baseline = {}, expectedCid = '', p
       let extraSame = false;
       if (st.users === beforeUsers + 2 && promptFp) {
         const extraNode = st.userNodes[beforeUsers + 1];
-        extraSame = !!extraNode && __glmFp(extraNode.innerText || '') === promptFp;
+        const exNorm = extraNode ? __glmNorm(extraNode.innerText || '') : '';
+        extraSame = !!extraNode && exNorm.length === promptLen && exNorm.slice(0, 64) === promptPrefix && __glmFp(extraNode.innerText || '') === promptFp;
       }
       classification = extraSame ? 'duplicate-send-detected' : 'page-user-interference';
     } else if (st.users <= beforeUsers) classification = 'send-lost';
@@ -950,6 +1080,7 @@ export async function pageSnapshot(wsUrl, baseline = {}) {
 }
 
 export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = '', opts = {}) {
+  if (typeof opts.onBeforeSubmit === 'function') await opts.onBeforeSubmit();
   const started = await startPrompt(wsUrl, prompt, expectedCid);
   if (!started.ok) {
     if (started.error === 'login-required') throw new Error('登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。');
@@ -960,7 +1091,7 @@ export async function sendPrompt(wsUrl, prompt, timeoutSec = 600, expectedCid = 
   if (typeof opts.onStarted === 'function') await opts.onStarted(started);
   const reply = typeof opts.waitReply === 'function'
     ? await opts.waitReply(wsUrl, started, timeoutSec, expectedCid)
-    : await waitForReply(wsUrl, started, timeoutSec, expectedCid);
+    : await waitForReply(wsUrl, started, timeoutSec, expectedCid, opts);
   return { ...reply, startedUrl: started.url, beforeUsers: started.beforeUsers, beforeAnswers: started.beforeAnswers };
 }
 
@@ -995,64 +1126,117 @@ async function clearFailedUploads(wsUrl) {
   } catch { /* 清理失败不阻断主错误 */ }
 }
 
-export async function uploadFilesViaSequence(wsUrl, absFiles) {
-  for (const f of absFiles) {
-    if (!fs.existsSync(f)) throw new Error('文件不存在：' + f);
-    const st = fs.statSync(f);
-    if (!st.isFile()) throw new Error('不是文件：' + f);
-    if (st.size > 20 * 1024 * 1024) throw new Error('文件超过 20MB：' + f);
-  }
-  const waitCard = `(async () => {
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const readCards = () => [...document.querySelectorAll('.upload-card')]
-      .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())
-      .filter(Boolean);
-    let retried = 0;
-    for (let i = 0; i < 100; i++) {
-      const cards = readCards();
-      if (!cards.length) { await sleep(500); continue; }
-      const failed = cards.find(t => /上传失败/.test(t));
-      if (failed) {
-        if (retried >= 1) return JSON.stringify({ ok: false, error: 'upload-failed', cards });
-        const cardEl = [...document.querySelectorAll('.upload-card')]
-          .find(c => /上传失败/.test(c.innerText || ''));
-        let btn = null;
-        if (cardEl) {
-          btn = [...cardEl.querySelectorAll('button, a, span, div')]
-            .find(el => /^重试$/.test((el.innerText || '').trim()) && (el.offsetWidth || el.offsetHeight));
-        }
-        if (!btn) return JSON.stringify({ ok: false, error: 'upload-failed-no-retry', cards });
+// 0.10.1：上传适配器（把页面 DOM 能力注入 upload-pipeline 纯逻辑）。
+function makeUploadAdapter(wsUrl, opts = {}) {
+  const asJson = (raw) => {
+    try { return typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return raw; }
+  };
+  return {
+    now: typeof opts.now === 'function' ? opts.now : () => Date.now(),
+    sleep: typeof opts.sleep === 'function' ? opts.sleep : ((ms) => new Promise((r) => setTimeout(r, ms))),
+    onEvent: typeof opts.onEvent === 'function' ? opts.onEvent : () => {},
+    async setFiles(paths) {
+      const commands = [
+        { method: 'DOM.getDocument', params: { depth: 0 } },
+        { method: 'DOM.querySelector', params: { nodeId: '${prev.result.root.nodeId}', selector: 'input.file-input' } },
+        { method: 'DOM.setFileInputFiles', params: { files: paths, nodeId: '${prev.result.nodeId}' } },
+      ];
+      const out = await runCommandsFile(wsUrl, commands, 30);
+      const q = out[1];
+      const set = out[2];
+      if (q && q.error) throw new Error('找不到文件输入框：' + JSON.stringify(q.error));
+      if (set && set.error) throw new Error('投递文件失败：' + JSON.stringify(set.error));
+    },
+    async readCards() {
+      const raw = await evaluate(wsUrl, `(() => [...document.querySelectorAll('.upload-card')].map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean))()`, 15);
+      const arr = asJson(raw);
+      return Array.isArray(arr) ? arr : [];
+    },
+    async clickRetry(file) {
+      const want = JSON.stringify({ base: String(file.base || '').slice(0, 48), full: String(file.base || '') });
+      const raw = await evaluate(wsUrl, `(() => {
+        const want = ${want};
+        const cards = [...document.querySelectorAll('.upload-card')];
+        const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const cand = cards.find(c => { const t = norm(c.innerText); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
+        if (!cand) return 'no-card';
+        const btn = [...cand.querySelectorAll('button, a, span, div')].find(el => /^重试$/.test(String(el.innerText || '').trim()) && (el.offsetWidth || el.offsetHeight))
+          || [...cand.querySelectorAll('button, a, span, div')].find(el => /重试/.test(String(el.innerText || '').trim()));
+        if (!btn) return 'no-button';
         btn.click();
-        retried++;
-        await sleep(2000);
-        continue;
-      }
-      if (cards.some(t => /上传中|上传\\s*\\d+\\s*%/.test(t))) { await sleep(500); continue; }
-      return JSON.stringify({ ok: true, cards });
-    }
-    return JSON.stringify({ ok: false, error: 'upload-timeout', cards: readCards() });
-  })()`;
+        return 'clicked';
+      })()`, 15);
+      return String(asJson(raw)) === 'clicked';
+    },
+    async deleteCard(file) {
+      const want = JSON.stringify({ base: String(file.base || '').slice(0, 48), full: String(file.base || ''), label: sizeLabel(file.size || 0) });
+      const raw = await evaluate(wsUrl, `(() => {
+        const want = ${want};
+        const cards = [...document.querySelectorAll('.upload-card')];
+        const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const cand = cards.find(c => { const t = norm(c.innerText); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
+        if (!cand) return 'no-card';
+        const clsOf = (el) => String((el.className && el.className.baseVal) || el.className || '');
+        const del = [...cand.querySelectorAll('button, a, span, div, svg, i')].find(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el)));
+        if (!del) return 'no-delete';
+        del.click();
+        return 'deleted';
+      })()`, 15);
+      return String(asJson(raw)) === 'deleted';
+    },
+    async clearAll() {
+      try {
+        await evaluate(wsUrl, `(() => {
+          const clsOf = (el) => String((el.className && el.className.baseVal) || el.className || '');
+          let clicked = 0;
+          for (let round = 0; round < 60; round++) {
+            const cards = [...document.querySelectorAll('.upload-card')];
+            if (!cards.length) break;
+            let any = false;
+            for (const cand of cards) {
+              const del = [...cand.querySelectorAll('button, a, span, div, svg, i')].find(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el)));
+              if (del) { del.click(); clicked++; any = true; break; }
+            }
+            if (!any) break;
+          }
+          const input = document.querySelector('input.file-input');
+          if (input) { try { input.value = ''; } catch { /* ignore */ } }
+          return clicked;
+        })()`, 20);
+      } catch { /* best effort */ }
+    },
+    async detectUploadWaf() {
+      try {
+        const raw = await evaluate(wsUrl, `(() => { try { const es = performance.getEntriesByType('resource') || []; return es.filter((e) => String(e.name || '').includes('chat_upload') && Number(e.responseStatus) === 405).slice(-10).map((e) => ({ url: String(e.name || '').split('?')[0].slice(0, 200), status: Number(e.responseStatus) || 0, at: Math.round(Number(e.startTime) || 0) })); } catch (err) { return []; } })()`, 5);
+        const arr = asJson(raw);
+        const hits = Array.isArray(arr) ? arr : [];
+        return { waf405: hits.length > 0, hits };
+      } catch { return { waf405: false, hits: [] }; }
+    },
+  };
+}
 
-  let last = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await new Promise((r) => setTimeout(r, attempt === 0 ? 1200 : 2000));
-    await clearFailedUploads(wsUrl);
-    const commands = [
-      { method: 'DOM.getDocument', params: { depth: 0 } },
-      { method: 'DOM.querySelector', params: { nodeId: '${prev.result.root.nodeId}', selector: 'input.file-input' } },
-      { method: 'DOM.setFileInputFiles', params: { files: absFiles, nodeId: '${prev.result.nodeId}' } },
-    ];
-    const out = await runCommandsFile(wsUrl, commands, 30);
-    const q = out[1];
-    const set = out[2];
-    if (q && q.error) throw new Error('找不到文件输入框：' + JSON.stringify(q.error));
-    if (set && set.error) throw new Error('投递文件失败：' + JSON.stringify(set.error));
-    const card = JSON.parse(await evaluate(wsUrl, waitCard, 75));
-    if (card.ok) return card.cards;
-    last = card;
+export async function uploadFilesViaSequence(wsUrl, absFiles, opts = {}) {
+  const list = normalizeUploadFiles(absFiles);
+  for (const f of list) {
+    if (!fs.existsSync(f.path)) throw new Error('文件不存在：' + f.path);
+    const st = fs.statSync(f.path);
+    if (!st.isFile()) throw new Error('不是文件：' + f.path);
+    if (st.size > 20 * 1024 * 1024) throw new Error('文件超过 20MB：' + f.path);
   }
-  await clearFailedUploads(wsUrl);
-  throw new Error('附件上传失败：' + ((last && last.error) || 'unknown') + ' ' + JSON.stringify((last && last.cards) || []));
+  await new Promise((r) => setTimeout(r, 800));
+  const adapter = makeUploadAdapter(wsUrl, opts);
+  // 0.10.2 R2：扩大资源计时缓冲并在每轮上传前清空旧条目，避免 chat_upload HTTP 405 证据被默认缓冲/上一轮残留淹没。
+  try {
+    await evaluate(wsUrl, `(() => { try { if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(1000); if (performance.clearResourceTimings) performance.clearResourceTimings(); } catch (e) {} return true; })()`, 5);
+  } catch { /* ignore */ }
+  // 0.10.2 P1-3：clearBeforeStart=true 让流水线在首批投递前先 clearAll 清理复用页残留失败卡（含 200ms 等待）。
+  const cards = await runUploadPipeline(list, adapter, {
+    timeoutSec: Math.max(30, Number(opts.timeoutSec) || 900),
+    onEvent: opts.onEvent,
+    clearBeforeStart: true,
+  });
+  return cards;
 }
 
 export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, beforeSend, expectedCid = '', opts = {}) {
@@ -1061,7 +1245,7 @@ export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, 
   }
   const before = await pageStatus({ wsUrl });
   if (!before.modelDeep) await ensureDeepModel(wsUrl);
-  const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)));
+  const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)), { timeoutSec, onEvent: opts.onEvent });
   await beforeSend();
   const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid, opts);
   return { text: reply.text, cards, elapsedSec: reply.elapsedSec, startedUrl: reply.startedUrl || '', adoptedCid: reply.adoptedCid || '' };

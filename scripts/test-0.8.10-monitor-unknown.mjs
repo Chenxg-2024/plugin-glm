@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configureTaskStorage, createTask, updateTask, mutateTasks, getTask } from './lib/task-store.mjs';
-import { reconcileTaskDelivery, configurePageStateTest, configureRecoverTest } from './lib/server-tools.mjs';
+import { reconcileTaskDelivery, configurePageStateTest, configureRecoverTest, configureRecoverCollectorTest } from './lib/server-tools.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(ROOT, 'output', 'tmp', 'test-unknown-'));
@@ -13,6 +13,8 @@ configureRecoverTest({
   findExisting: async () => ({ id: 'fake-page', webSocketDebuggerUrl: 'ws://fake-page', url: 'https://chatglm.cn/main/alltoolsdetail?cid=' + CID }),
 });
 configurePageStateTest(() => ({ ok: false, error: 'simulated-unknown' }));
+// 仅隔离后台 collector 定时器（断言不变：任务状态由 reconcileTaskDelivery 本身体现，无需真实等待 120s 超时链）。
+configureRecoverCollectorTest({ run: async () => {} });
 try {
   await createTask({ taskId: 'u1', agentId: 'unknown-test', status: 'queued' });
   await updateTask('u1', { status: 'running', targetId: 'fake-page', conversationId: CID, phase: 'generating' });
@@ -28,5 +30,6 @@ try {
 } finally {
   configurePageStateTest(null);
   configureRecoverTest(null);
+  configureRecoverCollectorTest(null);
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }

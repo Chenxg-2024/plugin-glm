@@ -25,6 +25,8 @@ const make = async (agentId, phase) => {
 
 const claimed = await make('fixture-claimed', 'claimed');
 const sending = await make('fixture-sending', 'sending');
+// 0.10.2：sending 无 sendSubmitAt/sendBinding 属上传/发送前窗口（可安全重排）；本用例验证“已落盘正向提交标记”的保守 blocked 分支。
+await mutateTasks((d) => { const x = d.tasks[sending]; if (x) x.sendSubmitAt = OLD; });
 const recovered = await recoverInterruptedTasks();
 const c = getTask(claimed);
 const s = getTask(sending);

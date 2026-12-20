@@ -27,7 +27,7 @@ ok('p1-1-import-closeManagedTab', /closeManagedTab,\s*\n/.test(srv), 'agent-sess
 ok('p1-1-safe-helper', /async function closeManagedTabSafely/.test(srv) && !/try \{ await closeManagedTab\(/.test(srv), 'helper + no raw try');
 ok('p1-2-scheduler-dedup', /dedup:\s*false/.test(sch) && /reason:\s*'retry'/.test(sch), 'scheduler retry args');
 ok('p1-2-resume-filter', /t\.reason === 'retry'/.test(srv) && /t\.reason === 'queue-wait'/.test(srv), 'resume filter');
-ok('p1-sending-before-send', /async function markTaskSending/.test(srv) && /await markTaskSending\(args\.taskId, await ensureNotGenerating\([^)]*\)\);\s*\n\s*const started = await startPrompt/.test(srv) && /await markTaskSending\(selfTask\.taskId, await ensureNotGenerating\([^)]*\)\)/.test(srv), 'sending before send');
+ok('p1-sending-before-send', /async function markTaskSending/.test(srv) && /await markTaskSending\(args\.taskId, await ensureNotGenerating\([^)]*\)\);\s*\n\s*(?:await ensureModelReadyForSend\([^\n]*\n\s*)?(?:await updateTask\(args\.taskId, \{ sendSubmitAt:[^\n]*\n\s*)?const started = await startPrompt/.test(srv) && /await markTaskSending\(selfTask\.taskId, await ensureNotGenerating\([^)]*\)\)/.test(srv), 'sending before send');
 ok('p1-sending-fail-closed', /sending-persist-failed/.test(srv) && /userMsgBaseline/.test(srv) && /assistantMsgBaseline/.test(srv) && /generating-unknown/.test(srv) && /buttonPresent === false/.test(srv), 'sending persist fail-closed + baseline + probe fail-closed');
 ok('p2-12-half-block', /answer-stopped/.test(page) && /state\.stopped/.test(srv) && /assistantMsgBaseline/.test(srv) && /stopped:/.test(srv), 'stopped-half blocked + assistant baseline');
 ok('p1-sync-heartbeat', /LOCAL_TASKS\.add\(syncTask\.taskId\)/.test(srv) && /startTaskHeartbeat\(syncTask\.taskId\)/.test(srv) && /LOCAL_TASKS\.delete\(syncTask\.taskId\)/.test(srv), 'sync heartbeat + LOCAL_TASKS');
@@ -59,7 +59,7 @@ ok('s2-local-origin-exists', fs.existsSync(path.join(ROOT, 'scripts', 'lib', 'lo
 const recStart = srv.indexOf('export async function reconcileTaskDelivery');
 const recEnd = srv.indexOf('export async function markTaskDelivered');
 const recSlice = recStart >= 0 && recEnd > recStart ? srv.slice(recStart, recEnd) : '';
-ok('c2-no-watchdog-resend', recSlice.length > 0 && !/startPrompt/.test(recSlice) && !/resumeAttempts/.test(recSlice) && /markTaskRetry\(/.test(recSlice) && /recover-wait|retrying/.test(recSlice), 'reconcile no startPrompt; recoverable retry/recover-wait (0.10.0)');
+ok('c2-no-watchdog-resend', recSlice.length > 0 && !/startPrompt/.test(recSlice) && !/resumeAttempts/.test(recSlice) && /markTaskRetry\(/.test(recSlice) && /recover-wait|retrying/.test(recSlice), 'reconcile no startPrompt; recoverable retry/recover-wait (0.10.1)');
 const recovStart = store.indexOf('export async function recoverInterruptedTasks');
 const recovEnd = store.indexOf('export async function reconcileOrphansAtStart');
 const recovSlice = recovStart >= 0 && recovEnd > recovStart ? store.slice(recovStart, recovEnd) : '';

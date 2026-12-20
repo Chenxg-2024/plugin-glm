@@ -6,19 +6,37 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FILE = path.join(ROOT, 'output', 'task-results-cache.json');
 const DEFAULT_TTL_SEC = 900;
+// 0.10.2 R5 性能：结果缓存文件可达数 MB，reconcile/patrol 会对每个 done 任务读取缓存；
+// 原实现每次 getResult 都 readFileSync+JSON.parse 整文件（实测 3s CPU profile 中 2.1s 在 cache read/write），
+// 这里按 (size,mtimeMs) 签名做进程内缓存，写后同步更新内存；外部改写（签名变化）自动重读。
+let MEM = { sig: '', data: null };
 
+function fileSig() {
+  try { const st = fs.statSync(FILE); return st.size + ':' + st.mtimeMs; } catch { return 'missing'; }
+}
 function read() {
+  const sig = fileSig();
+  if (MEM.data && MEM.sig === sig) return MEM.data;
   try {
     const d = JSON.parse(fs.readFileSync(FILE, 'utf8').replace(/^\uFEFF/, ''));
-    if (!d || typeof d !== 'object' || !d.results || typeof d.results !== 'object') return { version: 1, results: {} };
+    if (!d || typeof d !== 'object' || !d.results || typeof d.results !== 'object') {
+      MEM = { sig, data: { version: 1, results: {} } };
+      return MEM.data;
+    }
+    MEM = { sig, data: d };
     return d;
-  } catch { return { version: 1, results: {} }; }
+  } catch {
+    const empty = { version: 1, results: {} };
+    if (sig === 'missing') MEM = { sig, data: empty };
+    return empty;
+  }
 }
 function write(d) {
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
   const tmp = FILE + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, FILE);
+  MEM = { sig: fileSig(), data: d };
 }
 function prune(d, ttlSec = DEFAULT_TTL_SEC) {
   const now = Date.now();

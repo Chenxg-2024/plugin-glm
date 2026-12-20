@@ -1,4 +1,4 @@
-// 0.10.0 安装器/自检/退出码/Chrome profile 复用 P0 测试（全部在临时目录副本，不触碰真实宿主或运行实例）。
+// 0.10.1 安装器/自检/退出码/Chrome profile 复用 P0 测试（全部在临时目录副本，不触碰真实宿主或运行实例）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -376,7 +376,7 @@ try {
   ok('installer-menu-six-options', /Show-Menu/.test(instText) && /1\. 受管安装/.test(instText) && /2\. 独立安装/.test(instText) && /3\. 仅自检/.test(instText) && /4\. 预演/.test(instText) && /5\. 帮助/.test(instText) && /0\. 退出/.test(instText) && /非法输入超过 3 次/.test(instText));
   ok('install-bat-thin-wrapper-conditional-pause', /%~dp0install\.ps1" %\*/.test(batText) && /if "%~1"=="" goto noargs/.test(batText) && /pause/.test(batText) && /exit \/b %ERRORLEVEL%/.test(batText) && /:rc7/.test(batText), batText);
   ok('installer-chrome-profile-preserve-logic', /Get-ProfileSnapshot/.test(instText) && /chrome-profile-config-modified/.test(instText) && /config\.json-modified/.test(instText) && /kept byte-for-byte; Chrome profile reused/.test(instText) && /output\/profile\.json are preserved byte-for-byte/.test(instText));
-  ok('node-version-0.10.0', readJson(path.join(ROOT, 'package.json')).version === '0.10.0' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.10.0');
+  ok('node-version-0.11.0', readJson(path.join(ROOT, 'package.json')).version === '0.11.0' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.11.0');
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }
