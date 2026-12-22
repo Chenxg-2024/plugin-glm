@@ -2,7 +2,13 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.11.0` · [English](README.en.md)
+当前版本：`0.11.3` · [English](README.en.md)
+
+> 0.11.3：评审会话失效热修——`glm_review` canonical 评审会话已绑定但页面历史为空/失效时，发送前自动新建空白会话并归档旧 binding（审计 `review-session-auto-rotated`；失败拒绝发送）；有历史消息时等待渲染后再发；`retry-scheduled` 同状态日志去重；review-reuse 22/22、scheduler 134/134、monitor 三套、auto-recovery 16/16、window-control 36/36 通过；11 工具、v0.5 协议、`schemaVersion:2`、ALM v1.4 manifest 不变。
+
+> 0.11.2：窗口管控 P0 热修——按 queued/running 任务的 agent/cid 保护会话页（含 all 复检，长回复等待不再被 idle 回收）；禁止“注销不关页”（草稿/恢复旧页保留登记，建页登记失败即关页并审计）；外部用户页（external/never/anchor）只读保留不计预算，插件外域页按空闲/超限回收关闭（默认先查可见/焦点）；上限按 CDP 目标窗口受管+孤儿页与登记表较大者校验（排除已登记 never/anchor、优先调用方 windowId），先释放空闲 spare 再排队；恢复只复用同 cid 插件可回收页（优先本 agent、其次无主）并回写归属；`reconcileTaskDelivery` 跳过 `running+retrying` 退避任务修复 page-lost 死循环（hardTimeoutSec>0 超期落 timeout 终态）。36 项测试（锁测试 28 项：released 独占 rename+wx 接管与过期 `.released-*` 清理）；含运行期调度器 tick 60s 节流任务过期收尾（心跳新鲜不误杀）、同内容 review 挂接去重、窗口池优先校准与单窗口整合；11 工具、v0.5 协议、`schemaVersion:2`、ALM v1.4 manifest 不变。
+
+> 0.11.1：Done/改名可靠性修复——任务 Done 只应用一次（`doneAppliedAt/doneApplyResult`，旧任务/会话移走/无 cid 自动跳过）；`glm_mark_done`/`claimAndApplyDone` 绑定 `expectedCid`，`markAgentDone` 校验 cid 与 `createdBy=mcp`，不误改新会话/外部会话；改名严格校验选中行、cid 与弹窗初始标题并回读保存结果，所有失败出口关闭弹窗、失败留痕；重名加唯一后缀，失败进入 `titleRepair` 由巡检同 cid 退避修复（用户改标题/会话移走/超限放弃）。11 工具、v0.5 协议与 `schemaVersion:2` 不变。
 
 > 0.11.0：ALM `alm-mcp-v1` v1.4 合规（`native`/`B` pause-resume）：manifest v1.4（`node` 直接 lifecycle、入口真实 sha256、`identity.mode:"nonce"`、`queue.persistence output/queue.json`、最小权限 `network.loopback`+`fs.plugin_root`、11 工具能力清单）；端口以 `mcp-plugin.json` 为权威（默认 9030，ALM 沙箱可随机回环端口，`config.json` 冲突 fail-closed exit 2）；配置驱动 production/isolated（isolated 零副作用：不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`）；`/health` 增 `plugin/version/pid/port/root/mode/state/paused`（有 `ALM_MCP_NONCE` 时返回 `nonceHash`）；`POST /__glm/control` + `output/control.token` 支持 pause/resume/stop（暂停期 `tools/call` 返回 `-32000 paused-by-user`、`output/queue.json` 完整队列快照、`output/lifecycle-state.json` 持久化、pid/端口不变、resume 恢复缺失 queued/retrying 不重发 running/已发送；stop 清理 run.json/control.token 保留 lifecycle-state/queue）。11 工具、v0.5 协议与 `schemaVersion:2` 不变。
 
@@ -71,7 +77,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.11.0）
+## 委托任务与页面状态（0.11.3）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

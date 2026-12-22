@@ -257,7 +257,8 @@ try {
     configureDiagnosticsStorage({ dir: path.join(RTMP, 'diagnostics'), lockFile: path.join(RTMP, 'diagnostics.lock'), logFile: path.join(RTMP, 'scheduler.log') });
     const launched2 = [];
     configureLaunchTest((t) => { launched2.push(t.taskId); });
-    const oldTs = '2026-12-19T00:00:00.000Z';
+    // 0.11.2：过期收尾启用后，重启 fixture 需在 taskMaxTtlSec 内（5 分钟前），仍大于 60s 心跳阈值。
+    const oldTs = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     await createTask({ taskId: 'restart-q-sending', agentId: 'ag-r', kind: 'ask', prompt: 'p', status: 'queued', phase: 'queued', resumePhase: 'sending', createdAt: oldTs, heartbeatAt: oldTs });
     await createTask({ taskId: 'restart-run-sending', agentId: 'ag-r2', kind: 'ask', prompt: 'p', status: 'running', phase: 'sending', createdAt: oldTs, heartbeatAt: oldTs });
     await createTask({ taskId: 'restart-run-uploading', agentId: 'ag-r3', kind: 'ask', prompt: 'p', status: 'running', phase: 'uploading', createdAt: oldTs, heartbeatAt: oldTs });

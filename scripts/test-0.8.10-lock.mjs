@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acquireFileLock } from './lib/file-lock.mjs';
+import { acquireFileLock, cleanupReleasedLockArtifacts } from './lib/file-lock.mjs';
 import { configureTaskStorage, createTask, getTask } from './lib/task-store.mjs';
 import { configureTestStorage, allocateSessionCode } from './lib/agent-sessions.mjs';
 import { configureTabStorage, mutateTabs } from './lib/tab-registry.mjs';
@@ -14,6 +14,26 @@ let fail = 0;
 const ok = (name, cond, extra = '') => { if (cond) { pass++; console.log('PASS', name); } else { fail++; console.log('FAIL', name, extra); } };
 const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { const e = Date.now() + ms; while (Date.now() < e) { /* wait */ } } };
 const oldDate = new Date(Date.now() - 20000);
+
+// 0.11.2（R5 P2）：过期 .released-* 临时锁文件低频清理（>5min 的删除；新鲜/无关文件/目录不动）
+{
+  const nowSweep = Date.now();
+  const files = new Map([
+    ['tasks.json.lock.released-111-a', { mtimeMs: nowSweep - 600000, isFile: () => true }],
+    ['agents.json.lock.released-222-b', { mtimeMs: nowSweep - 600000, isFile: () => true }],
+    ['tabs.json.lock.released-333-c', { mtimeMs: nowSweep - 1000, isFile: () => true }],
+    ['keep.txt', { mtimeMs: nowSweep - 600000, isFile: () => true }],
+    ['dir.lock.released-dir', { mtimeMs: nowSweep - 600000, isFile: () => false }],
+  ]);
+  const removedNames = [];
+  const fakeFs = {
+    readdirSync: () => [...files.keys()],
+    statSync: (p) => files.get(path.basename(String(p))),
+    unlinkSync: (p) => { const k = path.basename(String(p)); if (!files.has(k)) throw new Error('ENOENT'); files.delete(k); removedNames.push(k); },
+  };
+  const swept = cleanupReleasedLockArtifacts({ dir: 'fake-dir', now: nowSweep, maxAgeMs: 300000, maxFiles: 20, fsOps: fakeFs });
+  ok('released-artifact-sweep', swept.removed === 2 && swept.failed === 0 && removedNames.sort().join(',') === 'agents.json.lock.released-222-b,tasks.json.lock.released-111-a' && files.has('tabs.json.lock.released-333-c') && files.has('keep.txt') && files.has('dir.lock.released-dir'), JSON.stringify({ swept, removedNames, left: [...files.keys()] }));
+}
 
 // ---------- tasks.json 旧四例 ----------
 const taskFile = path.join(TMP, 'tasks.json');
@@ -57,14 +77,21 @@ try { fs.unlinkSync(taskLock); } catch { /* ignore */ }
 // ---------- shared 模块 ----------
 const base = path.join(TMP, 'shared.lock');
 const logs = [];
-const clear = () => { try { fs.unlinkSync(base); } catch { /* ignore */ } };
+// 0.11.2：safe-delete 限流下 unlink 可能被拒，锁释放允许落在 released 标记上（下一 acquire 原地复用）。
+const clear = () => {
+  try { fs.unlinkSync(base); } catch { /* ignore */ }
+  if (fs.existsSync(base)) {
+    try { fs.writeFileSync(base, JSON.stringify({ pid: 0, at: 0, released: true }), 'utf8'); } catch { /* ignore */ }
+  }
+};
 const baseLog = (ev) => logs.push(ev);
 
 clear();
 let rel = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 500, retryMs: 10, log: baseLog });
 const got = fs.existsSync(base);
 rel();
-ok('shared-normal', got && !fs.existsSync(base), 'acquire/release');
+const normalAfter = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+ok('shared-normal', got && (!fs.existsSync(base) || (normalAfter && normalAfter.released === true)), JSON.stringify({ exists: fs.existsSync(base), after: normalAfter }));
 
 writeLock(base, { pid: 0, at: 0, released: true }, false);
 rel = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 300, retryMs: 10, log: baseLog });
@@ -263,9 +290,64 @@ const relCorrupt = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs:
 fs.writeFileSync(base, '{broken-json', 'utf8');
 logs.length = 0;
 relCorrupt();
-ok('shared-release-corrupt', !fs.existsSync(base) && logs.some((x) => x.action === 'lock-release-corrupt'), JSON.stringify(logs));
+const corruptAfter = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+ok('shared-release-corrupt', (!fs.existsSync(base) || (corruptAfter && corruptAfter.released === true)) && logs.some((x) => x.action === 'lock-release-corrupt'), JSON.stringify({ exists: fs.existsSync(base), after: corruptAfter }));
+
+// 0.11.2 R4 P2-B：released 锁由独占 rename + wx 接管；锁为当前 pid，且不产生超过 1 个接管临时文件
+{
+  clear();
+  const releaseDenied = { unlinkSync: (p) => { if (String(p) === base) { const e = new Error('EACCES safe-delete'); e.code = 'EACCES'; throw e; } return fs.unlinkSync(p); } };
+  const rel1 = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 300, retryMs: 10, fsOps: releaseDenied, log: baseLog });
+  rel1();
+  const mid = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+  logs.length = 0;
+  const beforeRel1 = new Set(fs.readdirSync(path.dirname(base)).filter((n) => n.startsWith(path.basename(base) + '.released-')));
+  let rel2 = null;
+  let took = false;
+  try { rel2 = acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 400, retryMs: 10, log: baseLog }); took = true; } catch { took = false; }
+  const after = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+  const leakedNow = fs.readdirSync(path.dirname(base)).filter((n) => n.startsWith(path.basename(base) + '.released-'));
+  const newRel1 = leakedNow.filter((n) => !beforeRel1.has(n));
+  const okRel = took && mid && mid.released === true && after && Number(after.pid) === process.pid && after.released !== true && newRel1.length <= 1 && logs.some((x) => x.action === 'lock-takeover' && x.mode === 'released-rename');
+  ok('released-takeover-exclusive-rename', !!okRel, JSON.stringify({ took, mid, after, newRel1, leakedNow, logs }));
+  if (rel2) rel2();
+  try { fs.unlinkSync(base); } catch { /* ignore */ }
+}
+
+// 0.11.2 R4 P2-B：released 接管时若第三方已用 wx 新建活锁，不得覆盖（超时失败并保留对方锁）
+{
+  clear();
+  fs.writeFileSync(base, JSON.stringify({ pid: 0, at: 0, released: true }), 'utf8');
+  logs.length = 0;
+  const beforeRel2 = new Set(fs.readdirSync(path.dirname(base)).filter((n) => n.startsWith(path.basename(base) + '.released-')));
+  let wxCalls = 0;
+  const fsRaceWx = {
+    openSync: (p, flag, ...rest) => {
+      if (String(p) === base && flag === 'wx') {
+        wxCalls++;
+        if (wxCalls === 2) {
+          fs.writeFileSync(base, JSON.stringify({ pid: process.pid, at: Date.now(), fake: true }), 'utf8');
+          const e = new Error('EEXIST'); e.code = 'EEXIST'; throw e;
+        }
+      }
+      return fs.openSync(p, flag, ...rest);
+    },
+  };
+  let blocked = false;
+  try { acquireFileLock({ lockPath: base, label: 'shared', timeoutMs: 220, retryMs: 10, samePidTakeover: false, deadPidTakeover: false, fsOps: fsRaceWx, log: baseLog }); }
+  catch (e) { blocked = /锁超时/.test(String(e && e.message || e)); }
+  const after = (() => { try { return JSON.parse(fs.readFileSync(base, 'utf8')); } catch { return null; } })();
+  const leakedNow = fs.readdirSync(path.dirname(base)).filter((n) => n.startsWith(path.basename(base) + '.released-'));
+  const newRel2 = leakedNow.filter((n) => !beforeRel2.has(n));
+  ok('released-wx-eexist-keeps-winner', blocked && wxCalls >= 2 && after && after.fake === true && Number(after.pid) === process.pid && newRel2.length <= 1 && logs.some((x) => x.action === 'lock-takeover-abandoned' && x.reason === 'wx-eexist'), JSON.stringify({ blocked, wxCalls, after, newRel2, leakedNow, logs }));
+  try { fs.unlinkSync(base); } catch { /* ignore */ }
+}
 
 // ---------- agents.json / tabs.json 集成 ----------
+const releasedOrGone = (p) => {
+  if (!fs.existsSync(p)) return true;
+  try { const j = JSON.parse(fs.readFileSync(p, 'utf8')); return !!(j && j.released === true); } catch { return false; }
+};
 const agentsFile = path.join(TMP, 'agents.json');
 configureTestStorage({ file: agentsFile, noLock: false });
 fs.mkdirSync(path.dirname(agentsFile), { recursive: true });
@@ -274,7 +356,7 @@ writeLock(agentsFile + '.lock', { pid: 999999, at: Date.now() }, false);
 let agentCode = '';
 let agentOk = false;
 try { agentCode = allocateSessionCode(); agentOk = /^\d{4,5}$/.test(String(agentCode)); } catch { agentOk = false; }
-ok('agents-dead-pid-fresh-takeover', agentOk && !fs.existsSync(agentsFile + '.lock'), 'code=' + agentCode);
+ok('agents-dead-pid-fresh-takeover', agentOk && releasedOrGone(agentsFile + '.lock'), 'code=' + agentCode);
 
 const tabsFile = path.join(TMP, 'tabs.json');
 configureTabStorage({ file: tabsFile, noLock: false });
@@ -283,7 +365,7 @@ fs.writeFileSync(tabsFile, JSON.stringify({ version: 1, lastReclaimAt: '', tabs:
 writeLock(tabsFile + '.lock', { pid: 999999, at: new Date().toISOString() }, false);
 let tabsOk = false;
 try { mutateTabs((d) => { d.lastReclaimAt = new Date().toISOString(); }); tabsOk = true; } catch { tabsOk = false; }
-ok('tabs-dead-pid-fresh-takeover', tabsOk && !fs.existsSync(tabsFile + '.lock'), 'tabs lock takeover');
+ok('tabs-dead-pid-fresh-takeover', tabsOk && releasedOrGone(tabsFile + '.lock'), 'tabs lock takeover');
 
 console.log(JSON.stringify({ pass, fail }));
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }

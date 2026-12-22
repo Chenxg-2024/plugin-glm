@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { listTargets, closeTarget, getWindowForTarget, evaluate } from './cdp.mjs';
-import { tabsHealth, touchTab, unregisterTab, readMeta, readTabs, adoptStartupPage, adoptLegacyNtp, isInFlight, registerTab } from './tab-registry.mjs';
+import { tabsHealth, touchTab, unregisterTab, readMeta, patchMeta, readTabs, adoptStartupPage, adoptLegacyNtp, isInFlight, registerTab } from './tab-registry.mjs';
 import { closeManagedTab, probeTabState, listAgentRecords } from './agent-sessions.mjs';
 import { readTasks, scanOrphansPeriodic } from './task-store.mjs';
 import { readGuardState, readLedger } from './chrome-guard.mjs';
@@ -96,14 +96,22 @@ async function pageActivity(ws) {
 async function consolidateRegisteredWindows(now, targets, tasks) {
   const tabs = tabsHealth().tabs || {};
   const busyAgents = new Set();
+  const busyCids = new Set();
   for (const t of Object.values(tasks || {})) {
-    if (t && ['queued', 'running'].includes(String(t.status || ''))) busyAgents.add(String(t.agentId || ''));
+    if (t && ['queued', 'running'].includes(String(t.status || ''))) {
+      busyAgents.add(String(t.agentId || ''));
+      const cid = String(t.cid || t.conversationId || '');
+      if (cid) busyCids.add(cid);
+    }
   }
   const groups = new Map();
   for (const target of targets) {
     const meta = tabs[target.id];
     if (!meta || meta.reclaimPolicy === 'never') continue;
+    if (String(meta.createdBy || '') === 'external' || String(meta.source || '') === 'external') continue;
+    if (meta.purpose === 'anchor') continue;
     if (meta.agentId && busyAgents.has(String(meta.agentId))) continue;
+    if (meta.cid && busyCids.has(String(meta.cid))) continue;
     let w = 0;
     try { w = await getWindowForTarget(target.id); } catch { continue; }
     if (!w) continue;
@@ -116,7 +124,9 @@ async function consolidateRegisteredWindows(now, targets, tasks) {
     list,
     latest: Math.max(...list.map((x) => Date.parse(x.meta.lastActiveAt || x.meta.createdAt || '') || 0)),
   }));
-  entries.sort((a, b) => (b.list.length - a.list.length) || (b.latest - a.latest));
+  const metaNow = readMeta();
+  const preferred = new Set([...(Array.isArray(metaNow.windowPool) ? metaNow.windowPool.map(Number) : []), Number(metaNow.anchorWindowId) || 0].filter(Boolean));
+  entries.sort((a, b) => (Number(preferred.has(b.w)) - Number(preferred.has(a.w))) || (b.list.length - a.list.length) || (b.latest - a.latest));
   const canonical = entries[0].w;
   let closed = 0;
   for (const e of entries.slice(1)) {
@@ -126,6 +136,9 @@ async function consolidateRegisteredWindows(now, targets, tasks) {
       if (ok) closed++;
     }
     log({ action: 'window-consolidate', windowId: e.w, canonical, closed: e.list.length });
+  }
+  if (closed > 0) {
+    try { patchMeta({ windowPool: [canonical], anchorWindowId: canonical }); } catch { /* ignore */ }
   }
   return closed;
 }
@@ -316,12 +329,14 @@ export async function tick(now = Date.now()) {
   try { await calibrateTabWindows(); } catch { /* ignore */ }
   let adopted = 0;
   try { adopted = await adoptUnmanagedChatPages(now, targets); } catch { /* ignore */ }
+  // 0.11.2（并入 0.11.3 范围）：窗口数硬管控——活跃任务期间也合并多余插件窗口（跳过活跃任务页/外部页）。
+  let consolidated = 0;
+  try { consolidated = await consolidateRegisteredWindows(now, targets, tasks); } catch { /* ignore */ }
   if (active) {
     // 0.8.10-fixed：有活动任务时不再全局跳过回收；只回收“所属 agent 无 queued/running”的空闲页。
     const closed = await closeIdlePages(now, targets, tasks);
-    return { ok: true, partial: 'active-tasks', adopted, closed, closedWindows: 0, consolidated: 0, orphans: [] };
+    return { ok: true, partial: 'active-tasks', adopted, closed, closedWindows: 0, consolidated, orphans: [] };
   }
-  const consolidated = await consolidateRegisteredWindows(now, targets, tasks);
   const closed = await closeIdlePages(now, targets, tasks);
   let remaining = [];
   try { remaining = (await listTargets()).filter((t) => t.type === 'page'); } catch { /* ignore */ }

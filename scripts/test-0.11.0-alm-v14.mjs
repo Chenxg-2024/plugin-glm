@@ -1,4 +1,4 @@
-// 0.11.0 alm-mcp-v1 v1.4 native/B 合规：manifest/health/identity/nonce/isolated/pause-resume/queue/control/stop 契约测试
+// 0.11.3 alm-mcp-v1 v1.4 native/B 合规：manifest/health/identity/nonce/isolated/pause-resume/queue/control/stop 契约测试
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -107,7 +107,7 @@ try {
   const lc = mf.lifecycle || {};
   const stepShaOk = ['start', 'stop', 'pause', 'resume'].every((k) => lc[k] && lc[k].command === 'node' && lc[k].cwd === '.' && fs.existsSync(path.join(ROOT, lc[k].args[0])) && sha256(fs.readFileSync(path.join(ROOT, lc[k].args[0]))) === lc[k].sha256);
   const noShell = !/(cmd\.exe|powershell|pwsh|\.cmd|\.bat|\.ps1)/i.test(JSON.stringify([lc, mf.installer || {}]));
-  ok('manifest-v14-fields', mf.schema === 1 && mf.id === 'plugin-glm' && mf.version === '0.11.0' && pkg.version === '0.11.0' && mf.transport === 'remote' && mf.port === 9030 && mf.url === 'http://127.0.0.1:9030/mcp'
+  ok('manifest-v14-fields', mf.schema === 1 && mf.id === 'plugin-glm' && mf.version === '0.11.3' && pkg.version === '0.11.3' && mf.transport === 'remote' && mf.port === 9030 && mf.url === 'http://127.0.0.1:9030/mcp'
     && mf.health && mf.health.expect === 200 && mf.health.sameOrigin === true && mf.health.expectBody.plugin === 'plugin-glm'
     && mf.pauseMode === 'native' && mf.pauseLevel === 'B' && mf.identity && mf.identity.mode === 'nonce'
     && Array.isArray(mf.permissions) && mf.permissions.join(',') === 'network.loopback,fs.plugin_root'
@@ -128,13 +128,13 @@ try {
   const startMs = Date.now() - tStart;
   const j1 = h1.json || {};
   const expectNonce1 = sha256(Buffer.from(nonce1 + ':plugin-glm:' + mf1.version + ':' + srv1.pid + ':' + port1));
-  ok('isolated-health-fields-nonce-mode', h1.status === 200 && j1.plugin === 'plugin-glm' && j1.version === '0.11.0' && j1.pid === srv1.pid && j1.port === port1 && j1.ready === true && j1.mode === 'isolated' && j1.state === 'running' && j1.paused === false && j1.nonceHash === expectNonce1 && path.resolve(j1.root).toLowerCase() === fs.realpathSync.native(root1).toLowerCase(), JSON.stringify({ j1, srvPid: srv1.pid, expectNonce1 }).slice(0, 600));
+  ok('isolated-health-fields-nonce-mode', h1.status === 200 && j1.plugin === 'plugin-glm' && j1.version === '0.11.3' && j1.pid === srv1.pid && j1.port === port1 && j1.ready === true && j1.mode === 'isolated' && j1.state === 'running' && j1.paused === false && j1.nonceHash === expectNonce1 && path.resolve(j1.root).toLowerCase() === fs.realpathSync.native(root1).toLowerCase(), JSON.stringify({ j1, srvPid: srv1.pid, expectNonce1 }).slice(0, 600));
   ok('isolated-start-fast', startMs < 8000, startMs + 'ms');
 
   const init1 = await httpJson(port1, 'POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   const list1 = await httpJson(port1, 'POST', '/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const names1 = (list1.json && list1.json.result && list1.json.result.tools || []).map((t) => t.name);
-  ok('protocol-initialize-and-tools', init1.status === 200 && init1.json.result.protocolVersion === '2024-11-05' && init1.json.result.serverInfo.name === 'plugin-glm' && init1.json.result.serverInfo.version === '0.11.0'
+  ok('protocol-initialize-and-tools', init1.status === 200 && init1.json.result.protocolVersion === '2024-11-05' && init1.json.result.serverInfo.name === 'plugin-glm' && init1.json.result.serverInfo.version === '0.11.3'
     && names1.length === 11 && mf.capabilities.tools.every((n) => names1.includes(n)) && list1.json.result.tools.every((t) => t.inputSchema && (t.inputSchema.type === 'object' || t.inputSchema.properties)), JSON.stringify({ proto: init1.json && init1.json.result && init1.json.result.protocolVersion, names1 }).slice(0, 500));
   const tcIso = await httpJson(port1, 'POST', '/mcp', { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'glm_status', arguments: {} } });
   ok('isolated-tools-call-blocked-32000', tcIso.status === 200 && tcIso.json && tcIso.json.error && tcIso.json.error.code === -32000 && tcIso.json.error.message === 'isolated-mode' && tcIso.json.error.data && tcIso.json.error.data.reason === 'isolated-mode', JSON.stringify(tcIso.json));

@@ -15,7 +15,7 @@ const ARGS = process.argv.slice(2);
 const FRESH = ARGS.includes('--fresh') || ARGS.includes('--full') || ARGS.includes('--no-cache');
 const SERIAL = ARGS.includes('--serial');
 const CONC_ARG = ARGS.find((a) => a.startsWith('--concurrency='));
-const RUNNER_VERSION = '0.11.0-fast-parallel-v1';
+const RUNNER_VERSION = '0.11.3-fast-parallel-v1';
 const CASES = [
   { name: 'test-0.8.10-repair.mjs' },
   { name: 'test-0.8.10-lock.mjs' },
@@ -43,6 +43,8 @@ const CASES = [
   { name: 'test-0.10.1-page-probe.mjs' },
   { name: 'test-0.10.1-consistency.mjs' },
   { name: 'test-0.11.0-alm-v14.mjs' },
+  { name: 'test-0.11.1-rename-recovery.mjs' },
+  { name: 'test-0.11.2-window-control.mjs' },
 ];
 const SKIP_TOP = new Set(['.git', 'output', 'config.json', 'node_modules', 'history', 'trash', 'docs']);
 const COPY_DIRS = ['scripts', 'programfiles', 'dev'];

@@ -2,6 +2,28 @@
 
 > Public repository artifact. The public package is generated from the development tree with internal docs/configs removed; its contents differ from the internal release archive even when the version string is the same.
 
+## 0.11.3 (2026-12-22)
+
+- Stale review-session self-healing: before sending, canonical `plugin-review-*` sessions bound to a conversationId whose page renders no history are rotated automatically to a fresh blank chat; the old binding is archived and `review-session-auto-rotated` is audited; rotation failure fails closed with `review-session-rotate-failed` instead of sending to the stale conversation; conversations with history are awaited to render before baseline capture.
+- Log storm fix: `retry-scheduled` events are deduplicated per task signature (phase/errorCode/attempts/eligibleAt).
+- Tests: `test-0.8.10-review-reuse.mjs` adds stale-rotation and retry-log-dedupe static checks; review-reuse 22/22, scheduler 134/134, monitor suites exit 0, auto-recovery 16/16, window-control 36/36 pass. Residuals: post-send target-closed still uses recover-wait; Chrome restart root cause not yet investigated. 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest unchanged.
+
+## 0.11.2 (2026-12-21)
+
+- Window-control P0 hotfix: `decideReclaim`/`reclaimTabs` protect session pages whose agent/cid has queued/running tasks (aligned with the idle watchdog's busy-agent protection); long replies waiting longer than `idleCloseMinutes` are no longer reclaimed as idle. Execution re-checks the fresh active-task set before closing.
+- Registry integrity: `registerTab` failure after page creation closes the page, writes a `create-page-register-failed` audit and throws; reclaim draft/unreadable branches and recover-old-page branches never `unregisterTab` a live page (registration is kept so caps count it and later reclaim can retry); foreign-domain pages stay registered with `reclaimPolicy:"never"`; recovery first reuses a registered live page with the same cid.
+- Cap accounting: page creation checks the larger of live chatglm pages (CDP) and `tabs.json` managed count against `maxChatTabsPerWindow` (6); at the limit idle spares are released first, then creation fails with `page-budget-full` and queues instead of overflowing with orphan tabs.
+- page-lost loop fix: `reconcileTaskDelivery` skips `running+retrying` backoff tasks instead of treating them as running-hung every 5s (which reset `eligibleAt` and incremented `retryAttempts` forever); backoff tasks are left to the scheduler's `eligibleAt` gate.
+- Tests: new `scripts/test-0.11.2-window-control.mjs` (36 checks) + `scripts/test-0.8.10-lock.mjs` (28 checks, incl. exclusive released-lock takeover and stale `.released-*` artifact sweep); full suite 28 files. 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest/isolated/port parameterization unchanged.
+
+## 0.11.1 (2026-12-21)
+
+- Done application is idempotent: completed tasks record `doneAppliedAt`/`doneApplyResult`; `resumeDoneApplies` no longer re-applies historical `doneRequested` tasks every 60s; old tasks without cid or whose session has moved are marked skipped once (`done-apply-skipped`).
+- Session binding: `claimAndApplyDone` passes `expectedCid`/`taskId`; `glm_mark_done` accepts optional `expectedCid` and returns `skipped:"session-moved"` without touching the page or ledger on mismatch; `markAgentDone` verifies `conversationId` and `createdBy=mcp` so external/user sessions are never renamed.
+- Reliable rename UI: `renameSession` requires a unique selected row, matching URL cid and stable row index/title, verifies the rename modal's initial title equals the target row title, waits for an enabled confirm, reads back the saved title/cid, and closes any plugin-owned rename modal in every failure path (`cancel`/`Esc`/close/overlay fallback); slow scan bounded to 25s.
+- Auditable, bounded retry: `markAgentDone`/`autoRenameSession` log `rename-ok`/`rename-failed` with source and keepTitle; non-retryable errors stop immediately; retryable errors retry the same target title up to 3 times with readback; collisions get a unique `-HHmm` suffix; failures persist `titleRepair` and patrol's `processPendingTitleRepairs` retries for the same cid with backoff, dropping on moved session/user-changed title/attempt limit and protecting the page while pending.
+- Tests: new `scripts/test-0.11.1-rename-recovery.mjs` (20 checks); full suite 27 files. 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest/isolated/port parameterization and rollback compatibility unchanged.
+
 ## 0.11.0 (2026-12-20)
 
 - ALM `alm-mcp-v1` v1.4 compliance (`native`/`B` pause-resume): manifest v1.4 with `node` lifecycle entries (start/stop/pause/resume, real entry sha256, no shell wrappers), `pauseMode:"native"`, `pauseLevel:"B"`, `identity.mode:"nonce"`, `queue.persistence` at `output/queue.json`, minimal permissions `network.loopback` + `fs.plugin_root`, `envPassthrough:[]`, 11-tool capability list, omitted `skill/agents/admission/installer`.
@@ -32,7 +54,7 @@
 - Fast checks: `scripts/run-tests.mjs` runs the 25-file regression suite in parallel sandboxes with content-addressed cache (`--fresh/--full/--serial/--concurrency=N`); `scripts/consistency-fast.mjs` runs version/skill/ledger/package/public + child/parent governance in parallel (≤1.5s budget, `--equiv` serial-equivalence, logs to `docs/reviews/v0.10.1/consistency*.log`).
 - Observability/health: `/health` adds `chrome`, `probe`, `cache`, `tasks{queued,running,retrying,blocked,exhausted}`, `blockedTasks`; tasks add `progress/upload/autoRecovery/recoveryHistory/recentEvents/sendBinding`; legacy error codes normalized on read/migration; legacy duplicate blocked tasks merged once (`legacyMergeDone`) with `glm_wait/glm_status` following the kept task; ALM managed-directory install + lifecycle verification.
 
-## 0.11.0 (2026-12-19)
+## 0.11.3 (2026-12-19)
 
 - Scheduler/task-lifecycle P0 (0.10.0, collaboration protocol v0.5): recoverable states (`running+retrying`, `blocked_login/model/runtime/page-interference`, `running+recover-wait`), `glm_cancel`, `glm_decide_duplicate`, `ok/pending/result` response semantics, duplicate key with realpath+size+sha256 and same-key done reuse/attach, priority aging/starvation guard, lease CAS/heartbeat takeover, `hardTimeoutSec` timeout, redacted diagnostics (`output/diagnostics`, lock + capacity), `/health.scheduler` metrics and `logBytes.diagnostics`, stop exports `output/rollback-pending-tasks.json` summaries. Chrome profile P0: upgrades/install preserve existing `config.json` Chrome profile parameters and `output/profile.json` byte-for-byte, never clear them; legacy aliases and launcher-state fallback supported.
 - Installer (0.10.0): read-only 8-item pre-write self-check fail-closed with last-line JSON (exit 7), post-install verification exit 8 (managed = files/version only, rolled back by ALM; standalone no rollback + file list), exit 43 distinguishes `legacy-plugin-running`/`port-occupied`/`instance-running` using target config `mcpHost/mcpPort`, `-SelfCheckOnly`, interactive six-item menu only for no-arg TTY, `MANIFEST.sha256` generated into zip and offline verified.

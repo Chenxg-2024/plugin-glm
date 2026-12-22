@@ -220,9 +220,17 @@ ok('no-full-sidebar-scan', autoSection.length > 0 && !autoSection.includes('list
   ok('rename-owned-flag-reset',
     renameFnSlice.includes('rename-modal-open-user')
     && renameFnSlice.includes('window.__glmRenameOwned = renameVisible();')
-    && /finally\s*\{\s*window\.__glmRenameOwned = renameVisible\(\);\s*\}/.test(renameFnSlice)
+    && renameFnSlice.includes('closeOwnedRenameModal')
+    && /finally\s*\{[\s\S]*closeOwnedRenameModal[\s\S]*window\.__glmRenameOwned = renameVisible\(\);/.test(renameFnSlice)
     && !renameFnSlice.includes('window.__glmRenameOwned = false'),
     'renameSession owned semantics not visibility-bound');
+  ok('rename-selection-and-modal-verification',
+    renameFnSlice.includes("error: 'rename-target-mismatch'")
+    && renameFnSlice.includes("error: 'save-failed'")
+    && renameFnSlice.includes("error: 'scan-timeout'")
+    && renameFnSlice.includes("error: 'no-confirm'")
+    && renameFnSlice.includes('modalInitial'),
+    'renameSession selection/modal/save verification missing');
   ok('fast-rename-static', renameFnSlice.includes('sidebar-recent__row--selected') && renameFnSlice.includes("error: 'cid-not-found'") && renameFnSlice.includes('renameVisible()'));
 }
 ok('user-count-no-probe',
@@ -558,7 +566,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
 
 ok('sse-capacity', mcpServer.includes('function sseMaxClients') && mcpServer.includes('sseClients: sseClients.size') && !mcpServer.includes('const SSE_MAX') && mcpServer.includes('Number(c.sseMaxClients)'), 'sse capacity not configurable');
 ok('status-cache-readonly', (server.match(/markCachedDelivered\(/g) || []).length === 1 && !server.includes("markTaskDelivered(task.taskId, 'poll')"), 'glm_status(taskId) must not mark delivered');
-ok('version-0.11.0', pkg.version === '0.11.0', String(pkg.version));
+ok('version-0.11.3', pkg.version === '0.11.3', String(pkg.version));
 
 console.log(JSON.stringify({ pass, fail }));
 process.exitCode = fail ? 1 : 0;

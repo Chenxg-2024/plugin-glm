@@ -1,4 +1,4 @@
-// 单一 MCP 服务（Streamable HTTP）：127.0.0.1:<manifest port>/mcp（0.11.0：端口参数化 + ALM alm-mcp-v1 v1.4 native/B）
+// 单一 MCP 服务（Streamable HTTP）：127.0.0.1:<manifest port>/mcp（0.11.1：端口参数化 + ALM alm-mcp-v1 v1.4 native/B）
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -621,7 +621,7 @@ server.listen(PORT, HOST, async () => {
     log('scheduler loop start failed: ' + schedulerLastError);
   }
   // 0.8.9：启动后补登记记录里的 targetId，再启动 watchdog（每 15s 空闲回收/adopt/孤儿扫描）。
-  // 0.11.0：暂停态启动不安排启动钩子，首次 resume 时再补启动（生产模式）。
+  // 0.11.1：暂停态启动不安排启动钩子，首次 resume 时再补启动（生产模式）。
   let backgroundHooksScheduled = false;
   const runBackgroundHooks = () => {
     adoptRecordedTabs()

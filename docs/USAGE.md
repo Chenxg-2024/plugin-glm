@@ -1,8 +1,12 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.11.0`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.11.3`。English: [USAGE.en.md](USAGE.en.md)。
 
-> 0.11.0：ALM v1.4 `native`/`B` lifecycle（`node` 直接 start/stop/pause/resume、`identity.mode:"nonce"`、`output/queue.json` 完整队列快照与 `output/lifecycle-state.json`）；端口以 `mcp-plugin.json` 为权威（config 冲突 fail-closed exit 2）；隔离沙箱零副作用（不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`）；`/health` 增 `plugin/version/pid/port/root/mode/state/paused` 与 `nonceHash`；安装/升级/回滚仍由 ALM 或用户本人执行。
+> 0.11.3：评审会话失效热修（发送前自动检测 canonical `plugin-review-*` 空/失效会话并自动换新+归档旧 binding；有历史消息等待渲染；`retry-scheduled` 日志去重）；其余能力同 0.11.2。
+
+> 0.11.2：窗口管控 P0 热修（按 queued/running 任务 agent/cid 保护会话页、禁止注销不关页、外部用户页只读保留不计预算/插件外域页按回收关闭并先查可见焦点、建页按目标窗口 CDP 受管+孤儿页与登记表较大者校验上限、恢复只复用同 cid 插件可回收页并回写归属、`reconcileTaskDelivery` 跳过 `running+retrying` 退避任务修复 page-lost 死循环、hardTimeoutSec>0 超期落 timeout 终态；任务过期收尾 running/queued 60 分钟、recover-wait 30 分钟、blocked 24 小时自动 timeout+审计，同 agent review 未终态挂接复用防重影；插件窗口单窗口整合、不碰用户窗口；锁文件 released 标记复用）；11 工具、v0.5 协议、`schemaVersion:2`、ALM v1.4 manifest 不变。
+
+> 0.11.1：Done/改名可靠性修复（Done 只应用一次并绑定目标 cid、改名校验选中行/初始标题/保存回读、失败关闭弹窗并自动修复、重名加唯一后缀、用户改标题/会话移走不覆盖）；其余能力沿用 0.11.0：ALM v1.4 `native`/`B` lifecycle（`node` 直接 start/stop/pause/resume、`identity.mode:"nonce"`、`output/queue.json` 完整队列快照与 `output/lifecycle-state.json`）；端口以 `mcp-plugin.json` 为权威（config 冲突 fail-closed exit 2）；隔离沙箱零副作用（不启 Chrome/后台循环/子进程/外部 HTTP，`tools/call` 返回 `-32000 isolated-mode`）；`/health` 增 `plugin/version/pid/port/root/mode/state/paused` 与 `nonceHash`；安装/升级/回滚仍由 ALM 或用户本人执行。
 > 0.10.1：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置；`install.ps1 -Managed/-DryRun/-DataDir/-SelfCheckOnly`、写入前 8 项只读自检（退出码 7/8/43 适用路径）、`/health` 新指标与 `logBytes.diagnostics`、`MANIFEST.sha256`、任务可恢复状态与重复任务决策。**升级不清空既有 Chrome profile 配置**（`config.json`/`output/profile.json` 原样复用）。
 > 0.9.0：可由 `agent-local-memory`（ALM）受管安装/托管启动，也支持无 ALM 时预置到 `%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm`；`install.ps1 -Managed/-DryRun/-DataDir`、`/health` 身份/调度字段、`stop.bat` 非交互幂等。
 

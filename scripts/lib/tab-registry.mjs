@@ -173,6 +173,8 @@ export function touchTab(targetId, patch = {}) {
     if (patch.windowId !== undefined) d.tabs[id].windowId = Number(patch.windowId) || 0;
     if (patch.renamePendingUntil !== undefined) d.tabs[id].renamePendingUntil = String(patch.renamePendingUntil || '');
     if (patch.renameStartedAt !== undefined) d.tabs[id].renameStartedAt = String(patch.renameStartedAt || '');
+    if (patch.purpose !== undefined) d.tabs[id].purpose = String(patch.purpose);
+    if (patch.reclaimPolicy !== undefined) d.tabs[id].reclaimPolicy = String(patch.reclaimPolicy);
     return d.tabs[id];
   });
 }

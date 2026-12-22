@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.11.0",
+  "version": "0.11.3",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",
@@ -108,6 +108,8 @@
     "scripts/test-0.10.1-page-probe.mjs",
     "scripts/test-0.10.1-upload.mjs",
     "scripts/test-0.11.0-alm-v14.mjs",
+    "scripts/test-0.11.1-rename-recovery.mjs",
+    "scripts/test-0.11.2-window-control.mjs",
     "scripts/test-0.8.10-allocation.mjs",
     "scripts/test-0.8.10-autonomy.mjs",
     "scripts/test-0.8.10-fixtures.mjs",

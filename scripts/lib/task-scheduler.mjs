@@ -6,9 +6,10 @@ import { fileURLToPath } from 'node:url';
 import {
   readTasks, claimTask, takeoverExpiredLeases, finalizeTask, pruneTasks, updateTask,
   completeTask, normalizeTaskStatus, PHASE_BY_STATUS, TERMINAL_STATES, markTaskRetry, scanOrphansPeriodic,
-  taskCacheRevision, taskStoragePath,
+  taskCacheRevision, taskStoragePath, expireStaleTasks,
 } from './task-store.mjs';
 import { planScheduleRust } from './scheduler-core.mjs';
+import { cleanupReleasedLockArtifacts } from './file-lock.mjs';
 import { writeDiagnostic, getDiagnosticsStats, diagnosticsBytes } from './task-diagnostics.mjs';
 import { appendJsonLog } from './log-rotate.mjs';
 
@@ -42,6 +43,7 @@ const state = {
   lastRecoveryAction: '',
   lastDiagId: '',
   lastPruneAt: 0,
+  lastExpireSweepAt: 0,
   runner: null,
   probeBlocked: null,
   skipTaskIds: null,
@@ -54,7 +56,7 @@ let notifyTimer = null;
 export function configureSchedulerTest(overrides = null) {
   testOverride = overrides && typeof overrides === 'object' ? overrides : null;
   if (testOverride && testOverride.resetState) {
-    state.lastPruneAt = 0; state.lastOrphanScanAt = 0; state.agedPromoted = 0; state.starvationForced = 0;
+    state.lastPruneAt = 0; state.lastOrphanScanAt = 0; state.lastExpireSweepAt = 0; state.agedPromoted = 0; state.starvationForced = 0;
     state.lastRecoveryAction = ''; state.lastDiagId = ''; state.lastError = '';
   }
 }
@@ -343,12 +345,29 @@ export async function runSchedulerTick({
   const cfg = readSchedulerConfig();
   const tickAt = new Date(now).toISOString();
   const result = {
-    at: tickAt, tookOver: [], timedOut: [], pruned: 0, probed: 0, selected: [], started: [],
+    at: tickAt, tookOver: [], timedOut: [], expired: [], pruned: 0, probed: 0, selected: [], started: [],
     agedPromoted: 0, starvationForced: 0, metrics: null,
   };
   const runnerFn = runner === undefined ? state.runner : (typeof runner === 'function' ? runner : null);
   const probeFn = probeBlocked === undefined ? state.probeBlocked : (typeof probeBlocked === 'function' ? probeBlocked : null);
   try {
+    // 0) 运行期任务生命周期过期收尾 + released 临时锁文件低频清理（60s 节流；启动恢复前 resumeOrphanedTasks 另有一次同步清扫）。
+    if (!state.lastExpireSweepAt || now - state.lastExpireSweepAt >= 60000) {
+      state.lastExpireSweepAt = now;
+      try {
+        const sweep = await expireStaleTasks({ now });
+        if (sweep && Array.isArray(sweep.expired)) result.expired = sweep.expired;
+      } catch (e) { state.lastError = String((e && e.message) || e).slice(0, 200); }
+      try {
+        const cleaned = cleanupReleasedLockArtifacts({ dir: path.join(ROOT, 'output'), now });
+        if (cleaned && (cleaned.removed || cleaned.failed)) {
+          result.releasedArtifacts = cleaned;
+          appendJsonLog(path.join(ROOT, 'output', 'scheduler.log'), {
+            ts: new Date(now).toISOString(), action: 'released-artifact-sweep', removed: cleaned.removed, failed: cleaned.failed,
+          }, { rootDir: path.join(ROOT, 'output') });
+        }
+      } catch (e) { state.lastError = String((e && e.message) || e).slice(0, 200); }
+    }
     // 1) 租约接管 + 周期孤儿扫描（发送前 retrying / 已发送分流 / 心跳与 owner 存活复核）。
     try {
       result.tookOver = await takeoverExpiredLeases({ now, deadMs: cfg.deadOwnerLeaseMs, silentMs: cfg.silentLeaseMs });

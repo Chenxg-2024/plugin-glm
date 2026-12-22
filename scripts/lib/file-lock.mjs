@@ -4,6 +4,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+let lastReleaseFailLogAt = 0;
+let lastMarkerLogAt = 0;
+
+// 0.11.2（R5 P2）：低频回收 released 接管产生的过期临时锁文件（*.lock.released-*），
+// 由调度器 60s 节流段调用：仅删 mtime 超过 maxAgeMs（默认 5 分钟）的普通文件、每轮最多 maxFiles 个；新鲜文件与无关文件不动。
+export function cleanupReleasedLockArtifacts({ dir = '', now = Date.now(), maxAgeMs = 300000, maxFiles = 20, fsOps = null } = {}) {
+  const F = fsOps || fs;
+  if (!dir) return { ok: false, removed: 0, failed: 0 };
+  let names = [];
+  try { names = F.readdirSync(dir); } catch { return { ok: false, removed: 0, failed: 0 }; }
+  const cutoff = now - Math.max(0, Number(maxAgeMs) || 300000);
+  const cap = Math.max(1, Number(maxFiles) || 20);
+  let removed = 0;
+  let failed = 0;
+  let tried = 0;
+  for (const name of names) {
+    if (!/\.lock\.released-/.test(name)) continue;
+    if (tried >= cap) break;
+    const full = path.join(dir, name);
+    let st = null;
+    try { st = F.statSync(full); } catch { continue; }
+    if (!st || typeof st.isFile === 'function' && !st.isFile()) continue;
+    if (Number(st.mtimeMs || 0) > cutoff) continue;
+    tried++;
+    try { F.unlinkSync(full); removed++; } catch { failed++; }
+  }
+  return { ok: true, removed, failed };
+}
+
 function sleepSync(ms) {
   if (!ms) return;
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
@@ -82,15 +111,9 @@ export function acquireFileLock({
   }
 
   function cleanupArtifacts() {
-    try {
-      const dir = path.dirname(lockPath);
-      const base = path.basename(lockPath);
-      for (const name of F.readdirSync(dir)) {
-        if (name.startsWith(base + '.takeover-') || name.startsWith(base + '.stale-')) {
-          try { F.unlinkSync(path.join(dir, name)); } catch { /* best effort */ }
-        }
-      }
-    } catch { /* best effort */ }
+    // 0.11.2：不再在锁热路径批量 unlink 历史 .stale/.takeover 文件。
+    // 外部 safe-delete 每轮删除限额 50 时，批量 unlink 会持续失败并刷 lock-release-failed；
+    // 释放改为原地 released 标记复用，残留的历史文件不再新增、锁功能不受影响。
   }
 
   function makeRelease() {
@@ -106,22 +129,93 @@ export function acquireFileLock({
         const pid = Number(cur.info.pid) || 0;
         if (pid && pid !== process.pid) { emit({ action: 'lock-release-foreign', pid }); return; }
       }
-      try { F.unlinkSync(lockPath); cleanupArtifacts(); return; } catch (e) {
-        emit({ action: 'lock-release-failed', error: String((e && e.message) || e) });
+      try { F.unlinkSync(lockPath); return; } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (fsOps || Date.now() - lastReleaseFailLogAt >= 60000) { lastReleaseFailLogAt = Date.now(); emit({ action: 'lock-release-failed', error: msg }); }
       }
-      try { F.renameSync(lockPath, lockPath + '.stale-' + Date.now()); cleanupArtifacts(); return; } catch { /* fall through */ }
+      // 删除受限：原地写 released 标记（不 rename 到 .stale、不批量 unlink），后续 acquire 直接原地复用。
       const marker = JSON.stringify({ pid: 0, at: 0, released: true });
       try {
         F.writeFileSync(lockPath, marker, { flag: 'r+' });
         try { F.truncateSync(lockPath, Buffer.byteLength(marker)); } catch { /* ignore */ }
-        emit({ action: 'lock-released-marker' });
+        if (fsOps || Date.now() - lastMarkerLogAt >= 60000) { lastMarkerLogAt = Date.now(); emit({ action: 'lock-released-marker' }); }
       } catch (e2) {
-        emit({ action: 'lock-release-marker-failed', error: String((e2 && e2.message) || e2) });
+        if (!(e2 && e2.code === 'ENOENT')) emit({ action: 'lock-release-marker-failed', error: String((e2 && e2.message) || e2) });
       }
     };
   }
 
   function tryTakeover(mode, expected) {
+    if (mode === 'released') {
+      // 0.11.2（R4 P2-B）：released 锁接管采用独占 rename 语义（只有一个赢家搬走 released 锁），
+      // 赢家再用 O_EXCL('wx') 新建锁，避免两次原地 overwrite 都自认持有。
+      const dst = lockPath + '.released-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      let renamed = false;
+      let renameErr = null;
+      try { F.renameSync(lockPath, dst); renamed = true; } catch (e) { renameErr = e; }
+      if (renamed) {
+        // rename 后复核被搬走的确实是 released 标记；若误搬了别进程刚建的新活锁，尽力归还并放弃。
+        let movedInfo = null;
+        let movedCorrupt = false;
+        try { movedInfo = JSON.parse(F.readFileSync(dst, 'utf8')); } catch { movedCorrupt = true; }
+        const movedReleased = !movedCorrupt && movedInfo && movedInfo.released === true;
+        if (!movedReleased) {
+          try { if (readLock().missing) F.renameSync(dst, lockPath); } catch { /* best effort restore */ }
+          emit({ action: 'lock-takeover-abandoned', mode: 'released-rename', reason: 'not-released', pid: movedInfo && Number(movedInfo.pid) });
+          return { ok: false };
+        }
+        const body = JSON.stringify({ pid: process.pid, at: Date.now() });
+        let fd = -1;
+        try {
+          fd = F.openSync(lockPath, 'wx');
+          try { F.writeSync(fd, body); } finally { F.closeSync(fd); }
+        } catch (e) {
+          try { if (fd >= 0) F.closeSync(fd); } catch { /* ignore */ }
+          try { F.unlinkSync(dst); } catch { /* best effort 一次 */ }
+          if (e && e.code === 'EEXIST') {
+            emit({ action: 'lock-takeover-abandoned', mode: 'released-rename', reason: 'wx-eexist' });
+            return { ok: false };
+          }
+          emit({ action: 'lock-takeover-failed', mode: 'released-wx', error: String((e && e.message) || e) });
+          return { ok: false };
+        }
+        try { F.unlinkSync(dst); } catch { /* best effort 一次；不进热路径批量清理 */ }
+        emit({ action: 'lock-takeover', mode: 'released-rename', exclusive: true });
+        return { ok: true, owned: true };
+      }
+      if (renameErr && renameErr.code !== 'ENOENT') {
+        // rename 也被限制时保守降级：写前两次复核仍为 released、随机错开后再原地写并双回读。
+        const pre = readLock();
+        if (pre.missing || pre.corrupt || !pre.info || pre.info.released !== true) return { ok: false };
+        sleepSync(20 + Math.floor(Math.random() * 41));
+        const pre2 = readLock();
+        if (pre2.missing || pre2.corrupt || !pre2.info || pre2.info.released !== true) return { ok: false };
+        const body = JSON.stringify({ pid: process.pid, at: Date.now() });
+        try {
+          F.writeFileSync(lockPath, body, { flag: 'r+' });
+          try { F.truncateSync(lockPath, Buffer.byteLength(body)); } catch { /* ignore */ }
+        } catch (e) {
+          if (e && e.code === 'ENOENT') return { ok: true, owned: false };
+          emit({ action: 'lock-takeover-failed', mode: 'released-overwrite-fallback', error: String((e && e.message) || e) });
+          return { ok: false };
+        }
+        sleepSync(30 + Math.floor(Math.random() * 61));
+        const postR = readLock();
+        if (!(!postR.missing && !postR.corrupt && postR.info && Number(postR.info.pid) === process.pid)) {
+          emit({ action: 'lock-takeover-lost', mode: 'released-overwrite-fallback', pid: postR.info && Number(postR.info.pid), confirm: 1 });
+          return { ok: false };
+        }
+        sleepSync(40 + Math.floor(Math.random() * 71));
+        const postR2 = readLock();
+        if (!(!postR2.missing && !postR2.corrupt && postR2.info && Number(postR2.info.pid) === process.pid)) {
+          emit({ action: 'lock-takeover-lost', mode: 'released-overwrite-fallback', pid: postR2.info && Number(postR2.info.pid), confirm: 2 });
+          return { ok: false };
+        }
+        emit({ action: 'lock-takeover', mode: 'released-overwrite-fallback', doubleConfirm: true });
+        return { ok: true, owned: true };
+      }
+      return { ok: true, owned: false }; // ENOENT：别人已接管/删除，外层重读
+    }
     const expectedInfo = expected && expected.info ? expected.info : null;
     const expPid = expectedInfo ? Number(expectedInfo.pid) || 0 : 0;
     const dst = lockPath + '.takeover-' + mode + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);

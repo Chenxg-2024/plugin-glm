@@ -118,6 +118,45 @@ export async function createManagedChatPage(options = {}) {
 
 let createPageChain = Promise.resolve();
 
+// 0.11.2：活跃任务保护集（queued/running 任务对应 agentId + cid），供回收/上限判定复用。
+function activeTaskGuard() {
+  const agents = new Set();
+  const cids = new Set();
+  try {
+    const tasks = readTasks().tasks || {};
+    for (const t of Object.values(tasks)) {
+      if (!t || t.mergedInto) continue;
+      const st = String(t.status || '').toLowerCase();
+      if (st !== 'queued' && st !== 'running') continue;
+      const aid = String(t.agentId || '');
+      if (aid) agents.add(aid);
+      const cid = String(t.cid || t.conversationId || '');
+      if (cid) cids.add(cid);
+    }
+  } catch { /* ignore */ }
+  return { agents, cids };
+}
+
+function tabActiveForGuard(tab, guard) {
+  if (!tab || !guard) return false;
+  if (tab.agentId && guard.agents && guard.agents.has(String(tab.agentId))) return true;
+  if (tab.cid && guard.cids && guard.cids.has(String(tab.cid))) return true;
+  return false;
+}
+
+// 0.11.2（评审 P1-1）：实页上限只数“受管页 + 未登记孤儿页”；已登记的 never（外部用户页）与 anchor 不计。
+export function countLiveManagedChatPages(liveTargets = [], tabs = {}) {
+  const regs = tabs || {};
+  let n = 0;
+  for (const t of (Array.isArray(liveTargets) ? liveTargets : [])) {
+    if (!t || t.type !== 'page' || !/chatglm\.cn/i.test(t.url || '')) continue;
+    const reg = regs[t.id];
+    if (reg && (reg.reclaimPolicy === 'never' || reg.purpose === 'anchor')) continue;
+    n++;
+  }
+  return n;
+}
+
 function activeDemandAgents(agentId = '') {
   const set = new Set();
   try {
@@ -188,40 +227,121 @@ export async function acquirePageSlot(agentId = '', { taskId = '', timeoutMs = 1
   }
 }
 
+// 0.11.2（R4 P2-A）：候选插件窗口排序——窗口池/锚点窗口优先 → 页数多 → 最近活跃 → windowId 小；
+// 建页/恢复与窗口合并选定同一 canonical，避免非规范窗口有忙碌页时每轮反复建页/关页。
+export function chooseCalibratedWindow(entries = [], pool = []) {
+  const pref = new Set((Array.isArray(pool) ? pool : []).map(Number).filter(Boolean));
+  const arr = (Array.isArray(entries) ? entries : []).filter((x) => x && Number(x.windowId));
+  arr.sort((a, b) => (Number(pref.has(Number(b.windowId))) - Number(pref.has(Number(a.windowId))))
+    || (Number(b.pages || 0) - Number(a.pages || 0))
+    || (Number(b.latest || 0) - Number(a.latest || 0))
+    || (Number(a.windowId) - Number(b.windowId)));
+  return arr.length ? Number(arr[0].windowId) : 0;
+}
+
 export async function calibrateWindowId() {
   const tabs = tabsHealth().tabs || {};
   let list = [];
   try { list = await listTargets(); } catch { return 0; }
-  for (const t of list) {
+  const pageTargets = (list || []).filter((t) => t && t.type === 'page');
+  const winOf = new Map();
+  const winFor = async (t) => {
+    if (winOf.has(t.id)) return winOf.get(t.id);
+    let w = 0;
+    try { w = await getWindowForTarget(t.id); } catch { /* ignore */ }
+    winOf.set(t.id, w);
+    return w;
+  };
+  const metaNow = readMeta();
+  const pool = [
+    ...(Array.isArray(metaNow.windowPool) ? metaNow.windowPool.map(Number) : []),
+    Number(metaNow.anchorWindowId) || 0,
+  ].filter(Boolean);
+  const prefSet = new Set(pool);
+  // 只收集插件登记页（排除 never/外部页/非 chatglm-newtab 页），按窗口聚合后由 chooseCalibratedWindow 统一排序。
+  const byWin = new Map();
+  for (const t of pageTargets) {
     const meta = tabs[t.id];
     if (!meta || meta.reclaimPolicy === 'never') continue;
+    if (String(meta.createdBy || '') === 'external' || String(meta.source || '') === 'external') continue;
     if (!/chatglm\.cn/i.test(t.url || '') && !/^chrome:\/\/newtab|^about:blank/i.test(t.url || '')) continue;
-    try {
-      const w = await getWindowForTarget(t.id);
-      if (w) return w;
-    } catch { /* ignore */ }
+    const w = await winFor(t);
+    if (!w) continue;
+    let e = byWin.get(w);
+    if (!e) { e = { windowId: w, pages: 0, latest: 0 }; byWin.set(w, e); }
+    e.pages++;
+    const la = Date.parse(meta.lastActiveAt || meta.createdAt || '') || 0;
+    if (la > e.latest) e.latest = la;
+  }
+  const picked = chooseCalibratedWindow([...byWin.values()], pool);
+  if (picked) return picked;
+  // 无插件登记页时，才回退到窗口池/锚点窗口中仍存活的窗口（绝不借用纯用户窗口）。
+  if (prefSet.size) {
+    const alive = new Map();
+    for (const t of pageTargets) {
+      if (!/^https?:|^chrome:\/\/newtab|^about:blank/i.test(t.url || '')) continue;
+      const w = await winFor(t);
+      if (w && prefSet.has(Number(w)) && !alive.has(w)) alive.set(w, { windowId: w, pages: 0, latest: 0 });
+    }
+    const p2 = chooseCalibratedWindow([...alive.values()], pool);
+    if (p2) return p2;
   }
   return 0;
 }
 
-async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new', allowOverBudget = false } = {}) {
+async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new', allowOverBudget = false, windowId: preferredWindowId = 0 } = {}) {
   const cfg = readReclaimConfig();
   const windowCap = Math.max(1, Number(cfg.maxChatTabsPerWindow) || 6);
   const countManaged = () => {
     const t = tabsHealth().tabs || {};
     return Object.values(t).filter((x) => x && x.purpose !== 'anchor' && x.reclaimPolicy !== 'never').length;
   };
+  // 0.11.2（评审 P1-1/P2-B）：上限以 CDP 实际存活 chatglm 页与登记表计数的较大者为准；
+  // 实页只数“受管页 + 未登记孤儿页”，已登记的 never（外部用户页）/anchor 不计；
+  // 目标窗口优先取调用方传入 windowId，其次 anchorWindowId/windowPool[0]；登记页用登记 windowId 缓存，仅未登记页查 CDP。
+  const readLiveChatPages = async (preferredWin = 0) => {
+    try {
+      const live = (await listTargets()).filter((t) => t && t.type === 'page' && /chatglm\.cn/i.test(t.url || ''));
+      const regAll = tabsHealth().tabs || {};
+      const metaNow = readMeta();
+      const pool = Array.isArray(metaNow.windowPool) ? metaNow.windowPool.map(Number).filter(Boolean) : [];
+      const targetWin = Number(preferredWin) || Number(metaNow.anchorWindowId || pool[0] || 0) || 0;
+      const inWindow = [];
+      for (const t of live) {
+        if (targetWin) {
+          const rm = regAll[t.id];
+          if (rm && Number(rm.windowId)) {
+            if (Number(rm.windowId) !== targetWin) continue;
+          } else {
+            try {
+              const w = await getWindowForTarget(t.id);
+              if (w && Number(w) !== targetWin) continue;
+            } catch { /* 无法判断窗口时按目标窗口候选保守计入 */ }
+          }
+        }
+        inWindow.push(t);
+      }
+      return countLiveManagedChatPages(inWindow, regAll);
+    } catch (e) {
+      // 0.11.2（评审 P1-A）：不再静默 null；写审计便于发现实页探测失败（占用回退登记表口径）。
+      try { auditWindow({ action: 'live-chat-pages-probe-failed', error: String((e && e.message) || e).slice(0, 160), preferredWin: Number(preferredWin) || 0 }); } catch { /* ignore */ }
+      return null;
+    }
+  };
+  let liveChatPages = await readLiveChatPages(preferredWindowId);
+  const occupiedManaged = () => Math.max(countManaged(), liveChatPages == null ? 0 : liveChatPages);
   if (allowOverBudget) {
-    // 0.8.10-fixed：会话分配也不得突破窗口上限；external 用户页（reclaimPolicy=never）不计入。
-    if (countManaged() >= windowCap) {
+    // 0.8.10-fixed：会话分配也不得突破窗口上限；external 用户页（reclaimPolicy=never/never/anchor）不计入。
+    if (occupiedManaged() >= windowCap) {
       await releaseIdleSpare();
-      if (countManaged() >= windowCap) {
-        throw new Error('page-budget-full：窗口内插件页已达 ' + windowCap + ' 页（external 用户页不计），任务应排队');
+      liveChatPages = await readLiveChatPages(preferredWindowId);
+      if (occupiedManaged() >= windowCap) {
+        throw new Error('page-budget-full：窗口内插件页已达 ' + windowCap + ' 页（external 用户页/never/anchor 不计），任务应排队');
       }
     }
   }
   const tabs = tabsHealth().tabs || {};
-  const managed = countManaged();
+  const managed = occupiedManaged();
   const demand = activeDemandAgents(agentId);
   const budget = computePageBudget(demand.size, cfg);
   cleanPageSlots(Date.now());
@@ -273,7 +393,14 @@ async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new
       cid: conversationIdFromUrl(page.url || url || ''),
       windowId,
     });
-  } catch { /* 登记失败不影响创建；glm_status 会告警不一致 */ }
+  } catch (e) {
+    // 0.11.2：登记失败必须关页并上抛，禁止留下“活页不在登记表”的孤儿页。
+    try { await closeTarget(page.id); } catch { /* ignore */ }
+    try {
+      auditWindow({ action: 'create-page-register-failed', agentId, targetId: page.id, windowId, url: page.url || url || '', purpose, error: String((e && e.message) || e).slice(0, 160) });
+    } catch { /* ignore */ }
+    throw new Error('register-failed：新建页登记失败，已关闭并拒绝写入');
+  }
   auditWindow({ action: 'create-page', agentId, targetId: page.id, windowId, url: page.url || url || '', purpose });
   try { clearIdleReclaim(agentId); } catch { /* ignore */ }
   return { ...page, windowId };
@@ -846,6 +973,7 @@ export function syncAgentSession(agentId, patch = {}, options = {}) {
     if (patch.batch !== undefined) rec.batch = String(patch.batch);
     if (patch.contextAt !== undefined) rec.contextAt = String(patch.contextAt);
     if (patch.originalTitle !== undefined) rec.originalTitle = String(patch.originalTitle);
+    if (patch.titleRepair !== undefined) rec.titleRepair = (patch.titleRepair && typeof patch.titleRepair === 'object') ? patch.titleRepair : null;
     if (patch.done !== undefined) rec.done = !!patch.done;
     if (patch.doneAt !== undefined) rec.doneAt = String(patch.doneAt);
     if (patch.doneNote !== undefined) rec.doneNote = String(patch.doneNote || '');
@@ -1113,6 +1241,31 @@ function isCrashPage(page) {
   return /chrome:\/\/crash|chrome:\/\/kill/i.test(url) || /Aw,?\s*Snap|崩溃/i.test(title);
 }
 
+// 0.11.2（评审 P1-3）：恢复时只复用插件可回收的已登记页；排除外部用户页/never/anchor/他 agent 占用页。
+// 优先同 agent，其次无主（agentId 为空）的插件页；没有命中返回 null 由调用方新建。
+export function pickRegisteredRecoveryTarget({ tabs = {}, live = [], targetCid = '', agentId = '' } = {}) {
+  const cid = String(targetCid || '');
+  if (!cid) return null;
+  const regs = tabs || {};
+  const alive = new Map((Array.isArray(live) ? live : []).filter((t) => t && t.type === 'page' && t.id).map((t) => [String(t.id), t]));
+  const candidates = [];
+  for (const [rid, meta] of Object.entries(regs)) {
+    if (!meta || String(meta.cid || '') !== cid) continue;
+    if (meta.reclaimPolicy === 'never' || meta.purpose === 'anchor') continue;
+    if (meta.createdBy === 'external' || meta.source === 'external' || meta.source === 'unmanaged') continue;
+    if (meta.createdBy !== undefined && meta.createdBy !== 'plugin') continue;
+    const hit = alive.get(String(rid));
+    if (!hit || isCrashPage(hit) || !/chatglm\.cn/i.test(hit.url || '')) continue;
+    if (conversationIdFromUrl(hit.url) !== cid) continue;
+    candidates.push({ meta, hit });
+  }
+  if (!candidates.length) return null;
+  const own = candidates.find((x) => String(x.meta.agentId || '') === String(agentId || ''));
+  const free = candidates.find((x) => !String(x.meta.agentId || ''));
+  const picked = own || free;
+  return picked ? picked.hit : null;
+}
+
 async function findReusableBlankPage(agentId) {
   try {
     const targets = await listTargets();
@@ -1189,15 +1342,23 @@ export async function ensureAgentPage(agentId, options = {}) {
     const targetCid = rec.conversationId;
     const oldTargetId = rec.targetId || '';
     let page = null;
+    // 0.11.2：优先复用“已登记且存活、cid 相同”的页面，避免旧指针失效时反复新建同会话副本。
+    // 评审 P1-3：只复用插件可回收页（排除外部用户页/never/anchor/他 agent 占用页）。
     try {
-      const reusable = await findReusableBlankPage(agentId);
+      const live = await listTargets();
+      const hit = pickRegisteredRecoveryTarget({ tabs: tabsHealth().tabs || {}, live, targetCid, agentId });
+      if (hit) page = hit;
+    } catch { /* ignore */ }
+    try {
+      const reusable = page ? null : await findReusableBlankPage(agentId);
       if (reusable) {
         try {
           await evaluate(reusable.webSocketDebuggerUrl, 'location.href = ' + JSON.stringify(CHAT_BASE + targetCid) + '; "nav"', 20);
           registerTab(reusable.id, { agentId, purpose: 'recover', url: CHAT_BASE + targetCid, cid: targetCid });
           page = { ...reusable, url: CHAT_BASE + targetCid };
         } catch {
-          try { unregisterTab(reusable.id); } catch { /* ignore */ }
+          // 0.11.2：活页保留登记（不注销不关页），后续由回收/上半部分复用流程处理。
+          try { markTabIdle(reusable.id); } catch { /* ignore */ }
           page = null;
         }
       }
@@ -1235,26 +1396,39 @@ export async function ensureAgentPage(agentId, options = {}) {
         try { await closeManagedTab(page.id); } catch { /* ignore */ }
         throw new Error('恢复会话冲突：记录已被并发修改，已拒绝写入（' + JSON.stringify(result) + '）');
       }
+      // 0.11.2（评审 P3）：复用命中无主页/自有页后回写登记归属，确保同一页不会被两个 agent 共用。
+      try {
+        registerTab(page.id, {
+          agentId, purpose: 'recover', source: 'recover', reclaimPolicy: 'always', createdBy: 'plugin',
+          url: CHAT_BASE + targetCid, cid: targetCid, windowId: Number(page.windowId || (tabsHealth().tabs[page.id] || {}).windowId || 0) || 0,
+        });
+      } catch { /* 已登记页更新失败不阻断；回收保护仍按 cid/agent 判定 */ }
       if (oldTargetId && oldTargetId !== page.id) {
         try {
           const old = (await listTargets()).find((t) => t.id === oldTargetId);
           const oldCid = conversationIdFromUrl(old && old.url);
           let safeToClose = old && (isBlankPage(old) || (oldCid && oldCid === targetCid));
           if (safeToClose) {
-            // 旧页可能是用户点了“新对话”的空白页并写了草稿；有草稿/读不到一律不关。
-            let draft = true;
+            // 旧页可能是用户点了“新对话”的空白页并写了草稿；有草稿一律保留登记，不关也不注销。
+            let draft = false;
             try {
               const raw = await evaluate(old.webSocketDebuggerUrl, `JSON.stringify({
                 text: String((document.querySelector('textarea.el-textarea__inner') || {}).value || '').trim().slice(0, 80)
               })`, 5);
               draft = !!String(JSON.parse(raw).text || '').trim();
-            } catch { draft = true; }
+            } catch {
+              // 0.11.2（评审 P2-1）：读草稿失败时保守处理——空白页可能正被用户写“新对话”，视为有草稿保留；
+              // 同 cid 的插件旧页读失败按不可用旧页关闭（避免孤儿/重复页占满上限）。
+              draft = isBlankPage(old);
+            }
             if (draft) safeToClose = false;
           }
-          if (safeToClose) await closeManagedTab(oldTargetId);
-          else if (old) {
-            markTabIdle(oldTargetId);
-            try { unregisterTab(oldTargetId); } catch { /* ignore */ }
+          if (safeToClose) {
+            const closedOld = await closeManagedTab(oldTargetId).catch(() => false);
+            if (!closedOld && old) { try { markTabIdle(oldTargetId); } catch { /* ignore */ } }
+          } else if (old) {
+            // 0.11.2：绝不 unregister 活页；保留登记继续计入上限，后续回收可重试。
+            try { markTabIdle(oldTargetId); } catch { /* ignore */ }
           }
         } catch { /* ignore */ }
       }
@@ -1569,12 +1743,17 @@ function readReclaimConfig() {
 
 // 0.8.6：纯函数回收决策。输入 tabs/agents/targets/inFlight/now/cfg，输出待关与决策。
 // 执行层（reclaimTabs）在真正 close 前再做焦点/生成中复检。
-export function decideReclaim({ tabs = {}, agents = {}, targets = [], inFlight = [], now = Date.now(), cfg = {} } = {}) {
+export function decideReclaim({ tabs = {}, agents = {}, targets = [], inFlight = [], now = Date.now(), cfg = {}, busyAgents = [], busyCids = [] } = {}) {
   const maxChatTabs = Math.max(1, Number(cfg.maxChatTabs) || 6);
   const idleMs = Math.max(1, Number(cfg.idleCloseMinutes ?? cfg.idleTabMinutes) || 3) * 60000;
   const graceMinutes = Number.isFinite(Number(cfg.doneGraceMinutes)) ? Math.max(0, Number(cfg.doneGraceMinutes)) : 1;
   const graceMs = graceMinutes * 60000;
   const minAgeMs = Math.max(0, Number(cfg.minTabAgeSeconds ?? 60)) * 1000;
+  // 0.11.2：queued/running 任务对应 agent/cid 的页受保护（与 idle-watchdog busyAgentsOf 口径一致）。
+  const guard = {
+    agents: new Set((Array.isArray(busyAgents) ? busyAgents : []).map(String).filter(Boolean)),
+    cids: new Set((Array.isArray(busyCids) ? busyCids : []).map(String).filter(Boolean)),
+  };
 
   const byId = new Map((targets || []).map((t) => [t.id, t]));
   const inflight = new Set(inFlight || []);
@@ -1599,11 +1778,26 @@ export function decideReclaim({ tabs = {}, agents = {}, targets = [], inFlight =
       toClose.push({ id, reason: 'anchor-deprecated' });
       continue;
     }
-    if (tab.reclaimPolicy === 'never') { decisions.push({ id, action: 'keep', reason: 'reclaim-policy-never' }); continue; }
-    if (!/chatglm\.cn/i.test(target.url || '')) { decisions.push({ id, action: 'unregister', reason: 'foreign-url' }); continue; }
+    const tabExternal = String(tab.createdBy || '') === 'external' || String(tab.source || '') === 'external';
+    if (tab.reclaimPolicy === 'never' || tabExternal) {
+      decisions.push({ id, action: 'keep', reason: tabExternal ? 'external-user-page' : 'reclaim-policy-never' });
+      continue;
+    }
+    if (tabActiveForGuard(tab, guard)) { decisions.push({ id, action: 'skip', reason: 'agent-active' }); continue; }
     if (inflight.has(id)) { decisions.push({ id, action: 'skip', reason: 'inflight' }); continue; }
     const created = Date.parse(tab.createdAt || '') || 0;
     if (created && now - created < minAgeMs) { decisions.push({ id, action: 'skip', reason: 'young' }); continue; }
+    if (!/chatglm\.cn/i.test(target.url || '')) {
+      // 0.11.2（评审 P1-2）：外部用户页保留（never）；插件创建页导航到外域后按普通空闲/超限回收关闭（不置 never、不注销）。
+      if (String(tab.createdBy || '') === 'external' || String(tab.source || '') === 'external') {
+        decisions.push({ id, action: 'keep', reason: 'foreign-external' });
+        continue;
+      }
+      const lastForeign = Date.parse(tab.lastActiveAt || tab.createdAt || '') || 0;
+      if (lastForeign && now - lastForeign > idleMs) { toClose.push({ id, reason: 'foreign-url' }); continue; }
+      decisions.push({ id, action: 'keep', reason: 'foreign-active' });
+      continue;
+    }
 
     const isLogin = /\/login|passport|signin/i.test(target.url || '') || !!target.login;
     const doneRec = doneRecords.find((r) => r.doneTargetId === id);
@@ -1644,7 +1838,7 @@ export function decideReclaim({ tabs = {}, agents = {}, targets = [], inFlight =
     let needed = total - maxChatTabs;
     for (const id of sorted) {
       if (needed <= 0) break;
-      if (activeTargets.has(id) || inflight.has(id)) continue;
+      if (activeTargets.has(id) || inflight.has(id) || tabActiveForGuard(tabs[id], guard)) continue;
       if (doneRecords.some((r) => r.doneTargetId === id)) continue;
       const capCreated = Date.parse((tabs[id] || {}).createdAt || '') || 0;
       if (capCreated && now - capCreated < minAgeMs) continue;
@@ -1676,6 +1870,7 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
   catch (e) { return { ok: false, skipped: 'chrome-down', error: String((e && e.message) || e) }; }
   const byId = new Map(targets.map((t) => [t.id, t]));
   const data = readData();
+  const rguard = activeTaskGuard();
 
   let toClose = [];
   if (all) {
@@ -1694,11 +1889,17 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
       inFlight: inflightSnapshot(),
       now: started,
       cfg: effectiveCfg,
+      busyAgents: [...rguard.agents],
+      busyCids: [...rguard.cids],
     });
     toClose = plan.toClose;
-    // 目标已消失的登记项直接注销（不关任何页）。
+    // 目标已消失的登记项直接注销（不关任何页）；外部用户页/外域外部页/外部 anchor 补记 never（不计预算、不回收）。
     for (const d of plan.decisions) {
-      if (d.action === 'unregister' && !dryRun) { try { unregisterTab(d.id); } catch { /* ignore */ } }
+      if (dryRun) continue;
+      if (d.action === 'unregister') { try { unregisterTab(d.id); } catch { /* ignore */ } }
+      else if (['external-user-page', 'foreign-external', 'anchor-external'].includes(String(d.reason || ''))) {
+        try { touchTab(d.id, { reclaimPolicy: 'never' }); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -1708,14 +1909,38 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
     if (Date.now() - started > budgetMs) break;
     const target = byId.get(item.id);
     if (!target) { if (!dryRun) { try { unregisterTab(item.id); } catch { /* ignore */ } } continue; }
-    if (!/chatglm\.cn/i.test(target.url || '')) {
-      // all/默认模式统一：非 chatglm 域只注销、不关（可能是用户导航去的其他站点）。
-      if (!dryRun) { try { unregisterTab(item.id); } catch { /* ignore */ } }
-      continue;
+    const foreignTarget = !/chatglm\.cn/i.test(target.url || '');
+    if (foreignTarget) {
+      // 0.11.2（评审 P1-2）：仅外部用户页保留 never；插件创建页导航到外域后按普通回收关闭（all 或空闲/超限时）。
+      const tm = tabs[item.id] || {};
+      const externalPage = String(tm.createdBy || '') === 'external' || String(tm.source || '') === 'external' || tm.reclaimPolicy === 'never';
+      if (externalPage) {
+        if (!dryRun && tm.reclaimPolicy !== 'never') { try { touchTab(item.id, { reclaimPolicy: 'never' }); } catch { /* ignore */ } }
+        continue;
+      }
     }
     if (isInFlight(item.id)) continue;
+    // 执行层复检活跃任务保护，避免计划后到关闭前有新任务开始（TOCTOU）；all 模式同样默认保护活跃任务页（评审 P3）。
+    {
+      const freshGuard = activeTaskGuard();
+      const tabNow = (tabsHealth().tabs || {})[item.id] || tabs[item.id] || {};
+      if (tabActiveForGuard(tabNow, freshGuard)) continue;
+    }
 
-    if (!all) {
+    if (!all && foreignTarget) {
+      // 0.11.2（评审 P2-A）：插件外域页关闭前查可见/焦点；用户正在看的页跳过并续期，不误关。
+      try {
+        const vis = String(await evaluate(target.webSocketDebuggerUrl, 'String(document.visibilityState || "") + ":" + String(!!document.hasFocus())', 3));
+        if (/visible/i.test(vis) || /:true\b/.test(vis)) {
+          if (!dryRun) { try { touchTab(item.id, { lastActiveAt: new Date().toISOString() }); } catch { /* ignore */ } }
+          continue;
+        }
+      } catch {
+        continue; // 读不到活跃态时保守不关
+      }
+    }
+
+    if (!all && !foreignTarget) {
       // 执行层复检：焦点 / 生成中；探测失败视为在用，跳过不关。
       const probe = await probeTabState(target.webSocketDebuggerUrl);
       if (!probe.ok) continue;
@@ -1731,8 +1956,8 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
       }
     }
 
-    if (!all) {
-      // 回收前草稿探测：有草稿或读取失败不关，移出登记避免重复尝试。
+    if (!all && !foreignTarget) {
+      // 回收前草稿探测：有草稿或读取失败不关，保留登记（继续计入上限与后续重试），禁止注销后留活页。
       let draft = true;
       try {
         const raw = await evaluate(target.webSocketDebuggerUrl, `JSON.stringify({
@@ -1741,7 +1966,7 @@ export async function reclaimTabs({ dryRun = false, all = false, reason = '', bu
         draft = !!String(JSON.parse(raw).text || '').trim();
       } catch { draft = true; }
       if (draft) {
-        try { markTabIdle(item.id); unregisterTab(item.id); } catch { /* ignore */ }
+        try { markTabIdle(item.id); } catch { /* ignore */ }
         continue;
       }
     }

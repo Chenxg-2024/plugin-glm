@@ -60,6 +60,9 @@ ok('static-resume-requested', /requestedAgentId: String\(merged\.requestedAgentI
 ok('static-reserved-prefix', /reviewReuse=agent 时禁止调用方使用该前缀/.test(srvSrc), 'reserved prefix fail-closed');
 ok('static-done-reopen-title', srvSrc.includes("pn.done && pn.code === rec.code"), 'Done title reopen guard');
 ok('static-agent-limit-exempt', srvSrc.includes("!/^plugin-review-/.test(id)"), 'checkAgentLimit exempt');
+ok('static-review-stale-auto-rotate', /async function rotateStaleReviewSession\(/.test(srvSrc) && srvSrc.includes('review-session-auto-rotated') && /guard = await rotateStaleReviewSession\(agentId, guard, page, ws\)/.test(srvSrc) && srvSrc.includes('review-session-rotate-failed'), 'stale review session auto rotate');
+const storeSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'task-store.mjs'), 'utf8');
+ok('static-retry-scheduled-dedupe', storeSrc.includes('taskStoreLastRetrySig') && /taskStoreLastRetrySig\.get\(taskId\) !== sig/.test(storeSrc), 'retry-scheduled dedupe');
 
 console.log(JSON.stringify({ pass, fail }));
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }

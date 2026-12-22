@@ -518,15 +518,15 @@ export async function completeTask(taskId, patch = {}) {
     const from = normalizeTaskStatus(t.status);
     if (from === 'done' && String(t.result || '').trim()) {
       out = { ...t };
-      needsDone = !!t.doneRequested;
+      needsDone = !!t.doneRequested && !t.doneAppliedAt;
       return;
     }
-    if (TERMINAL_STATES.includes(from)) { out = { ...t }; needsDone = !!t.doneRequested; error = 'already-terminal'; return; }
+    if (TERMINAL_STATES.includes(from)) { out = { ...t }; needsDone = !!t.doneRequested && !t.doneAppliedAt; error = 'already-terminal'; return; }
     const resultText = patch.result !== undefined ? String(patch.result || '') : String(t.result || '');
     if (!resultText.trim()) {
       // 结果落盘失败/为空时不得标 done，保持未完成态。
       out = { ...t };
-      needsDone = !!t.doneRequested;
+      needsDone = !!t.doneRequested && !t.doneAppliedAt;
       error = 'empty-result';
       return;
     }
@@ -536,7 +536,7 @@ export async function completeTask(taskId, patch = {}) {
       lease: null, errorCode: '', error: '',
       deliveryState: 'available', availableAt: now,
     });
-    needsDone = !!t.doneRequested;
+    needsDone = !!t.doneRequested && !t.doneAppliedAt;
     out = { ...t };
   });
   if (out) logEvent({
@@ -557,7 +557,7 @@ export async function requestDone(taskId, done = false) {
     if (!t) return;
     if (done) t.doneRequested = true;
     t.updatedAt = now;
-    needsDone = !!done && normalizeTaskStatus(t.status) === 'done' && !!t.doneRequested;
+    needsDone = !!done && normalizeTaskStatus(t.status) === 'done' && !!t.doneRequested && !t.doneAppliedAt;
   });
   return { needsDone };
 }
@@ -566,7 +566,7 @@ export async function claimDoneApply(taskId, nonce, nowMs = Date.now()) {
   let ok = false;
   await mutateTasks((d) => {
     const t = d.tasks[taskId];
-    if (!t || !t.doneRequested) return;
+    if (!t || !t.doneRequested || t.doneAppliedAt) return;
     const c = t.doneApplyClaim && typeof t.doneApplyClaim === 'object' ? t.doneApplyClaim : null;
     const at = c ? Date.parse(c.at || '') || 0 : 0;
     if (c && c.nonce && nowMs - at < 60000) return;
@@ -594,6 +594,21 @@ export async function clearDoneClaim(taskId, nonce) {
     if (!t || !t.doneApplyClaim || t.doneApplyClaim.nonce !== nonce) return;
     t.doneApplyClaim = null;
   });
+}
+
+export async function markDoneApplied(taskId, nonce, result = 'applied') {
+  let ok = false;
+  await mutateTasks((d) => {
+    const t = d.tasks[taskId];
+    if (!t) return;
+    if (t.doneApplyClaim && t.doneApplyClaim.nonce && String(t.doneApplyClaim.nonce) !== String(nonce)) return;
+    t.doneApplyClaim = null;
+    t.doneAppliedAt = new Date().toISOString();
+    t.doneApplyResult = String(result || 'applied').slice(0, 80);
+    t.doneApplyWarning = '';
+    ok = true;
+  });
+  return ok;
 }
 
 export async function markDoneWarning(taskId, warning) {
@@ -629,10 +644,12 @@ export async function finalizeTask(taskId, status, payload = '', reason = '', op
     t.errorCode = target === 'done' ? '' : String(options.errorCode || (target === 'timeout' && reason === 'hard-timeout' ? 'hard-timeout' : reason) || target);
     if (target === 'done' && reason) t.completionReason = String(reason);
     if (target !== 'done' && reason) t.reason = String(reason);
+    if (options.nextAction !== undefined && options.nextAction !== null) t.nextAction = String(options.nextAction || '').slice(0, 500);
     t.lease = null;
     t.finishedAt = now;
     t.updatedAt = now;
     t.heartbeatAt = now;
+    if (target !== 'done') t.recoverWaitSince = '';
     if (target !== 'done') {
       t.deliveryState = 'expired';
       t.availableAt = t.availableAt || now;
@@ -851,6 +868,7 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
       t.error = redactText(String(error || ''), 500);
       t.retryAttempts = retryAttemptsB; t.lease = null;
       t.eligibleAt = nowIso;
+      t.recoverWaitSince = String(t.recoverWaitSince || nowIso);
       t.lastRecoveryAction = String(recoveryAction || 'recover-wait');
       t.resumePhase = 'sent'; t.resumeUncertain = false;
       t.updatedAt = nowIso;
@@ -876,6 +894,7 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
         t.error = redactText(String(error || ''), 500);
         t.retryAttempts = retryAttempts; t.lease = null;
         t.eligibleAt = new Date(now).toISOString();
+        t.recoverWaitSince = String(t.recoverWaitSince || nowIso);
         t.lastRecoveryAction = String(recoveryAction || 'recover-wait');
         t.resumePhase = phase; t.resumeUncertain = false;
         t.updatedAt = nowIso;
@@ -913,15 +932,25 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
     }
     t.retryAttempts = retryAttempts;
     t.lease = null;
+    t.recoverWaitSince = '';
     t.eligibleAt = eligibleAt || new Date(now + delay).toISOString();
     t.lastRecoveryAction = String(recoveryAction || 'retry-scheduled');
     t.updatedAt = nowIso;
     if (diagId) t.diagnostics = { ...(t.diagnostics || {}), lastDiagId: diagId };
     out = { ...t };
   });
-  if (out) logEvent({ taskId, action: out.recoveryRouted ? 'recovery-rerouted' : 'retry-scheduled', phase: out.phase, errorCode: out.errorCode, retryAttempts: out.retryAttempts, eligibleAt: out.eligibleAt });
+  if (out) {
+    const sig = [out.recoveryRouted || '', out.phase || '', out.errorCode || '', String(out.retryAttempts || ''), String(out.eligibleAt || '')].join('|');
+    if (taskStoreLastRetrySig.get(taskId) !== sig) {
+      taskStoreLastRetrySig.set(taskId, sig);
+      if (taskStoreLastRetrySig.size > 500) taskStoreLastRetrySig.delete(taskStoreLastRetrySig.keys().next().value);
+      logEvent({ taskId, action: out.recoveryRouted ? 'recovery-rerouted' : 'retry-scheduled', phase: out.phase, errorCode: out.errorCode, retryAttempts: out.retryAttempts, eligibleAt: out.eligibleAt });
+    }
+  }
   return out;
 }
+
+const taskStoreLastRetrySig = new Map();
 
 // 外部阻塞：blocked_*（不占执行槽、页面/写锁/gate 由调用方释放；轻量探测后恢复）。
 export async function markTaskBlocked(taskId, phase = 'blocked_runtime', { reason = '', errorCode = '', error = '', diagId = '', nextAction = '', recoveryAction = '', resumeUncertain = undefined } = {}) {
@@ -1689,4 +1718,61 @@ export async function pruneTasks(days = 7, { undeliveredDoneRetentionDays = 30, 
     }
     return { removed: removedIds.length, removedIds, expiredUndelivered };
   });
+}
+
+// 0.11.2（R4 P1）：任务生命周期过期收尾——运行期（调度器 tick 节流调用）与启动恢复前都会使用。
+// 默认：running/queued 总寿命 taskMaxTtlSec(3600s)；recover-wait 等待上限 recoverWaitMaxSec(1800s)；blocked 最长 staleBlockedMaxAgeSec(86400s)。
+// hardTimeoutSec>0 的任务一律跳过（由调度器 hard-timeout 分支统一落终态，含 blocked）；运行期 TTL 过期要求心跳陈旧（>=60s），避免误杀活跃 runner。
+export async function expireStaleTasks({ now = Date.now(), cfg = null } = {}) {
+  let c = cfg;
+  if (!c || typeof c !== 'object') {
+    try { c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, '')); } catch { c = {}; }
+  }
+  const ttlSec = Math.max(60, Number(c.taskMaxTtlSec) || 3600);
+  const recoverSec = Math.max(30, Number(c.recoverWaitMaxSec) || 1800);
+  const blockedSec = Math.max(60, Number(c.staleBlockedMaxAgeSec) || 86400);
+  const expired = [];
+  const tasks = readTasks().tasks || {};
+  for (const t of Object.values(tasks)) {
+    if (!t || t.mergedInto) continue;
+    const st = normalizeTaskStatus(t.status);
+    if (TERMINAL_STATES.includes(st)) continue;
+    const createdMs = Date.parse(t.createdAt || '') || 0;
+    if (!createdMs) continue;
+    const ageSec = (now - createdMs) / 1000;
+    const phase = String(t.phase || '');
+    const hard = Number(t.hardTimeoutSec) || 0;
+    if (hard > 0) continue; // 显式硬超时任务统一由调度器 hard-timeout 分支落终态（含 blocked），不参与通用过期
+    let code = '';
+    if (st === 'blocked') {
+      if (ageSec > blockedSec) code = 'blocked-stale-expired';
+    } else if (st === 'running' && phase === 'recover-wait') {
+      const sinceMs = Date.parse(t.recoverWaitSince || '') || createdMs;
+      if ((now - sinceMs) / 1000 > recoverSec) code = 'recover-wait-expired';
+      if (!code && ageSec > ttlSec) code = 'task-ttl-expired';
+    } else if (ageSec > ttlSec) {
+      // 运行期防误杀：running 心跳仍新鲜（<60s）说明 runner 仍在工作，本轮不判死；心跳陈旧/缺失才过期。
+      const hbMs = Date.parse(t.heartbeatAt || t.updatedAt || t.createdAt || '') || 0;
+      if (st !== 'running' || !hbMs || now - hbMs >= 60000) code = 'task-ttl-expired';
+    }
+    if (!code) continue;
+    const out = await finalizeTask(t.taskId, 'timeout', '', code, {
+      errorCode: code,
+      nextAction: '任务超过生命周期上限已终止（不自动重发）；如需结果请在调用方重新提交',
+    }).catch(() => null);
+    if (out && out.ok) {
+      try {
+        appendJsonLog(path.join(ROOT, 'output', 'agent-audit.log'), {
+          ts: new Date(now).toISOString(), action: 'task-expired', taskId: t.taskId, agentId: t.agentId,
+          errorCode: code, ageSec: Math.round(ageSec), phase,
+        }, { rootDir: path.join(ROOT, 'output') });
+      } catch { /* ignore */ }
+      expired.push({ taskId: t.taskId, agentId: t.agentId, errorCode: code, ageSec: Math.round(ageSec) });
+    } else {
+      try {
+        appendJsonLog(LOG, { ts: new Date(now).toISOString(), action: 'task-expire-skipped', taskId: t.taskId, errorCode: code }, { rootDir: path.join(ROOT, 'output') });
+      } catch { /* ignore */ }
+    }
+  }
+  return { ok: true, expired };
 }
