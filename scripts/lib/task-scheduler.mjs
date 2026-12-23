@@ -203,10 +203,13 @@ export function selectNextTasks(tasks = {}, { now = Date.now(), cfg = null, busy
   const busy = new Set((busyAgents || []).map(String));
   const skip = new Set((skipTaskIds || []).map(String));
   // 已有占用执行槽的 running 任务对应 agent 视为忙（retrying/recover-wait/answer_stopped 不占槽）。
+  // R10：queued 新任务不得进入存在任何 running 任务（含 retrying/recover-wait/answer_stopped）的 agent 绑定；running/retrying 任务自身仍可被重选。
   let activeSlots = 0;
+  const runningAgents = new Set();
   for (const t of list) {
     const st = normalizeTaskStatus(t.status);
     const phase = String(t.phase || '');
+    if (st === 'running') runningAgents.add(String(t.agentId || ''));
     if (st === 'running' && !['retrying', 'recover-wait', 'answer_stopped'].includes(phase)) {
       busy.add(String(t.agentId || ''));
       activeSlots++;
@@ -245,6 +248,7 @@ export function selectNextTasks(tasks = {}, { now = Date.now(), cfg = null, busy
   for (const r of rows) {
     if (picked.length >= limit) break;
     if (busy.has(r.agentId) || takenAgents.has(r.agentId)) continue;
+    if (normalizeTaskStatus(r.task.status) === 'queued' && runningAgents.has(r.agentId)) continue;
     takenAgents.add(r.agentId);
     picked.push(r);
   }

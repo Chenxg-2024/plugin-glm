@@ -233,6 +233,48 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
       if (typeof setPage === 'function') setPage(fresh);
       await activatePageBestEffort(fresh);
       auditLog({ action: 'task-page-recover-ready', agentId, attempt, targetId: fresh.id, cid });
+      try {
+        // P1：先等页面就绪，再间隔二次确认；以“本轮无新增用户消息且无新增回答”判定发送未落地
+        // （覆盖空白页与带历史复用页，避免懒加载瞬时 0/0 误判）。
+        await waitPageProbe(fresh.webSocketDebuggerUrl, { timeoutSec: 8 });
+        // 仅当触发错误是“页内漂移判 send-lost”时才做空页判定；cdp/target-closed/reply-timeout 等重启恢复不在此判 lost（避免历史未渲染误重发）。
+        const triggerCode = String((error && (error.code || error.errorCode)) || '');
+        const allowLostJudge = triggerCode === 'send-lost-during-wait';
+        // 基线绑定 cid：send 起始 cid 与恢复目标 cid 不一致（轮换/adopt）时按新会话 0/0 期望。
+        const baseCid = conversationIdFromUrl(String((started && started.url) || ''));
+        const sameBaseCid = !baseCid || !cid || baseCid === cid;
+        const beforeU = sameBaseCid ? Number((started && started.beforeUsers) ?? 0) : 0;
+        const beforeA = sameBaseCid ? Number((started && started.beforeAnswers) ?? 0) : 0;
+        let lastPs = null;
+        let lostOk = true;
+        let foreign = false;
+        const wantP = String(promptText || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+        for (let k = 0; k < 2; k++) {
+          if (k > 0) await new Promise((r) => setTimeout(r, 900));
+          lastPs = await pageStatus({ wsUrl: fresh.webSocketDebuggerUrl });
+          const grew = !lastPs || Number(lastPs.userMsgCount || 0) > beforeU || Number(lastPs.assistantCount || 0) > beforeA;
+          if (!grew) continue;
+          // R9（保守）：只要出现任何新增计数就不判“确认丢失”（不重发）；仅当两次探测均无新增时入口才确认 send-lost。
+          // 消息文本比对仅用于审计留痕（Markdown/渲染差异不可靠），不参与“重发”决策。
+          lostOk = false;
+          if (wantP) {
+            try {
+              const raw = await evaluate(fresh.webSocketDebuggerUrl, `JSON.stringify([...document.querySelectorAll('.user-message-item')].map(n => String(n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200)))`, 15);
+              const arr = JSON.parse(raw || '[]');
+              const own = arr.some((s) => { const t = String(s || '').trim(); return !!t && (t.slice(0, 64) === wantP || t.startsWith(wantP)); });
+              if (!own) auditLog({ action: 'task-page-recover-ambiguous', agentId, attempt, targetId: fresh.id, cid, note: 'counts-grew-but-text-unverified' });
+            } catch { /* 审计失败不影响继续等待 */ }
+          }
+          break;
+        }
+        if (allowLostJudge && lostOk && lastPs) {
+          const lost = new Error('send-lost-during-wait：恢复会话页面无本轮新增消息（发送内容未落地），已停止 recover-wait 等待');
+          lost.code = 'send-lost-during-wait'; lost.errorCode = 'send-lost-during-wait'; lost.page = { ...lastPs }; lost.lostConfirmed = true;
+          auditLog({ action: 'task-page-recover-empty', agentId, attempt, targetId: fresh.id, cid, beforeUsers: beforeU, beforeAnswers: beforeA, foreignMessage: foreign });
+          throw lost;
+        }
+      } catch (probeErr) { if (String((probeErr && probeErr.code) || '') === 'send-lost-during-wait') throw probeErr; /* 探测失败不影响恢复 */ }
+      return { landedConfirmed: true };
     } catch (re) {
       auditLog({ action: 'task-page-recover-error', agentId, attempt, error: String((re && re.message) || re).slice(0, 400) });
       throw re;
@@ -1130,11 +1172,21 @@ export async function assertPageWritable(agentId, page, wsUrl) {
   return { rec, url, pageCid: parsed.cid, kind: parsed.kind };
 }
 
-async function rotateStaleReviewSession(agentId, guard, page, ws) {
-  if (!/^plugin-review-[0-9a-f]{6}-[0-9a-f]{4}$/.test(String(agentId || ''))) return guard;
+async function rotateStaleReviewSession(agentId, guard, page, ws, currentTaskId = '') {
+  // 0.11.3：canonical 评审会话 + 其他 mcp 自建会话（空历史失效）均可自动轮换；外部/用户会话不动。
+  if (!/^plugin-review-[0-9a-f]{6}-[0-9a-f]{4}$/.test(String(agentId || '')) && String((guard && guard.rec && guard.rec.createdBy) || '') !== 'mcp') return guard;
+  try {
+    // R5：同一 agent 绑定存在其他在途任务（recover-wait/retrying 不占槽时可能并发）→ 不轮换，避免共享绑定被改动。
+    // R5/R7：仅当同 agent 存在真正占用页面的在途任务（发送/等待中）才跳过轮换；retrying/answer_stopped/recover-wait 不占页不阻断轮换。
+    const pageBusyPhase = (p) => ['claimed', 'preparing', 'uploading', 'sending', 'sent', 'generating', 'waiting_answer', 'recovering_page'].includes(String(p || ''));
+    const busyOther = Object.values(readTasks().tasks || {}).some((t) => t && !t.mergedInto && String(t.agentId || '') === String(agentId) && String(t.taskId || '') !== String(currentTaskId || '') && normalizeTaskStatus(t.status) !== 'blocked' && !TERMINAL_STATES.includes(normalizeTaskStatus(t.status)) && pageBusyPhase(t.phase));
+    if (busyOther) { auditLog({ agentId, action: 'review-session-rotate-skipped', reason: 'agent-has-other-active-task' }); return guard; }
+  } catch { /* ignore */ }
   const rec = listAgentRecords()[agentId] || guard.rec || {};
   const oldCid = String(rec.conversationId || '');
   if (!oldCid) return guard;
+  // 0.11.3 R4：先等页面就绪 + 二次判空，避免懒加载未完成时误轮换丢失可恢复上下文。
+  try { await waitPageProbe(ws, { timeoutSec: 6 }); } catch { /* ignore */ }
   const read = async () => { try { return await pageStatus({ wsUrl: ws }); } catch { return null; } };
   let st = await read();
   if (!st) return guard;
@@ -2698,6 +2750,7 @@ export async function callTool(name, args) {
     let reserved = false;
     let cleanupCid = '';
     let selfGateHeld = false;
+    const selfAttemptAtStart = Number(selfTask.attempt || 0);
     try {
       await ensureChromeReady();
       page = await ensureAgentPage(selfAgent, { create: true, forceNew: !reuse });
@@ -2843,7 +2896,9 @@ export async function callTool(name, args) {
       auditLog({ agentId: selfAgent, action: 'self-review-failed', reason: friendly.slice(0, 200), errorCode: String((e && (e.code || e.errorCode)) || '') });
       try {
         const cur = getTask(selfTask.taskId);
-        if (cur && !isTerminalTask(cur) && normalizeTaskStatus(cur.status) !== 'blocked') {
+        if (cur && Number(cur.attempt || 0) !== selfAttemptAtStart) {
+          auditLog({ agentId: selfAgent, action: 'self-review-stale-attempt', taskId: selfTask.taskId, attemptAtStart: selfAttemptAtStart, attemptNow: Number(cur.attempt || 0) });
+        } else if (cur && !isTerminalTask(cur) && normalizeTaskStatus(cur.status) !== 'blocked') {
           try {
             // 与 runTaskWorkerLoop 同一失败分类/落盘：诊断快照 + blocked / failed / recover-wait(collector) / retrying。
             const info = classifyTaskFailure(e, cur);
@@ -2861,11 +2916,13 @@ export async function callTool(name, args) {
             } else if (info.action === 'failed') {
               const fin = await finalizeTask(cur.taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed' }).catch(() => null);
               if (fin) await updateTask(cur.taskId, { error: friendly.slice(0, 500) }).catch(() => {});
+            } else if (info.recoveryMode === 'resend-lost') {
+              await markTaskRetry(cur.taskId, { reason: info.errorCode, errorCode: info.errorCode, error: friendly, recoveryAction: info.recoveryAction, diagId: did, resendLost: true, expectedAttempt: Number(cur.attempt || 0) }).catch(() => {});
             } else if (info.recoveryMode === 'collector') {
               const updatedR = await markRecoverWaitAtomic(cur.taskId, { reason: info.errorCode, errorCode: info.errorCode, recoveryAction: info.recoveryAction || 'recover-wait', diagId: did });
               if (updatedR) { try { startRecoverCollector(updatedR, { force: true }); } catch { /* ignore */ } }
             } else {
-              await markTaskRetry(cur.taskId, { reason: info.errorCode, errorCode: info.errorCode, error: friendly, recoveryAction: info.recoveryAction, diagId: did }).catch(() => {});
+              await markTaskRetry(cur.taskId, { reason: info.errorCode, errorCode: info.errorCode, error: friendly, recoveryAction: info.recoveryAction, diagId: did, expectedAttempt: selfAttemptAtStart }).catch(() => {});
             }
             try { e.taskClassified = true; } catch { /* ignore */ }
           } catch {
@@ -3128,7 +3185,7 @@ export async function callTool(name, args) {
     await withRetry(() => ensureChatMode(ws), 3);
     await withRetry(() => ensureDeepModel(ws), 3);
     let guard = await assertPageWritable(agentId, page, ws);
-    guard = await rotateStaleReviewSession(agentId, guard, page, ws);
+    guard = await rotateStaleReviewSession(agentId, guard, page, ws, args.taskId);
     syncChecked(agentId, { version: ctx.version, batch: ctx.batch, contextAt: new Date().toISOString() }, guard.rec.conversationId || guard.pageCid || '');
     mustReserve(agentId, guard.pageCid, page.id);
     reserved = true;
@@ -4180,6 +4237,10 @@ export function classifyTaskFailure(e, task = {}) {
     const upCode = code === 'upload-timeout' ? 'upload-timeout' : (code === 'upload-failed' ? 'upload-failed' : (/upload-timeout/.test(msg) ? 'upload-timeout' : 'upload-failed'));
     return { action: 'blocked', phase: 'blocked_runtime', errorCode: upCode, recoveryAction: 'blocked-probe', nextAction: '附件上传失败；自动退避重试中（保留任务），或调用 glm_cancel 取消后重新下单' };
   }
+  // 0.11.3：轮换/发送后页面回落且无本任务消息（或恢复页 0 历史）→ 发送未落地，清失效 cid 后自动重排重发（限次）。
+  if (code === 'send-lost-during-wait' || /send-lost-during-wait/.test(msg)) {
+    return { action: 'retry', errorCode: 'send-lost-during-wait', recoveryAction: 'resend-after-send-lost', recoveryMode: 'resend-lost', nextAction: '发送未落地（页面回落到未发送状态/恢复页无历史），已清除失效 cid 并自动重排重发' };
+  }
   // R1c P2-1：Node 系统码 ECONNREFUSED/ECONNRESET 也属 Chrome/CDP 不可用，保留 blocked-probe 自愈而非降级 task-error。
   const codeIsChrome = !code || /^(chrome-|cdp-|ECONN)/.test(code);
   if (codeIsChrome && /cdp|chrome|ECONNREFUSED|ECONNRESET|WebSocket|Target closed|connect.*9024|浏览器/.test(msg) && !/page-budget|window-full/.test(msg)) {
@@ -4295,10 +4356,16 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
         stopHeartbeat();
         stopHeartbeat = startTaskHeartbeat(taskId);
         let result = null;
+        const attemptAtSend = Number(claimed.attempt || 0);
         try {
           result = await callTool(name, { ...merged, agentId: claimed.agentId || runAgent, taskId, async: false });
         } catch (e) {
           const latest = getTask(taskId) || claimed;
+          // 0.11.3 R5：整个 catch 先做尝试代次校验——旧尝试的迟到错误不得改写已重排/新尝试/终态任务。
+          if (Number(latest.attempt || 0) !== attemptAtSend) {
+            auditLog({ agentId: latest.agentId || runAgent, action: 'task-stale-attempt-dropped', taskId, attemptAtSend, attemptNow: Number(latest.attempt || 0), error: String((e && e.message) || e).slice(0, 160) });
+            return;
+          }
           if (e && e.taskClassified) return; // callTool 直接路径（如 self-review）已完成分类/落盘/重启安排
           if (isTerminalTask(latest)) return;
           const info = classifyTaskFailure(e, { ...claimed, ...latest });
@@ -4334,7 +4401,19 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
             if (updatedR) { try { startRecoverCollector(updatedR, { force: true }); } catch { /* ignore */ } }
             return;
           }
-          await markTaskRetry(taskId, { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: info.recoveryAction, diagId: did });
+          if (info.recoveryMode === 'resend-lost') {
+            // 0.11.3：发送未落地（页面回落/恢复页空）→ 清失效 cid 与发送证据后重排重发；同任务最多 3 次，超过判 failed。
+            if (Number(latest.retryAttempts || 0) >= 3) {
+              const fin = await finalizeTask(taskId, 'failed', '', info.errorCode || 'send-lost-during-wait', { errorCode: info.errorCode || 'send-lost-during-wait' }).catch(() => null);
+              if (fin) await updateTask(taskId, { error: String((e && e.message) || e).slice(0, 500), nextAction: '重发 3 次仍未落地，请人工检查页面后重新提交' }).catch(() => {});
+              return;
+            }
+            const lostR = await markTaskRetry(taskId, { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: info.recoveryAction, diagId: did, resendLost: true, expectedAttempt: Number(latest.attempt || 0) });
+            if (lostR) advanced = true;
+            if (advanced) continue;
+            return;
+          }
+          await markTaskRetry(taskId, { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: info.recoveryAction, diagId: did, expectedAttempt: attemptAtSend });
           advanced = true;
           continue;
         }

@@ -968,7 +968,9 @@ export function buildWaitForReplyExpr(input = {}) {
           adoptedCid = dec.adoptedCid;
           cidDriftTicks = 0;
         } else if (dec.action === 'wait' && allowCidAdopt && inTransition && dec.reason === 'awaiting-user-message') {
-          if (++cidDriftTicks > 40) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: cidNow, adoptBinding: 'no-user-message' });
+          // 0.11.3：轮换/发送后页面回落到草稿或空白 cid，且始终没有出现本任务用户消息 → 发送未落地（send-lost），
+          // 不再拖到 hard drift + phantom cid 恢复；交调度器清失效 cid 重排重发。
+          if (++cidDriftTicks > 6) return __glmError('send-lost-during-wait', { url: location.href, currentCid: cidNow, adoptBinding: 'no-user-message' });
         }
       }
       const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
@@ -1041,11 +1043,13 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
     ? '登录已失效：请告知用户本人在 Chrome 中重新登录 chatglm.cn 后再调用。'
     : (wait.error === 'conversation-drift-during-wait'
       ? '等待期间页面会话已漂移（' + (wait.currentCid || '空白/首页') + '），已停止等待；已发送内容无法撤回。'
+      : (wait.error === 'send-lost-during-wait'
+      ? '等待期间页面会话回落到未发送状态（无本任务用户消息）：发送未落地，交调度器重发'
       : (wait.error === 'page-user-interference'
         ? 'page-user-interference：页面出现非本任务的额外用户消息（本任务进入 blocked_page-interference），不删除消息、不自动重发'
         : (wait.error === 'answer-stopped-real'
           ? '回复已停止（阶段 stopped），不交付半截答案；保持同一任务恢复/重新生成'
-          : '等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）')));
+          : '等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）'))));
   const err = new Error(msg);
   if (wait.error === 'conversation-drift-during-wait') {
     err.code = 'conversation-drift-during-wait';

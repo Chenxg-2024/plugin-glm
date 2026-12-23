@@ -846,7 +846,7 @@ export function computeRetryBackoffMs(retryAttempts = 0) {
 }
 
 // 可恢复错误：同一任务进入 running/retrying（释放资源，按 eligibleAt 重新调度），不判死。
-export async function markTaskRetry(taskId, { reason = '', errorCode = '', error = '', eligibleAt = '', backoffMs = null, diagId = '', recoveryAction = '', confirmResumeUncertain = false, confirmedBy = '' } = {}) {
+export async function markTaskRetry(taskId, { reason = '', errorCode = '', error = '', eligibleAt = '', backoffMs = null, diagId = '', recoveryAction = '', confirmResumeUncertain = false, confirmedBy = '', resendLost = false, expectedAttempt = undefined } = {}) {
   let out = null;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
@@ -859,6 +859,31 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
     if (st === 'canceled') { out = { ...t }; return; }
     if (st === 'queued' && phase === 'awaiting-duplicate-decision') { out = { ...t }; return; }
     if (st === 'running' && (phase === 'recover-wait' || phase === 'answer_stopped' || /^recovering_page$/i.test(phase))) { out = { ...t }; return; }
+    // R7：幂等+代次隔离对全部重试分支生效（不只 resendLost）：已 retrying 不重复计数；旧尝试回调不改写任务。
+    if (st === 'running' && phase === 'retrying') { out = { ...t }; return; }
+    if (expectedAttempt !== undefined && Number(t.attempt || 0) !== Number(expectedAttempt)) { out = { ...t }; return; }
+    if (resendLost === true) {
+      // 0.11.3：发送未落地（页面回落/恢复页无历史）→ 清除失效 cid 与发送证据，走 retrying 正常重排重发，不进 recover-wait。
+      const retryAttemptsL = Number(t.retryAttempts || 0) + 1;
+      const delayL = backoffMs != null ? Math.max(0, Number(backoffMs) || 0) : computeRetryBackoffMs(retryAttemptsL - 1);
+      t.status = 'running'; t.phase = 'retrying';
+      t.reason = redactText(String(reason || errorCode || 'send-lost-during-wait'), 200);
+      t.errorCode = redactText(String(errorCode || reason || 'send-lost-during-wait'), 120);
+      t.error = redactText(String(error || ''), 500);
+      t.cid = ''; t.conversationId = '';
+      t.sendSubmitAt = ''; t.sendBinding = null;
+      t.upload = null; t.monitor = null; t.progress = { stage: 'resend-queued', updatedAt: nowIso };
+      t.resumePhase = ''; t.resumeUncertain = false;
+      t.userMsgBaseline = 0; t.assistantMsgBaseline = 0;
+      t.latestBaseline = { userMsgBaseline: 0, assistantMsgBaseline: 0 };
+      t.retryAttempts = retryAttemptsL; t.lease = null; t.recoverWaitSince = '';
+      t.eligibleAt = eligibleAt || new Date(now + delayL).toISOString();
+      t.lastRecoveryAction = String(recoveryAction || 'resend-after-send-lost');
+      t.updatedAt = nowIso;
+      if (diagId) t.diagnostics = { ...(t.diagnostics || {}), lastDiagId: diagId };
+      out = { ...t };
+      return;
+    }
     if (st === 'blocked' && String(t.cid || t.conversationId || '')) {
       // 有 cid 的非终态任务（含 blocked_*）不得经 retrying 重发：一律按已发送分流 recover-wait，由 collector 按原会话取回。
       const retryAttemptsB = Number(t.retryAttempts || 0) + 1;

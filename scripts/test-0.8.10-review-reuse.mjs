@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configureTaskStorage, getTask } from './lib/task-store.mjs';
+import { configureTaskStorage, getTask, createTask, markTaskRetry } from './lib/task-store.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = path.join(ROOT, 'output', 'tmp', 'review-reuse-' + process.pid);
@@ -20,7 +20,7 @@ const writeProj = (name, extra = {}) => {
   return f;
 };
 
-const { reviewSessionAgentId, buildSessionTitle, runTool, configureReviewReuseTest } = await import('./lib/server-tools.mjs');
+const { reviewSessionAgentId, buildSessionTitle, runTool, configureReviewReuseTest, classifyTaskFailure } = await import('./lib/server-tools.mjs');
 const srvSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'server-tools.mjs'), 'utf8');
 const projA = writeProj('proj-a');
 const projB = writeProj('proj-b');
@@ -60,9 +60,20 @@ ok('static-resume-requested', /requestedAgentId: String\(merged\.requestedAgentI
 ok('static-reserved-prefix', /reviewReuse=agent 时禁止调用方使用该前缀/.test(srvSrc), 'reserved prefix fail-closed');
 ok('static-done-reopen-title', srvSrc.includes("pn.done && pn.code === rec.code"), 'Done title reopen guard');
 ok('static-agent-limit-exempt', srvSrc.includes("!/^plugin-review-/.test(id)"), 'checkAgentLimit exempt');
-ok('static-review-stale-auto-rotate', /async function rotateStaleReviewSession\(/.test(srvSrc) && srvSrc.includes('review-session-auto-rotated') && /guard = await rotateStaleReviewSession\(agentId, guard, page, ws\)/.test(srvSrc) && srvSrc.includes('review-session-rotate-failed'), 'stale review session auto rotate');
+ok('static-review-stale-auto-rotate', /async function rotateStaleReviewSession\(/.test(srvSrc) && srvSrc.includes('review-session-auto-rotated') && /guard = await rotateStaleReviewSession\(agentId, guard, page, ws, args\.taskId\)/.test(srvSrc) && srvSrc.includes('review-session-rotate-failed'), 'stale review session auto rotate');
 const storeSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'task-store.mjs'), 'utf8');
 ok('static-retry-scheduled-dedupe', storeSrc.includes('taskStoreLastRetrySig') && /taskStoreLastRetrySig\.get\(taskId\) !== sig/.test(storeSrc), 'retry-scheduled dedupe');
+// 0.11.3：发送后页面回落到草稿/空白 cid（无本任务消息）→ send-lost-during-wait；恢复页 0 历史不再无限 recover-wait。
+const pageSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'glm-page.mjs'), 'utf8');
+const waitSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'wait-recovery.mjs'), 'utf8');
+ok('static-send-lost-after-cid-revert', pageSrc.includes("__glmError('send-lost-during-wait'") && /cidDriftTicks > 6/.test(pageSrc) && pageSrc.includes("wait.error === 'send-lost-during-wait'"), 'send-lost during wait');
+ok('static-recover-empty-page-send-lost', srvSrc.includes('task-page-recover-empty') && /lost\.code = 'send-lost-during-wait'/.test(srvSrc) && waitSrc.includes("String(recoverError.code || '') === 'send-lost-during-wait'"), 'empty recover page');
+ok('static-resend-lost-routing', storeSrc.includes('if (resendLost === true)') && srvSrc.includes("recoveryMode === 'resend-lost'") && storeSrc.includes("t.cid = ''; t.conversationId = '';"), 'resend-lost routing');
+const clsLost = classifyTaskFailure(Object.assign(new Error('send-lost-during-wait'), { code: 'send-lost-during-wait' }), { status: 'running', phase: 'sent', cid: 'x' });
+ok('classify-send-lost-resend', clsLost.action === 'retry' && clsLost.errorCode === 'send-lost-during-wait' && clsLost.recoveryMode === 'resend-lost' && clsLost.recoveryAction === 'resend-after-send-lost', JSON.stringify(clsLost));
+await createTask({ taskId: 't-lost', agentId: 'a-lost', kind: 'review', version: '0.11.3', batch: 'b', title: 'lost', prompt: 'p', status: 'running', phase: 'sent', cid: 'phantom-cid', conversationId: 'phantom-cid', sendSubmitAt: '2026-12-22T00:00:00Z', userMsgBaseline: 1, assistantMsgBaseline: 0 });
+const lr = await markTaskRetry('t-lost', { reason: 'send-lost-during-wait', errorCode: 'send-lost-during-wait', recoveryAction: 'resend-after-send-lost', resendLost: true, backoffMs: 0 });
+ok('resend-lost-clears-cid', lr && lr.phase === 'retrying' && lr.cid === '' && lr.conversationId === '' && lr.sendSubmitAt === '' && lr.userMsgBaseline === 0 && lr.lastRecoveryAction === 'resend-after-send-lost' && lr.recoveryRouted === undefined, JSON.stringify({ ph: lr && lr.phase, cid: lr && lr.cid, c: lr && lr.conversationId, sub: lr && lr.sendSubmitAt, ub: lr && lr.userMsgBaseline, ra: lr && lr.lastRecoveryAction, rr: lr && lr.recoveryRouted }));
 
 console.log(JSON.stringify({ pass, fail }));
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
