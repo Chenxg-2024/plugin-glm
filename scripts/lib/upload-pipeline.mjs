@@ -174,13 +174,27 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
     try { await adapter.clearAll(); } catch { /* ignore */ }
     await sleep(200);
   }
+  // 0.11.4 止血热修：清场后仍残留的卡片（含无删除按钮/空卡/多轮遗留）打上基线标记并排除，
+  // 后续读取与重试/删卡只作用于本轮新建卡片，避免旧“上传失败/上传中”卡被误命中反复拖垮上传。
+  const markBaseline = async () => {
+    if (typeof adapter.markBaseline === 'function') {
+      try { await adapter.markBaseline(); } catch { /* best effort */ }
+    }
+  };
+  const readCards = async () => {
+    try {
+      if (typeof adapter.readFreshCards === 'function') return await adapter.readFreshCards();
+      return await adapter.readCards();
+    } catch { return []; }
+  };
+  await markBaseline();
   emit({ type: 'upload-start', count: files.length, totalBytes });
 
   async function pollBatch(batch, waitMs) {
     const deadline = now() + waitMs;
     let last = null;
     for (let guard = 0; guard < 10000; guard++) {
-      const cards = await adapter.readCards().catch(() => []);
+      const cards = await readCards();
       last = evaluateUploadBatch(batch, cards);
       if (last.allSuccess) return { ok: true, cards };
       if (last.failed.length) return { ok: false, failed: last.failed, uploading: last.uploading, missing: last.missing, cards };
@@ -255,6 +269,7 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
     emit({ type: 'upload-page-retry', reason: (result.failedFile && result.failedFile.name) || 'failed', batchLimit: stats.batchLimit });
     try { if (typeof adapter.clearAll === 'function') await adapter.clearAll(); } catch { /* ignore */ }
     await sleep(1000);
+    await markBaseline();
     result = await oneRound(stats.batchLimit);
   }
   if (!result.ok) {
@@ -275,7 +290,7 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
     }
     throw err;
   }
-  const cards = await adapter.readCards().catch(() => []);
+  const cards = await readCards();
   emit({ type: 'upload-complete', count: files.length, attempts: stats.attempts });
   return cards;
 }

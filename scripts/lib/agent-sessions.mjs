@@ -993,7 +993,9 @@ export function reserveWrite(agentId, { cid = '', targetId = '' } = {}) {
     if (!rec) return { ok: false, error: 'no-agent' };
     if (rec.reservedAt && (rec.reservedCid || rec.reservedTargetId)) {
       const at = Date.parse(rec.reservedAt);
-      if (Number.isFinite(at) && Date.now() - at < RESERVE_TTL_MS) {
+      // 0.11.4 修复：同 agent 残留写预约（例如 MCP 重启时 worker 被中断未 releaseWrite）只保护 30s；超过即视为陈旧并允许接管，避免 self-held 让任务反复重排空转 5 分钟。
+      const selfStaleMs = 30000;
+      if (Number.isFinite(at) && Date.now() - at < selfStaleMs) {
         return { ok: false, error: 'self-held', cid: rec.reservedCid || '', targetId: rec.reservedTargetId || '' };
       }
     }

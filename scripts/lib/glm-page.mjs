@@ -576,26 +576,49 @@ export async function ensureChatMode(wsUrl) {
   return JSON.parse(await evaluate(wsUrl, expr, 20));
 }
 
-export async function ensureDeepModel(wsUrl) {
+export const MODEL_TIERS = [
+  { id: 'glm-5.4-deep', label: 'GLM-5.4 深度', rowRe: /GLM-5\.4/, subRe: /深度/ },
+  { id: 'glm-5.3-extreme', label: 'GLM-5.3 极致', rowRe: /GLM-5\.3(?!\s*[-_]?\s*Flash)/i, subRe: /极致/ },
+  { id: 'glm-5.3-flash-extreme', label: 'GLM-5.3-Flash 极致', rowRe: /GLM-5\.3\s*[-_]?\s*Flash/i, subRe: /极致/ },
+];
+export function modelTierOf(text) {
+  const t = String(text || '');
+  for (let i = 0; i < MODEL_TIERS.length; i++) {
+    const d = MODEL_TIERS[i];
+    if (d.rowRe.test(t) && d.subRe.test(t)) return i;
+  }
+  return -1;
+}
+export function isModelTierText(text, tier) {
+  const d = MODEL_TIERS[Number(tier) || 0];
+  const t = String(text || '');
+  return !!(d && d.rowRe.test(t) && d.subRe.test(t));
+}
+export async function ensureModelTier(wsUrl, tier = 0) {
+  const idx = Math.max(0, Math.min(MODEL_TIERS.length - 1, Number(tier) || 0));
+  const def = MODEL_TIERS[idx];
   const read = `(() => {
     const btn = document.querySelector('button.think-mode-button');
     return JSON.stringify({ text: btn ? (btn.innerText || '').trim() : null });
   })()`;
   let state = JSON.parse(await evaluate(wsUrl, read, 20));
-  if (state.text && /GLM-5\.4/.test(state.text) && /深度/.test(state.text)) {
-    return { ok: true, text: state.text, changed: false };
+  if (state.text && def.rowRe.test(state.text) && def.subRe.test(state.text)) {
+    return { ok: true, tier: idx, label: def.label, text: state.text, changed: false };
   }
-
+  const rowSrc = def.rowRe.source, rowFlags = def.rowRe.flags || '';
+  const subSrc = def.subRe.source, subFlags = def.subRe.flags || '';
   const pick = `(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const btn = document.querySelector('button.think-mode-button');
     if (!btn) return JSON.stringify({ ok: false, error: 'no-model-button' });
     const menuOpen = () => [...document.querySelectorAll('.sender-think-menu__row')].some(r => r.offsetWidth || r.offsetHeight);
     if (!menuOpen()) { btn.click(); await sleep(700); }
+    const rowRe = new RegExp(${JSON.stringify(rowSrc)}, ${JSON.stringify(rowFlags)});
+    const subRe = new RegExp(${JSON.stringify(subSrc)}, ${JSON.stringify(subFlags)});
     const rows = [...document.querySelectorAll('.sender-think-menu__row')];
-    const m54 = rows.find(r => /GLM-5\.4/.test(r.innerText || ''));
-    if (!m54) return JSON.stringify({ ok: false, error: 'no-glm54-row' });
-    m54.click();
+    const target = rows.find(r => rowRe.test(r.innerText || ''));
+    if (!target) return JSON.stringify({ ok: false, error: 'no-model-row' });
+    target.click();
     await sleep(500);
     if (!menuOpen()) { btn.click(); await sleep(700); }
     const simple = [...document.querySelectorAll('.sender-think-menu__row')].find(r => /思考强度/.test(r.innerText || ''));
@@ -603,16 +626,23 @@ export async function ensureDeepModel(wsUrl) {
     simple.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
     simple.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
     await sleep(900);
-    const deep = [...document.querySelectorAll('.sender-think-sub-menu__row')].find(r => /深度/.test(r.innerText || ''));
-    if (!deep) return JSON.stringify({ ok: false, error: 'no-deep-row' });
+    const subs = [...document.querySelectorAll('.sender-think-sub-menu__row')];
+    const deep = subs.find(r => subRe.test(r.innerText || ''));
+    if (!deep) return JSON.stringify({ ok: false, error: 'no-tier-sub-row' });
     deep.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
     deep.click();
     await sleep(800);
-    return JSON.stringify({ ok: true, text: (btn.innerText || '').trim() });
+    const now = (btn.innerText || '').trim();
+    if (!(rowRe.test(now) && subRe.test(now))) return JSON.stringify({ ok: false, error: 'tier-verify-failed', text: now });
+    return JSON.stringify({ ok: true, text: now });
   })()`;
   const picked = JSON.parse(await evaluate(wsUrl, pick, 30));
-  if (!picked.ok) throw new Error('切换 GLM-5.4 深度失败：' + (picked.error || '未知原因'));
-  return { ok: true, text: picked.text, changed: true };
+  if (!picked.ok) throw new Error('切换 ' + def.label + ' 失败：' + (picked.error || '未知原因'));
+  return { ok: true, tier: idx, label: def.label, text: picked.text, changed: true };
+}
+export async function ensureDeepModel(wsUrl) {
+  const r = await ensureModelTier(wsUrl, 0);
+  return { ok: true, text: r.text, changed: r.changed };
 }
 
 export async function newChat(wsUrl) {
@@ -779,6 +809,8 @@ function __glmReadPage(beforeUsers, beforeAnswers) {
   const extracted = (target && typeof extractAnswerText === 'function') ? extractAnswerText(target) : { text: '', thinking: '' };
   const text = String((extracted && extracted.text) || '');
   const thinking = String((extracted && extracted.thinking) || '');
+  const errorEl = target ? target.querySelector('.assistant-message-item__error') : null;
+  const errorText = errorEl ? __glmNorm(errorEl.innerText || '') : '';
   const isPlaceholder = /^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(text);
   const sendBtn = document.querySelector('button.send-button');
   const buttonPresent = !!sendBtn;
@@ -787,7 +819,7 @@ function __glmReadPage(beforeUsers, beforeAnswers) {
   const buttonTexts = buttons.map((b) => String(b.innerText || b.getAttribute('aria-label') || '').trim()).filter(Boolean).slice(0, 10);
   const stopped = !!(target && buttons.some((b) => /重新回答/.test(String(b.innerText || ''))));
   const loginEl = [...document.querySelectorAll('.el-dialog, .el-overlay')].find((el) => (el.offsetWidth || el.offsetHeight) && /登录|注册/.test((el.innerText || '').slice(0, 300)));
-  return { userNodes, users, answers, answersCount, targetIndex, target, text, thinking, isPlaceholder, sendBtn, buttonPresent, generating, buttons, buttonTexts, stopped, login: !!loginEl, loggedIn: loginEl ? false : null };
+  return { userNodes, users, answers, answersCount, targetIndex, target, text, thinking, errorText, isPlaceholder, sendBtn, buttonPresent, generating, buttons, buttonTexts, stopped, login: !!loginEl, loggedIn: loginEl ? false : null };
 }
 function __glmReplySnapshot(ctx) {
   const btn = document.querySelector('button.think-mode-button');
@@ -974,6 +1006,10 @@ export function buildWaitForReplyExpr(input = {}) {
         }
       }
       const snap = __glmReplySnapshot({ loggedIn: st.loggedIn, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, generating: st.generating, stopped: st.stopped, buttonTexts: st.buttonTexts, text: st.text, pageState: '' });
+      // 0.11.4 模型自动降级：GLM 网页返回“服务器被挤爆了，请稍后重试”等忙/限流文本时，立即以 model-busy 失败交上层计数降级（不计为正常回答）。
+      if (/服务器被挤爆|请稍后重试|服务器繁忙|服务繁忙|当前使用人数过多|系统繁忙|overloaded|too many requests/i.test(String(st.errorText || '') + ' ' + String(st.text || ''))) {
+        return __glmError('model-busy', { text: st.text, adoptedCid, page: snap });
+      }
       if (st.login) return __glmError('login-required', { adoptedCid, page: snap });
       // 页面四类判定：正常消息数 / 多 1 条同摘要重复发送 / 额外非本任务消息→页面干扰
       if (st.users > beforeUsers + 1) {
@@ -1047,9 +1083,11 @@ export async function waitForReply(wsUrl, baseline = {}, timeoutSec = 600, expec
       ? '等待期间页面会话回落到未发送状态（无本任务用户消息）：发送未落地，交调度器重发'
       : (wait.error === 'page-user-interference'
         ? 'page-user-interference：页面出现非本任务的额外用户消息（本任务进入 blocked_page-interference），不删除消息、不自动重发'
+        : (wait.error === 'model-busy'
+        ? '模型繁忙（服务器被挤爆/请稍后重试）：触发模型自动降级/暂停'
         : (wait.error === 'answer-stopped-real'
           ? '回复已停止（阶段 stopped），不交付半截答案；保持同一任务恢复/重新生成'
-          : '等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）'))));
+          : '等待回复超时（阶段 ' + (wait.phase || 'unknown') + '，已收到部分文本）')))));
   const err = new Error(msg);
   if (wait.error === 'conversation-drift-during-wait') {
     err.code = 'conversation-drift-during-wait';
@@ -1216,7 +1254,18 @@ function makeUploadAdapter(wsUrl, opts = {}) {
       if (set && set.error) throw new Error('投递文件失败：' + JSON.stringify(set.error));
     },
     async readCards() {
-      const raw = await evaluate(wsUrl, `(() => [...document.querySelectorAll('.upload-card')].map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean))()`, 15);
+      const raw = await evaluate(wsUrl, `(() => { const cardText = (c) => { const t = (c.innerText || '').replace(/\\s+/g, ' ').trim(); if (t) return t; const img = c.querySelector('img.upload-card__preview, img'); const alt = img && String((img.getAttribute && (img.getAttribute('alt') || img.getAttribute('title'))) || '').trim(); return alt ? alt + ' IMG' : ''; }; return [...document.querySelectorAll('.upload-card')].map(cardText).filter(Boolean); })()`, 15);
+      const arr = asJson(raw);
+      return Array.isArray(arr) ? arr : [];
+    },
+    // 0.11.4 止血热修：把清场后仍残留的旧卡片打上基线标记；本轮上传的读取/重试/删卡只认未标记的新卡。
+    async markBaseline() {
+      try {
+        await evaluate(wsUrl, `(() => { const cards = [...document.querySelectorAll('.upload-card')]; for (const c of cards) { try { c.setAttribute('data-pg-baseline', '1'); } catch (e) {} } return cards.length; })()`, 15);
+      } catch { /* best effort */ }
+    },
+    async readFreshCards() {
+      const raw = await evaluate(wsUrl, `(() => { const cardText = (c) => { const t = (c.innerText || '').replace(/\\s+/g, ' ').trim(); if (t) return t; const img = c.querySelector('img.upload-card__preview, img'); const alt = img && String((img.getAttribute && (img.getAttribute('alt') || img.getAttribute('title'))) || '').trim(); return alt ? alt + ' IMG' : ''; }; return [...document.querySelectorAll('.upload-card')].filter(c => c.getAttribute('data-pg-baseline') !== '1').map(cardText).filter(Boolean); })()`, 15);
       const arr = asJson(raw);
       return Array.isArray(arr) ? arr : [];
     },
@@ -1224,9 +1273,10 @@ function makeUploadAdapter(wsUrl, opts = {}) {
       const want = JSON.stringify({ base: String(file.base || '').slice(0, 48), full: String(file.base || '') });
       const raw = await evaluate(wsUrl, `(() => {
         const want = ${want};
-        const cards = [...document.querySelectorAll('.upload-card')];
+        const cards = [...document.querySelectorAll('.upload-card')].filter(c => c.getAttribute('data-pg-baseline') !== '1');
         const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const cand = cards.find(c => { const t = norm(c.innerText); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
+        const cardNorm = (c) => { const t = norm(c.innerText); if (t) return t; const img = c.querySelector('img.upload-card__preview, img'); const alt = img && String((img.getAttribute && (img.getAttribute('alt') || img.getAttribute('title'))) || '').trim(); return norm(alt); };
+        const cand = cards.find(c => { const t = cardNorm(c); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
         if (!cand) return 'no-card';
         const btn = [...cand.querySelectorAll('button, a, span, div')].find(el => /^重试$/.test(String(el.innerText || '').trim()) && (el.offsetWidth || el.offsetHeight))
           || [...cand.querySelectorAll('button, a, span, div')].find(el => /重试/.test(String(el.innerText || '').trim()));
@@ -1240,9 +1290,10 @@ function makeUploadAdapter(wsUrl, opts = {}) {
       const want = JSON.stringify({ base: String(file.base || '').slice(0, 48), full: String(file.base || ''), label: sizeLabel(file.size || 0) });
       const raw = await evaluate(wsUrl, `(() => {
         const want = ${want};
-        const cards = [...document.querySelectorAll('.upload-card')];
+        const cards = [...document.querySelectorAll('.upload-card')].filter(c => c.getAttribute('data-pg-baseline') !== '1');
         const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const cand = cards.find(c => { const t = norm(c.innerText); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
+        const cardNorm = (c) => { const t = norm(c.innerText); if (t) return t; const img = c.querySelector('img.upload-card__preview, img'); const alt = img && String((img.getAttribute && (img.getAttribute('alt') || img.getAttribute('title'))) || '').trim(); return norm(alt); };
+        const cand = cards.find(c => { const t = cardNorm(c); return t.includes(want.full) || (want.base.length >= 8 && t.includes(want.base)); });
         if (!cand) return 'no-card';
         const clsOf = (el) => String((el.className && el.className.baseVal) || el.className || '');
         const del = [...cand.querySelectorAll('button, a, span, div, svg, i')].find(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el)));
@@ -1253,24 +1304,27 @@ function makeUploadAdapter(wsUrl, opts = {}) {
       return String(asJson(raw)) === 'deleted';
     },
     async clearAll() {
+      // 0.11.4 止血热修：逐轮点击删除并等待 DOM 收敛（原先同步连点不等渲染，残留卡越积越多）。
       try {
-        await evaluate(wsUrl, `(() => {
-          const clsOf = (el) => String((el.className && el.className.baseVal) || el.className || '');
-          let clicked = 0;
-          for (let round = 0; round < 60; round++) {
+        for (let round = 0; round < 30; round++) {
+          const raw = await evaluate(wsUrl, `(() => {
             const cards = [...document.querySelectorAll('.upload-card')];
-            if (!cards.length) break;
-            let any = false;
-            for (const cand of cards) {
-              const del = [...cand.querySelectorAll('button, a, span, div, svg, i')].find(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el)));
-              if (del) { del.click(); clicked++; any = true; break; }
-            }
-            if (!any) break;
-          }
-          const input = document.querySelector('input.file-input');
-          if (input) { try { input.value = ''; } catch { /* ignore */ } }
-          return clicked;
-        })()`, 20);
+            if (!cards.length) return JSON.stringify({ left: 0, clicked: 0 });
+            const clsOf = (el) => String((el.className && el.className.baseVal) || el.className || '');
+            const cand = cards.find(c => [...c.querySelectorAll('button, a, span, div, svg, i')].some(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el))));
+            if (!cand) return JSON.stringify({ left: cards.length, clicked: 0 });
+            const del = [...cand.querySelectorAll('button, a, span, div, svg, i')].find(el => /删除|close|remove|trash/i.test(String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '') + ' ' + clsOf(el)));
+            if (!del) return JSON.stringify({ left: cards.length, clicked: 0 });
+            del.click();
+            return JSON.stringify({ left: cards.length, clicked: 1 });
+          })()`, 15);
+          const info = asJson(raw) || {};
+          if (!Number(info.clicked)) break;
+          await new Promise((r) => setTimeout(r, 180));
+          if (Number(info.left) <= 1) break;
+        }
+        await evaluate(wsUrl, `(() => { const input = document.querySelector('input.file-input'); if (input) { try { input.value = ''; } catch (e) {} } return true; })()`, 5);
+        await new Promise((r) => setTimeout(r, 220));
       } catch { /* best effort */ }
     },
     async detectUploadWaf() {
@@ -1312,7 +1366,7 @@ export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, 
     throw new Error('uploadAndAsk 缺少发送前校验（beforeSend 必传）');
   }
   const before = await pageStatus({ wsUrl });
-  if (!before.modelDeep) await ensureDeepModel(wsUrl);
+  if (modelTierOf(before.modelButton) < 0) await ensureModelTier(wsUrl, 0);
   const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)), { timeoutSec, onEvent: opts.onEvent });
   await beforeSend();
   const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid, opts);

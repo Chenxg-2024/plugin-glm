@@ -43,6 +43,10 @@ import {
   ensureLoggedIn,
   ensureChatMode,
   ensureDeepModel,
+  ensureModelTier,
+  MODEL_TIERS,
+  modelTierOf,
+  isModelTierText,
   newChat,
   startPrompt,
   waitForReply,
@@ -420,11 +424,105 @@ function isModelDeepOk(st) {
   return MODEL_OK_RE.glm.test(txt) && MODEL_OK_RE.deep.test(txt);
 }
 // 仅测试：注入发送前模型校验的页面状态/ensureDeepModel（离线覆盖 P1-4 分支；不影响生产默认路径）。
-let MODEL_CHECK_TEST = null;
-export function configureModelCheckTest(hooks) { MODEL_CHECK_TEST = hooks && typeof hooks === 'object' ? hooks : null; }
-export async function ensureModelReadyForSend(ws, taskId) {
+const MODEL_CHECK_TEST = null;
+let MODEL_CHECK_HOOKS = null;
+export function configureModelCheckTest(hooks) { MODEL_CHECK_HOOKS = hooks && typeof hooks === 'object' ? hooks : null; }
+// 0.11.4 模型自动降级（用户 2026-12-24 指令）：
+// 初始 GLM-5.4 深度 → 连续忙/报错≥3次 → GLM-5.3 极致 → 再连续≥3次 → GLM-5.3-Flash 极致 → 再≥3次 → 暂停任务5分钟并通知委托方等待/取消。
+export const MODEL_PAUSE_MS = 5 * 60 * 1000;
+export function isModelTierReady(st, tier) {
+  return isModelTierText(st && st.modelButton, tier);
+}
+export function nextModelTierOnFailure(tier, streak) {
+  let t = Math.max(0, Math.min(MODEL_TIERS.length - 1, Number(tier) || 0));
+  let s = (Number(streak) || 0) + 1;
+  if (s >= 3) {
+    if (t < MODEL_TIERS.length - 1) return { tier: t + 1, streak: 0, action: 'degrade' };
+    return { tier: t, streak: s, action: 'pause' };
+  }
+  return { tier: t, streak: s, action: 'retry' };
+}
+// 回应“服务器被挤爆了/请稍后重试”等模型忙/报错：累计连续失败；≥3 次降一档；第三档仍失败则暂停 5 分钟。
+export async function noteModelBusyFailure(taskId) {
+  let t = {};
+  try { t = getTask(taskId) || {}; } catch { t = {}; }
+  let tier = Math.max(0, Math.min(MODEL_TIERS.length - 1, Number(t.modelTier) || 0));
+  let streak = (Number(t.modelFailStreak) || 0) + 1;
+  if (streak >= 3) {
+    if (tier < MODEL_TIERS.length - 1) {
+      tier += 1; streak = 0;
+      await updateTask(taskId, { modelTier: tier, modelFailStreak: 0, modelLabel: MODEL_TIERS[tier].label }).catch(() => {});
+      try { auditLog({ action: 'model-degrade', taskId, tier, model: MODEL_TIERS[tier].label, reason: '模型忙/报错≥3次（服务器被挤爆/请稍后重试）' }); } catch { /* ignore */ }
+      return { action: 'degrade', tier, streak: 0 };
+    }
+    const pauseUntil = new Date(Date.now() + MODEL_PAUSE_MS).toISOString();
+    await updateTask(taskId, { modelTier: tier, modelFailStreak: streak, modelPauseUntil: pauseUntil, modelPausedAt: new Date().toISOString() }).catch(() => {});
+    try { auditLog({ action: 'model-paused', taskId, tier, model: MODEL_TIERS[tier].label, pauseUntil, reason: '三档模型均忙/报错≥3次' }); } catch { /* ignore */ }
+    return { action: 'pause', tier, streak, pauseUntil };
+  }
+  await updateTask(taskId, { modelTier: tier, modelFailStreak: streak }).catch(() => {});
+  return { action: 'retry', tier, streak };
+}
+export async function ensureTaskModelReady(ws, taskId) {
   const readStatus = async () => {
-    const fn = (MODEL_CHECK_TEST && typeof MODEL_CHECK_TEST.pageStatus === 'function') ? MODEL_CHECK_TEST.pageStatus : pageStatus;
+    const fn = (MODEL_CHECK_HOOKS && typeof MODEL_CHECK_HOOKS.pageStatus === 'function') ? MODEL_CHECK_HOOKS.pageStatus : pageStatus;
+    return Promise.resolve().then(() => fn({ wsUrl: ws })).catch((e) => {
+      throw Object.assign(new Error('page-status-failed：' + String((e && e.message) || e)), { code: 'cdp-timeout' });
+    });
+  };
+  const setTierFn = async (w, tier) => {
+    if (MODEL_CHECK_HOOKS && typeof MODEL_CHECK_HOOKS.ensureModelTier === 'function') return MODEL_CHECK_HOOKS.ensureModelTier(w, tier);
+    return ensureModelTier(w, tier);
+  };
+  let task = {};
+  try { task = getTask(taskId) || {}; } catch { task = {}; }
+  let tier = Math.max(0, Math.min(MODEL_TIERS.length - 1, Number(task.modelTier) || 0));
+  let streak = Math.max(0, Number(task.modelFailStreak) || 0);
+  for (let guard = 0; guard < 12; guard++) {
+    const st = await readStatus();
+    if (isModelTierReady(st, tier)) {
+      if (Number(task.modelTier || 0) !== tier) {
+        await updateTask(taskId, { modelTier: tier, modelLabel: MODEL_TIERS[tier].label }).catch(() => {});
+      }
+      return true;
+    }
+    try { await setTierFn(ws, tier); } catch { /* verified below */ }
+    const st2 = await readStatus();
+    if (isModelTierReady(st2, tier)) {
+      await updateTask(taskId, { modelTier: tier, modelLabel: MODEL_TIERS[tier].label }).catch(() => {});
+      return true;
+    }
+    const next = nextModelTierOnFailure(tier, streak);
+    tier = next.tier;
+    streak = next.streak;
+    if (next.action === 'degrade') {
+      await updateTask(taskId, { modelTier: tier, modelFailStreak: 0 }).catch(() => {});
+      try { auditLog({ action: 'model-degrade', taskId, tier, model: MODEL_TIERS[tier].label, reason: '连续忙/报错≥3次自动降级' }); } catch { /* ignore */ }
+      continue;
+    }
+    if (next.action === 'pause') {
+      const pauseUntil = new Date(Date.now() + MODEL_PAUSE_MS).toISOString();
+      await updateTask(taskId, { modelTier: tier, modelFailStreak: streak, modelPauseUntil: pauseUntil, modelPausedAt: new Date().toISOString() }).catch(() => {});
+      await markTaskBlocked(taskId, 'blocked_model', {
+        reason: 'model-paused', errorCode: 'model-paused',
+        nextAction: '模型三档均不可用（GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致）；任务暂停 5 分钟并通知委托方：请等待恢复或调用 glm_cancel 取消',
+      }).catch(() => {});
+      try { auditLog({ action: 'model-paused', taskId, pauseUntil, model: MODEL_TIERS[tier].label }); } catch { /* ignore */ }
+      const err = new Error('model-paused：三档模型均不可用，任务已暂停5分钟并通知委托方等待或取消');
+      err.code = 'model-paused'; err.taskClassified = true;
+      throw err;
+    }
+    await updateTask(taskId, { modelTier: tier, modelFailStreak: streak }).catch(() => {});
+  }
+  const err = new Error('model-unavailable：模型校验重试上限');
+  err.code = 'model-unavailable'; err.taskClassified = true;
+  throw err;
+}
+export async function ensureModelReadyForSend(ws, taskId) {
+  if (!MODEL_CHECK_HOOKS) return ensureTaskModelReady(ws, taskId);
+  // 仅测试注入 hooks 时走旧注入路径（保持既有离线回归兼容）
+  const readStatus = async () => {
+    const fn = (MODEL_CHECK_HOOKS && typeof MODEL_CHECK_HOOKS.pageStatus === 'function') ? MODEL_CHECK_HOOKS.pageStatus : pageStatus;
     return Promise.resolve().then(() => fn({ wsUrl: ws })).catch((e) => {
       throw Object.assign(new Error('page-status-failed：' + String((e && e.message) || e)), { code: 'cdp-timeout' });
     });
@@ -432,7 +530,7 @@ export async function ensureModelReadyForSend(ws, taskId) {
   const st0 = await readStatus();
   if (isModelDeepOk(st0)) return true;
   try {
-    if (MODEL_CHECK_TEST && typeof MODEL_CHECK_TEST.ensureDeepModel === 'function') await MODEL_CHECK_TEST.ensureDeepModel(ws);
+    if (MODEL_CHECK_HOOKS && typeof MODEL_CHECK_HOOKS.ensureDeepModel === 'function') await MODEL_CHECK_HOOKS.ensureDeepModel(ws);
     else await ensureDeepModel(ws);
   } catch { /* retry check below */ }
   const st2 = await readStatus();
@@ -2770,7 +2868,7 @@ export async function callTool(name, args) {
       selfGateHeld = true;
       await withRetry(() => ensureLoggedIn(ws), 5);
       await withRetry(() => ensureChatMode(ws), 3);
-      await withRetry(() => ensureDeepModel(ws), 3);
+      await ensureTaskModelReady(ws, selfTask.taskId);
       const guard = await assertPageWritable(selfAgent, page, ws);
       const selfPc = await probeUserCount(ws);
       if (!selfPc.ok) throw new Error('自评审页未就绪，已拒绝写入，请稍后重试（' + selfPc.reason + '）。');
@@ -2911,6 +3009,13 @@ export async function callTool(name, args) {
               detail: friendly.slice(0, 240),
             }).catch(() => null);
             const did = diagRes && diagRes.diagId ? diagRes.diagId : '';
+            if (info.errorCode === 'model-busy' || /model-busy|服务器被挤爆|请稍后重试|服务器繁忙|服务繁忙|当前使用人数过多|overloaded/i.test(String((e && e.message) || e))) {
+              const busyNote = await noteModelBusyFailure(cur.taskId);
+              if (busyNote && busyNote.action === 'pause') {
+                await markTaskBlocked(cur.taskId, 'blocked_model', { reason: 'model-paused', errorCode: 'model-paused', error: friendly, diagId: did, nextAction: '模型三档均忙/报错（GLM-5.4 深度→GLM-5.3 极致→GLM-5.3-Flash 极致）；任务已暂停 5 分钟并通知委托方：请等待恢复或调用 glm_cancel 取消' }).catch(() => {});
+                return;
+              }
+            }
             if (info.action === 'blocked') {
               await markTaskBlocked(cur.taskId, info.phase || 'blocked_runtime', { reason: info.errorCode, errorCode: info.errorCode, error: friendly, diagId: did, nextAction: info.nextAction || '', recoveryAction: info.recoveryAction }).catch(() => {});
             } else if (info.action === 'failed') {
@@ -3183,7 +3288,7 @@ export async function callTool(name, args) {
   try {
     await withRetry(() => ensureLoggedIn(ws), 5);
     await withRetry(() => ensureChatMode(ws), 3);
-    await withRetry(() => ensureDeepModel(ws), 3);
+    await ensureTaskModelReady(ws, args.taskId);
     let guard = await assertPageWritable(agentId, page, ws);
     guard = await rotateStaleReviewSession(agentId, guard, page, ws, args.taskId);
     syncChecked(agentId, { version: ctx.version, batch: ctx.batch, contextAt: new Date().toISOString() }, guard.rec.conversationId || guard.pageCid || '');
@@ -3587,11 +3692,13 @@ export async function pageAnswerState(ws) {
       const ans = [...document.querySelectorAll('.assistant-message-item')];
       const last = ans[ans.length - 1];
       const extracted = extractAnswerText(last);
+      const errEl = last ? last.querySelector('.assistant-message-item__error') : null;
+      const errorText = errEl ? String(errEl.innerText || '').trim() : '';
       const btn = document.querySelector('button.send-button');
       return {
         userMsgCount: document.querySelectorAll('.user-message-item').length,
         assistantCount: ans.length,
-        lastAnswer: extracted.text,
+        lastAnswer: String(extracted.text || errorText || ''),
         thinkingText: extracted.thinking,
         buttonPresent: !!btn,
         stopped: !!(last && [...last.querySelectorAll('button')].some(b => /重新回答/.test(String(b.innerText || '')))),
@@ -4076,6 +4183,15 @@ export async function reconcileTaskDelivery() {
         continue;
       }
       if (state.stopped) {
+        if (/服务器被挤爆|请稍后重试|服务器繁忙|服务繁忙|当前使用人数过多|系统繁忙|overloaded|too many requests/i.test(String(state.lastAnswer || state.text || ''))) {
+          const busyNote = await noteModelBusyFailure(t.taskId);
+          if (busyNote && busyNote.action === 'pause') {
+            await markTaskBlocked(t.taskId, 'blocked_model', { reason: 'model-paused', errorCode: 'model-paused', error: '模型三档均忙/报错（服务器被挤爆/请稍后重试）', nextAction: '模型三档均忙/报错（GLM-5.4 深度→GLM-5.3 极致→GLM-5.3-Flash 极致）；任务已暂停 5 分钟并通知委托方：请等待恢复或调用 glm_cancel 取消' }).catch(() => {});
+          } else {
+            await markTaskRetry(t.taskId, { reason: 'model-busy', errorCode: 'model-busy', error: '模型繁忙（服务器被挤爆/请稍后重试）：自动降级后重发', recoveryAction: 'model-degrade', resendLost: true }).catch(() => {});
+          }
+          continue;
+        }
         const d = await writeTaskDiagnostic(t, 'answer-stopped-detected', { errorCode: 'answer-stopped-real', decision: 'recover', recoveryAction: 'recover-wait', page: state }).catch(() => '');
         if (taskCid(t)) {
           await markRecoverWaitAtomic(t.taskId, { reason: 'answer-stopped', errorCode: 'answer-stopped-real', recoveryAction: 'regenerate', diagId: d });
@@ -4226,8 +4342,14 @@ export function classifyTaskFailure(e, task = {}) {
   if (code === 'login-required' || /未登录 chatglm\.cn|登录已失效|login-required|请告知用户本人.*登录/.test(msg)) {
     return { action: 'blocked', phase: 'blocked_login', errorCode: 'login-required', recoveryAction: 'blocked-probe', nextAction: '请用户本人在 Chrome 中登录 chatglm.cn 后等待自动恢复（不丢任务）' };
   }
-  if (/切换 GLM-5\.4 深度失败|no-glm54-row|no-model-button|no-deep-row|model-unavailable|模型不可用/.test(msg)) {
-    return { action: 'blocked', phase: 'blocked_model', errorCode: 'model-unavailable', recoveryAction: 'blocked-probe', nextAction: '请确认页面可用 GLM-5.4 深度思考模型；恢复后自动继续' };
+  if (code === 'model-paused' || /model-paused/.test(msg)) {
+    return { action: 'blocked', phase: 'blocked_model', errorCode: 'model-paused', recoveryAction: 'blocked-probe', nextAction: '模型三档均不可用（GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致）；任务已暂停 5 分钟并通知委托方：请等待自动恢复或调用 glm_cancel 取消' };
+  }
+  if (code === 'model-busy' || /model-busy|服务器被挤爆|请稍后重试|服务器繁忙|服务繁忙|当前使用人数过多|系统繁忙|overloaded|too many requests/i.test(msg)) {
+    return { action: 'retry', errorCode: 'model-busy', recoveryAction: 'model-degrade', recoveryMode: 'worker', nextAction: '模型忙/报错：连续≥3次自动降级（GLM-5.4 深度→GLM-5.3 极致→GLM-5.3-Flash 极致），第三档仍失败暂停5分钟并通知委托方等待或取消' };
+  }
+  if (/切换 GLM-5\.(4|3) (深度|极致) 失败|no-glm54-row|no-model-button|no-deep-row|no-model-row|no-tier-sub-row|tier-verify-failed|model-unavailable|模型不可用/.test(msg)) {
+    return { action: 'blocked', phase: 'blocked_model', errorCode: 'model-unavailable', recoveryAction: 'blocked-probe', nextAction: '请确认页面模型可用（GLM-5.4 深度 / GLM-5.3 极致 / GLM-5.3-Flash 极致）；恢复后自动继续' };
   }
   // 0.10.2 R3 P1-B：上传类错误码/消息优先于 chrome/cdp 正则（附件名如 chrome-lifecycle.mjs、cdp.mjs 不得把上传失败误判为 Chrome 故障）。
   if (code === 'platform-waf-blocked' || /platform-waf-blocked/.test(msg)) {
@@ -4379,6 +4501,17 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
           }).catch(() => null);
           const did = diagRes && diagRes.diagId ? diagRes.diagId : '';
           auditLog({ agentId: latest.agentId || runAgent, action: 'task-error-classified', taskId, errorCode: info.errorCode, recoveryAction: info.recoveryAction, plan: info.action, error: String((e && e.message) || e).slice(0, 200) });
+          if (info.errorCode === 'model-busy' || /model-busy|服务器被挤爆|请稍后重试|服务器繁忙|服务繁忙|当前使用人数过多|系统繁忙|overloaded|too many requests/i.test(String((e && e.message) || e))) {
+            const busyNote = await noteModelBusyFailure(taskId);
+            if (busyNote && busyNote.action === 'pause') {
+              await markTaskBlocked(taskId, 'blocked_model', { reason: 'model-paused', errorCode: 'model-paused', error: String((e && e.message) || e), diagId: did, nextAction: '模型三档均忙/报错（GLM-5.4 深度→GLM-5.3 极致→GLM-5.3-Flash 极致）；任务已暂停 5 分钟并通知委托方：请等待恢复或调用 glm_cancel 取消' }).catch(() => {});
+              return;
+            }
+            // 忙/挤爆说明本轮没有有效回答：清失效 cid/发送证据后按新档位重发（resendLost=true），不要进 recover-wait 死循环。
+            const busyR = await markTaskRetry(taskId, { reason: 'model-busy', errorCode: 'model-busy', error: String((e && e.message) || e), recoveryAction: 'model-degrade', diagId: did, resendLost: true, expectedAttempt: Number(latest.attempt || 0) });
+            if (busyR) { advanced = true; continue; }
+            return;
+          }
           if (info.action === 'blocked') {
             await markTaskBlocked(taskId, info.phase || 'blocked_runtime', { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), diagId: did, nextAction: info.nextAction || '', recoveryAction: info.recoveryAction });
             return;
@@ -5292,9 +5425,14 @@ export function startRecoverCollector(task, { force = false } = {}) {
               await markTaskBlocked(tid, 'blocked_login', { reason: 'login-required', errorCode: 'login-required', diagId: d, nextAction: '请用户本人在 Chrome 中登录 chatglm.cn 后等待自动恢复（不丢任务）' }).catch(() => {});
               return;
             }
-            if (/切换 GLM-5\.4 深度失败|no-glm54|model-unavailable/.test(msg)) {
+            if (code === 'model-paused' || /model-paused/.test(msg)) {
+              const d = await writeTaskDiagnostic({ ...cur, taskId: tid }, 'model-paused', { errorCode: 'model-paused', decision: 'blocked', recoveryAction: 'blocked-probe', page: (e && e.page) || {} }).catch(() => '');
+              await markTaskBlocked(tid, 'blocked_model', { reason: 'model-paused', errorCode: 'model-paused', diagId: d, nextAction: '模型三档均不可用（GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致）；任务已暂停 5 分钟并通知委托方：请等待恢复或调用 glm_cancel 取消' }).catch(() => {});
+              return;
+            }
+            if (/切换 GLM-5\.(4|3) (深度|极致) 失败|no-glm54|no-model-row|no-tier-sub-row|tier-verify-failed|model-unavailable/.test(msg)) {
               const d = await writeTaskDiagnostic({ ...cur, taskId: tid }, 'model-blocked', { errorCode: 'model-unavailable', decision: 'blocked', recoveryAction: 'blocked-probe', page: (e && e.page) || {} }).catch(() => '');
-              await markTaskBlocked(tid, 'blocked_model', { reason: 'model-unavailable', errorCode: 'model-unavailable', diagId: d, nextAction: '请确认页面可用 GLM-5.4 深度思考模型；恢复后自动继续' }).catch(() => {});
+              await markTaskBlocked(tid, 'blocked_model', { reason: 'model-unavailable', errorCode: 'model-unavailable', diagId: d, nextAction: '请确认页面模型可用（GLM-5.4 深度 / GLM-5.3 极致 / GLM-5.3-Flash 极致）；恢复后自动继续' }).catch(() => {});
               return;
             }
             const stoppedLike = code === 'answer-stopped-real' || /回复已停止|answer-stopped/.test(msg)
@@ -5587,6 +5725,13 @@ export async function probeBlockedTasksForScheduler(task, { cfg = null, force = 
     const wasLoginOk = memo.lastLoginOk;
     memo.lastLoginOk = logged;
     if (!logged) { memo.lastModelOk = false; return { action: 'none' }; }
+    // 0.11.4 模型自动降级：三档耗尽后的暂停任务，5 分钟内不自动重排；到期后交给 worker 按当前档位再校验/尝试。
+    if (phase === 'blocked_model' && cur.modelPauseUntil) {
+      const until = Date.parse(String(cur.modelPauseUntil));
+      if (Number.isFinite(until) && Date.now() < until) return { action: 'none', paused: true, pauseUntil: cur.modelPauseUntil };
+      const done = await requeueAsWorker('model-pause-elapsed');
+      return done ? { action: 'requeued', pauseElapsed: true } : { action: 'recovery-skipped' };
+    }
     // 外部状态变化（登录 out→in / 模型恢复）→ 重置该任务 autoRecovery totalCount（P1-2）。
     if (wasLoginOk === false) {
       const re = await rearmTaskRecovery(cur.taskId, { external: true });

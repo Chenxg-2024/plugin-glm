@@ -15,7 +15,7 @@ const ARGS = process.argv.slice(2);
 const FRESH = ARGS.includes('--fresh') || ARGS.includes('--full') || ARGS.includes('--no-cache');
 const SERIAL = ARGS.includes('--serial');
 const CONC_ARG = ARGS.find((a) => a.startsWith('--concurrency='));
-const RUNNER_VERSION = '0.11.3-fast-parallel-v1';
+const RUNNER_VERSION = '0.11.3-fixed-r1-fast-parallel-v1';
 const CASES = [
   { name: 'test-0.8.10-repair.mjs' },
   { name: 'test-0.8.10-lock.mjs' },

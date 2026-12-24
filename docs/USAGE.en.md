@@ -1,6 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.11.3`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.11.3-fixed-r1`. Chinese: [USAGE.md](USAGE.md).
+
+> 0.11.3-fixed-r1: Upload-card / SVG image-card and model auto-degradation hotfix (residual stale cards isolated by baseline, `clearAll` waits per round, image cards use `img[alt]`; stale same-agent `self-held` write reservation is taken over after 30s; model tiers GLM-5.4 Deep → GLM-5.3 Extreme → GLM-5.3-Flash Extreme degrade after 3 consecutive busy/error responses per tier, and the third tier pauses 5 minutes with a delegator notice; `/health.activeTaskPages` exposes task/page/tier/pause state); all other capabilities as 0.11.3.
 
 > 0.11.3: Stale review-session hotfix (auto-detect an empty/invalid canonical `plugin-review-*` session before sending and rotate to a fresh chat, archiving the old binding; wait for existing history to render; dedupe `retry-scheduled` logs); all other capabilities as 0.11.2.
 

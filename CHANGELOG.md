@@ -2,6 +2,14 @@
 
 > Public repository artifact. The public package is generated from the development tree with internal docs/configs removed; its contents differ from the internal release archive even when the version string is the same.
 
+## 0.11.3-fixed-r1 (2026-12-24)
+
+- Version unified to `0.11.3-fixed-r1` across `package.json`, `mcp-plugin.json`, the managed runtime instance and this public repository; `/health` reports `version:"0.11.3-fixed-r1"`.
+- Upload-card / SVG image-card fix: `upload-pipeline.mjs`/`glm-page.mjs` isolate residual stale cards with `markBaseline`/`readFreshCards`, make `clearAll` click-delete per round and wait for DOM convergence, and synthesize card text from `img[alt]` for image cards (`is-image-card`, empty `innerText`). `test-0.10.1-upload` 17/17 pass; live runs uploaded a same-name residual card in 3.756s and an SVG image card in 2.831s and left zero residual cards.
+- Write reservation `self-held`: `agent-sessions.mjs` treats a stale same-agent reservation as takeable after 30s instead of 5 minutes, so recovery no longer spins.
+- Model auto-degradation: `glm-page.mjs` adds `MODEL_TIERS` (GLM-5.4 Deep → GLM-5.3 Extreme → GLM-5.3-Flash Extreme) and `.assistant-message-item__error` busy detection; `server-tools.mjs` adds `ensureTaskModelReady/noteModelBusyFailure`: each tier degrades after 3 consecutive busy/error failures, and the third tier after 3 more becomes `blocked + phase=blocked_model + errorCode=model-paused + modelPauseUntil=+300s` with a delegator notice to wait or cancel; fixed `ensureTaskModelReady` clearing `modelFailStreak` so failures accumulate; `/health.activeTaskPages` exposes task/page/tier/pause state.
+- Verification: `test-0.11.4-model-fallback` 10/10, `test-0.11.4-model-degrade-flow` 9/9, `test-0.10.1-auto-run` 38/38, `test-0.10.1-page-probe` 6/6, `test-0.10.1-upload` 17/17 pass; a real task page with injected "服务器被挤爆了，请稍后重试" busy errors degraded from `modelTier=0` to `modelTier=1` on the third consecutive failure; managed instance pid 15468 health 200. 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest unchanged.
+
 ## 0.11.3 (2026-12-22)
 
 - Stale review-session self-healing: before sending, canonical `plugin-review-*` sessions bound to a conversationId whose page renders no history are rotated automatically to a fresh blank chat; the old binding is archived and `review-session-auto-rotated` is audited; rotation failure fails closed with `review-session-rotate-failed` instead of sending to the stale conversation; conversations with history are awaited to render before baseline capture.
@@ -54,7 +62,7 @@
 - Fast checks: `scripts/run-tests.mjs` runs the 25-file regression suite in parallel sandboxes with content-addressed cache (`--fresh/--full/--serial/--concurrency=N`); `scripts/consistency-fast.mjs` runs version/skill/ledger/package/public + child/parent governance in parallel (≤1.5s budget, `--equiv` serial-equivalence, logs to `docs/reviews/v0.10.1/consistency*.log`).
 - Observability/health: `/health` adds `chrome`, `probe`, `cache`, `tasks{queued,running,retrying,blocked,exhausted}`, `blockedTasks`; tasks add `progress/upload/autoRecovery/recoveryHistory/recentEvents/sendBinding`; legacy error codes normalized on read/migration; legacy duplicate blocked tasks merged once (`legacyMergeDone`) with `glm_wait/glm_status` following the kept task; ALM managed-directory install + lifecycle verification.
 
-## 0.11.3 (2026-12-19)
+## 0.11.3-fixed-r1 (2026-12-19)
 
 - Scheduler/task-lifecycle P0 (0.10.0, collaboration protocol v0.5): recoverable states (`running+retrying`, `blocked_login/model/runtime/page-interference`, `running+recover-wait`), `glm_cancel`, `glm_decide_duplicate`, `ok/pending/result` response semantics, duplicate key with realpath+size+sha256 and same-key done reuse/attach, priority aging/starvation guard, lease CAS/heartbeat takeover, `hardTimeoutSec` timeout, redacted diagnostics (`output/diagnostics`, lock + capacity), `/health.scheduler` metrics and `logBytes.diagnostics`, stop exports `output/rollback-pending-tasks.json` summaries. Chrome profile P0: upgrades/install preserve existing `config.json` Chrome profile parameters and `output/profile.json` byte-for-byte, never clear them; legacy aliases and launcher-state fallback supported.
 - Installer (0.10.0): read-only 8-item pre-write self-check fail-closed with last-line JSON (exit 7), post-install verification exit 8 (managed = files/version only, rolled back by ALM; standalone no rollback + file list), exit 43 distinguishes `legacy-plugin-running`/`port-occupied`/`instance-running` using target config `mcpHost/mcpPort`, `-SelfCheckOnly`, interactive six-item menu only for no-arg TTY, `MANIFEST.sha256` generated into zip and offline verified.

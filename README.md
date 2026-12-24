@@ -2,7 +2,9 @@
 
 把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.11.3` · [English](README.en.md)
+当前版本：`0.11.3-fixed-r1` · [English](README.en.md)
+
+> 0.11.3-fixed-r1：上传卡/SVG 图片卡与模型自动降级热修——残留旧卡基线隔离、`clearAll` 逐轮等待、图片卡取 `img[alt]` 合成文本；`self-held` 写预约 30 秒陈旧可接管；模型档位 GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致，每档连续忙/错≥3 次自动降档、第三档再≥3 次暂停 5 分钟并通知委托方；`/health.activeTaskPages` 输出任务/页面/档位/暂停状态；upload 17/17、model-fallback 10/10、model-degrade-flow 9/9 通过；11 工具、v0.5 协议、`schemaVersion:2`、ALM v1.4 manifest 不变。
 
 > 0.11.3：评审会话失效热修——`glm_review` canonical 评审会话已绑定但页面历史为空/失效时，发送前自动新建空白会话并归档旧 binding（审计 `review-session-auto-rotated`；失败拒绝发送）；有历史消息时等待渲染后再发；`retry-scheduled` 同状态日志去重；review-reuse 22/22、scheduler 134/134、monitor 三套、auto-recovery 16/16、window-control 36/36 通过；11 工具、v0.5 协议、`schemaVersion:2`、ALM v1.4 manifest 不变。
 
@@ -77,7 +79,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.11.3）
+## 委托任务与页面状态（0.11.3-fixed-r1）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

@@ -171,6 +171,27 @@ try {
     const ev2 = evaluateUploadBatch([ren], ['_rev_fcheck3.txt TXT 749B']);
     ok('card-renamed-digit-fallback-unique-prefix-size', idx === 0 && ev2.allSuccess === true && multi === -1, JSON.stringify({ idx, allSuccess: ev2.allSuccess, multi }));
   }
+  {
+    // 0.11.4 止血热修：SVG 上传卡渲染为图片缩略卡（innerText 为空，仅 img[alt]=文件名）→ readCards 合成 "<alt> IMG" 后仍须匹配成功。
+    const imgFile = { name: 'f1-install-onboarding.svg', path: path.join(TMP, 'f1-install-onboarding.svg'), size: 4200 };
+    const evImg = evaluateUploadBatch([imgFile], ['f1-install-onboarding.svg IMG']);
+    ok('image-card-alt-name-matches', evImg.allSuccess === true && evImg.ok.length === 1, JSON.stringify(evImg).slice(0, 200));
+  }
+  {
+    // 0.11.4 止血热修：clearAll 后仍残留不可删除的旧失败卡时，基线标记 + readFreshCards 只认本轮新卡，不能再被旧卡拖入 upload-failed。
+    const files = makeFiles(2, 'baseline');
+    const { adapter, stats } = makeAdapter(files, {});
+    const origRead = adapter.readCards.bind(adapter);
+    let marked = false;
+    const origClear = adapter.clearAll.bind(adapter);
+    adapter.clearAll = async () => { await origClear(); };
+    adapter.markBaseline = async () => { marked = true; };
+    adapter.readCards = async () => (marked ? origRead() : ['old-undeletable.txt 1.00KB 上传失败', ...(await origRead())]);
+    adapter.readFreshCards = async () => (marked ? await origRead() : ['old-undeletable.txt 1.00KB 上传失败', ...(await origRead())]);
+    const cards = await runUploadPipeline(files, adapter, { timeoutSec: 120, clearBeforeStart: true });
+    const st = stats();
+    ok('baseline-residual-failed-card-excluded', cards.length === 2 && !cards.some((c) => /old-undeletable/.test(c)) && st.clearCalls === 1 && st.setFilesCalls.length === 1, JSON.stringify({ cards, st: { clear: st.clearCalls, calls: st.setFilesCalls.length } }));
+  }
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }

@@ -332,6 +332,13 @@ const server = http.createServer(async (req, res) => {
         errorCode: String(t.errorCode || ''), updatedAt: String(t.updatedAt || ''),
         autoRecovery: t.autoRecovery && typeof t.autoRecovery === 'object' ? t.autoRecovery : null,
       }));
+      const activeTaskPages = taskList.filter((t) => normalizeHealthStatus(t.status) === 'running').slice(-12).map((t) => ({
+        taskId: String(t.taskId || ''), agentId: String(t.agentId || ''), batch: String(t.batch || ''),
+        targetId: String(t.targetId || ''), cid: String(t.cid || t.conversationId || ''),
+        phase: String(t.phase || ''), progress: String((t.progress && t.progress.stage) || ''),
+        modelTier: Number(t.modelTier) || 0, modelFailStreak: Number(t.modelFailStreak) || 0,
+        modelPauseUntil: String(t.modelPauseUntil || ''), updatedAt: String(t.updatedAt || ''),
+      }));
       const chromeH = RUNTIME_MODE === 'isolated' ? { reachable: false, cached: false, mode: 'isolated' } : lastChromeHealth;
       const nonceHash = nonceHashValue();
       sendJson(res, 200, {
@@ -366,6 +373,7 @@ const server = http.createServer(async (req, res) => {
           exhausted: blockedRows.filter((t) => (t.autoRecovery && t.autoRecovery.exhausted === true) || String(t.errorCode || '') === 'recovery-flapping').length,
         },
         blockedTasks,
+        activeTaskPages,
         upload: {
           inflight: taskList.filter((t) => normalizeHealthStatus(t.status) === 'running' && /upload/i.test(String(t.phase || '') + ' ' + String((t.progress && t.progress.stage) || ''))).length,
           failedTotal: taskList.reduce((a, t) => a + (Number(t.upload && t.upload.failed) || 0), 0),

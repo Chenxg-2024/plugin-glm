@@ -1,6 +1,8 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.11.3`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.11.3-fixed-r1`。English: [USAGE.en.md](USAGE.en.md)。
+
+> 0.11.3-fixed-r1：上传卡/SVG 图片卡与模型自动降级热修（残留旧卡基线隔离、`clearAll` 逐轮等待、图片卡取 `img[alt]`；`self-held` 写预约 30 秒陈旧可接管；模型 GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致，每档连续忙/错≥3 次自动降档，第三档再≥3 次暂停 5 分钟并通知委托方；`/health.activeTaskPages` 暴露任务/页面/档位/暂停状态）；其余能力同 0.11.3。
 
 > 0.11.3：评审会话失效热修（发送前自动检测 canonical `plugin-review-*` 空/失效会话并自动换新+归档旧 binding；有历史消息等待渲染；`retry-scheduled` 日志去重）；其余能力同 0.11.2。
 

@@ -4,7 +4,7 @@
   "name": "plugin-glm",
   "displayName": "Plugin GLM",
   "description": "GLM MCP plugin with alm-mcp-v1 v1.4 native/B pause-resume and loopback-only runtime.",
-  "version": "0.11.3",
+  "version": "0.11.3-fixed-r1",
   "transport": "remote",
   "url": "http://127.0.0.1:9030/mcp",
   "port": 9030,
@@ -25,7 +25,7 @@
       ],
       "cwd": ".",
       "timeoutMs": 15000,
-      "sha256": "3a69e9a60f6df5316b0e03e782f4c7b9e00d4962ae7b8596a1b7aae371a3147c"
+      "sha256": "d56a11459a1f88d7435e689773d406eb4df0de88d209066297cd2ec4a0150ee7"
     },
     "stop": {
       "command": "node",
