@@ -3,7 +3,9 @@ name: plugin-glm
 description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
 ---
 
-# plugin-glm（0.11.3-fixed-r1）
+# plugin-glm（0.11.4）
+
+> 0.11.4：调度漂移/浏览器状态/上传总时限/交付闭环硬化；默认不抢前台，仅数据可见；uploadTimeoutSec 默认600s；旧任务 TTL 清理；activeTaskPages 增漂移/心跳/会话链接；模型忙降级与既有上传热修保留。
 
 > 0.11.3-fixed-r1：上传卡/SVG 图片卡 + 模型自动降级热修。`upload-pipeline.mjs`/`glm-page.mjs` 用 `markBaseline/readFreshCards` 隔离残留旧卡、`clearAll` 逐轮等待，图片卡（`is-image-card`、`innerText` 空）取 `img[alt]` 合成卡片文本；`agent-sessions.mjs` 同 agent 残留写预约 30 秒陈旧可接管。模型档位 `GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致`：每档连续忙/错≥3 次自动降档，第三档再≥3 次 → `blocked_model/model-paused` 暂停 5 分钟并通知委托方；错误气泡 `.assistant-message-item__error` 识别 `model-busy` 走 resendLost 重发；修复 `ensureTaskModelReady` 误清 `modelFailStreak`；`/health.activeTaskPages` 输出任务/页面/档位/暂停状态。upload 17/17、model-fallback 10/10、model-degrade-flow 9/9 PASS；受管实例已同步并 `version:"0.11.3-fixed-r1"`。
 

@@ -2,6 +2,14 @@
 
 > Public repository artifact. The public package is generated from the development tree with internal docs/configs removed; its contents differ from the internal release archive even when the version string is the same.
 
+## 0.11.4 (2026-12-25)
+
+- Scheduler/conversation drift hardening: page drift is detected with `page-drift-detected` audit and persisted as `pageDrift` (expected/current cid, targetId, stage); once send evidence exists no re-dispatch or resend happens; an original cid confirmed missing becomes `blocked_runtime/conversation-drift` with `recoveryAction:"manual"` and `noResend`; transient Chrome/CDP failures keep bounded N27 read-only recovery (single counter, total ≤5 attempts) classified by `classifyDriftFailure`.
+- Browser/page state: `bringTaskPageToFront` is off by default (data-only visibility via `/health.activeTaskPages` and `glm_status`, adding `state/pageDrift/lastErrorCode/heartbeatAgeSec/conversationUrl`); explicit opt-in skips external foreground pages and activates at most once per task; `/health.chrome` reports `recentRestarts/flapping/lastRestartAt` (600s sliding window, ≥3 restarts; recovery does not reset history).
+- Upload deadline: `uploadTimeoutSec` default 600s (30–1800 configurable); total timeout raises `upload-timeout` without restarting a second full upload; 200ms polling, delete-confirmation wait (≥800ms, bounded by remaining deadline); `upload-progress` and 80% `upload-deadline-warning`; unconfirmed uploads never report success.
+- Delivery/TTL: existing idempotent delivery, cache-never-before-task persistence and stale-task TTL (`recover-wait` 30min, `blocked` 24h, `running` 60min; cancel wins; terminal states are never re-dispatched) retained and regression-tested.
+- Verification: new `scripts/test-0.11.4-scheduler-hardening.mjs` 19/19 pass; full suite 31 files ALL PASS (`--fresh`, 53918ms); upload 17/17, model-fallback 10/10, model-degrade-flow 9/9, auto-recovery 16/16, window-control 36/36, auto-run 38/38. 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest unchanged.
+
 ## 0.11.3-fixed-r1 (2026-12-24)
 
 - Version unified to `0.11.3-fixed-r1` across `package.json`, `mcp-plugin.json`, the managed runtime instance and this public repository; `/health` reports `version:"0.11.3-fixed-r1"`.
@@ -62,7 +70,7 @@
 - Fast checks: `scripts/run-tests.mjs` runs the 25-file regression suite in parallel sandboxes with content-addressed cache (`--fresh/--full/--serial/--concurrency=N`); `scripts/consistency-fast.mjs` runs version/skill/ledger/package/public + child/parent governance in parallel (≤1.5s budget, `--equiv` serial-equivalence, logs to `docs/reviews/v0.10.1/consistency*.log`).
 - Observability/health: `/health` adds `chrome`, `probe`, `cache`, `tasks{queued,running,retrying,blocked,exhausted}`, `blockedTasks`; tasks add `progress/upload/autoRecovery/recoveryHistory/recentEvents/sendBinding`; legacy error codes normalized on read/migration; legacy duplicate blocked tasks merged once (`legacyMergeDone`) with `glm_wait/glm_status` following the kept task; ALM managed-directory install + lifecycle verification.
 
-## 0.11.3-fixed-r1 (2026-12-19)
+## 0.11.4 (2026-12-19)
 
 - Scheduler/task-lifecycle P0 (0.10.0, collaboration protocol v0.5): recoverable states (`running+retrying`, `blocked_login/model/runtime/page-interference`, `running+recover-wait`), `glm_cancel`, `glm_decide_duplicate`, `ok/pending/result` response semantics, duplicate key with realpath+size+sha256 and same-key done reuse/attach, priority aging/starvation guard, lease CAS/heartbeat takeover, `hardTimeoutSec` timeout, redacted diagnostics (`output/diagnostics`, lock + capacity), `/health.scheduler` metrics and `logBytes.diagnostics`, stop exports `output/rollback-pending-tasks.json` summaries. Chrome profile P0: upgrades/install preserve existing `config.json` Chrome profile parameters and `output/profile.json` byte-for-byte, never clear them; legacy aliases and launcher-state fallback supported.
 - Installer (0.10.0): read-only 8-item pre-write self-check fail-closed with last-line JSON (exit 7), post-install verification exit 8 (managed = files/version only, rolled back by ALM; standalone no rollback + file list), exit 43 distinguishes `legacy-plugin-running`/`port-occupied`/`instance-running` using target config `mcpHost/mcpPort`, `-SelfCheckOnly`, interactive six-item menu only for no-arg TTY, `MANIFEST.sha256` generated into zip and offline verified.

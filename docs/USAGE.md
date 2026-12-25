@@ -1,6 +1,8 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.11.3-fixed-r1`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.11.4`。English: [USAGE.en.md](USAGE.en.md)。
+
+> 0.11.4：调度器漂移审计/浏览器状态可见性/上传总时限/旧任务 TTL 与交付闭环硬化（默认不抢前台；uploadTimeoutSec=600s 可配 30–1800）。
 
 > 0.11.3-fixed-r1：上传卡/SVG 图片卡与模型自动降级热修（残留旧卡基线隔离、`clearAll` 逐轮等待、图片卡取 `img[alt]`；`self-held` 写预约 30 秒陈旧可接管；模型 GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致，每档连续忙/错≥3 次自动降档，第三档再≥3 次暂停 5 分钟并通知委托方；`/health.activeTaskPages` 暴露任务/页面/档位/暂停状态）；其余能力同 0.11.3。
 

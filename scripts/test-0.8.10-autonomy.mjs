@@ -566,7 +566,7 @@ ok('page-state-filter-placeholder', isPlaceholderAnswer('正在思考') && isPla
 
 ok('sse-capacity', mcpServer.includes('function sseMaxClients') && mcpServer.includes('sseClients: sseClients.size') && !mcpServer.includes('const SSE_MAX') && mcpServer.includes('Number(c.sseMaxClients)'), 'sse capacity not configurable');
 ok('status-cache-readonly', (server.match(/markCachedDelivered\(/g) || []).length === 1 && !server.includes("markTaskDelivered(task.taskId, 'poll')"), 'glm_status(taskId) must not mark delivered');
-ok('version-0.11.3', pkg.version === '0.11.3-fixed-r1', String(pkg.version));
+ok('version-0.11.3', pkg.version === '0.11.4', String(pkg.version));
 
 console.log(JSON.stringify({ pass, fail }));
 process.exitCode = fail ? 1 : 0;

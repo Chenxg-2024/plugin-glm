@@ -1,6 +1,7 @@
 // 0.10.1 多附件上传流水线：小批限流、逐文件重试、长名截断匹配、页面级全量重来（纯逻辑 + 可注入适配器）。
 import fs from 'node:fs';
 import path from 'node:path';
+import { clampUploadTimeoutSec } from './scheduler-resilience.mjs';
 
 export const UPLOAD_BATCH_FILES = 4;
 export const UPLOAD_BATCH_BYTES = 8 * 1024 * 1024;
@@ -166,8 +167,23 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
   const emit = typeof adapter.onEvent === 'function' ? adapter.onEvent : () => {};
   const maxBatchFiles = Math.max(1, Math.floor(Number(opts.batchFiles) || UPLOAD_BATCH_FILES));
   const maxBatchBytes = Math.max(1, Number(opts.batchBytes) || UPLOAD_BATCH_BYTES);
-  const stats = { pageRounds: 0, deliveries: 0, attempts: {}, batchLimit: maxBatchFiles };
+  const totalSec = opts.totalTimeoutSec != null ? clampUploadTimeoutSec(opts.totalTimeoutSec) : 0;
+  const startedAt = now();
+  const totalDeadlineMs = totalSec > 0 ? startedAt + totalSec * 1000 : Infinity;
+  const totalExpired = () => totalSec > 0 && now() >= totalDeadlineMs;
+  const remainingMs = () => totalSec > 0 ? Math.max(0, totalDeadlineMs - now()) : Infinity;
+  const stats = { pageRounds: 0, deliveries: 0, attempts: {}, batchLimit: maxBatchFiles, elapsedMs: 0, deadlineSec: totalSec, deadlineWarned: false };
   const bumpAttempt = (f) => { stats.attempts[f.base] = (stats.attempts[f.base] || 0) + 1; return stats.attempts[f.base]; };
+  const emitProgress = (phase = 'batch') => {
+    const elapsedMs = Math.max(0, now() - startedAt);
+    stats.elapsedMs = elapsedMs;
+    emit({ type: 'upload-progress', phase, elapsedMs, deadlineSec: totalSec, attempts: { ...stats.attempts }, deliveries: stats.deliveries });
+    if (totalSec > 0 && !stats.deadlineWarned && elapsedMs >= totalSec * 1000 * 0.8) {
+      stats.deadlineWarned = true;
+      emit({ type: 'upload-deadline-warning', elapsedMs, deadlineSec: totalSec, pct: Math.round(elapsedMs / (totalSec * 1000) * 100) });
+    }
+  };
+  const totalTimeoutResult = (batch = []) => ({ ok: false, timeout: true, totalTimeout: true, failed: batch.map((f) => ({ ...f })), uploading: [], missing: [], cards: [] });
   const totalBytes = files.reduce((a, f) => a + f.size, 0);
   // 0.10.2 P1-3：复用/重排页可能残留上一轮上传失败卡；开跑前可选清空全部 upload-card，避免首轮立即命中失败卡→upload-failed→flapping。
   if (opts.clearBeforeStart && typeof adapter.clearAll === 'function') {
@@ -191,72 +207,84 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
   emit({ type: 'upload-start', count: files.length, totalBytes });
 
   async function pollBatch(batch, waitMs) {
-    const deadline = now() + waitMs;
+    const deadline = now() + Math.min(waitMs, remainingMs());
     let last = null;
     for (let guard = 0; guard < 10000; guard++) {
+      if (totalExpired()) return { ...totalTimeoutResult(batch), cards: [] };
       const cards = await readCards();
       last = evaluateUploadBatch(batch, cards);
       if (last.allSuccess) return { ok: true, cards };
       if (last.failed.length) return { ok: false, failed: last.failed, uploading: last.uploading, missing: last.missing, cards };
-      if (now() >= deadline) return { ok: false, timeout: true, failed: [...last.missing, ...last.uploading], uploading: last.uploading, missing: last.missing, cards };
-      await sleep(200);
+      if (now() >= deadline) return { ok: false, timeout: true, totalTimeout: totalSec > 0 && remainingMs() <= 0, failed: [...last.missing, ...last.uploading], uploading: last.uploading, missing: last.missing, cards };
+      emitProgress('poll');
+      await sleep(Math.max(1, Math.min(200, totalSec > 0 ? Math.max(10, remainingMs()) : 200)));
     }
-    return { ok: false, timeout: true, failed: [...((last && last.missing) || []), ...((last && last.uploading) || [])], cards: [] };
+    return { ok: false, timeout: true, totalTimeout: totalExpired(), failed: [...((last && last.missing) || []), ...((last && last.uploading) || [])], cards: [] };
   }
 
   async function deliver(batch) {
+    if (totalExpired()) return { ...totalTimeoutResult(batch), cards: [] };
     stats.deliveries += batch.length;
     const batchBytes = batch.reduce((a, f) => a + f.size, 0);
     emit({ type: 'upload-batch', count: batch.length, bytes: batchBytes, batchLimit: stats.batchLimit });
+    emitProgress('batch');
     try { await adapter.setFiles(batch.map((f) => f.path)); }
     catch (e) {
       // P2-5：投递异常也走统一失败路径（单文件重试→页面级全量重来→upload-failed），不直接整批跳过重来机会。
       return { ok: false, timeout: false, setError: true, failed: batch.map((f) => ({ ...f })), uploading: [], missing: [], cards: [] };
     }
-    return pollBatch(batch, batchWaitMs(batchBytes, timeoutSec));
+    return pollBatch(batch, Math.min(batchWaitMs(batchBytes, timeoutSec), remainingMs()));
   }
 
   async function oneRound(batchLimit) {
     let limit = Math.max(1, Number(batchLimit) || 1);
     let pending = files.slice();
     while (pending.length) {
+      if (totalExpired()) return { ok: false, failedFile: pending[0], timeout: true, totalTimeout: true };
       const batch = buildUploadBatches(pending, { maxFiles: limit, maxBytes: maxBatchBytes })[0] || [];
       if (!batch.length) break;
       pending = pending.slice(batch.length);
       let r = await deliver(batch);
+      if (r.totalTimeout || totalExpired()) return { ok: false, failedFile: batch[0], timeout: true, totalTimeout: true };
       if (!r.ok) {
         for (const f of batch) {
           let still = r.failed.some((x) => x.base === f.base);
           if (!still) continue;
           // 点重试 2 次（间隔 2s / 4s），仍失败则删除卡片并单独重投 2 次（间隔 8s）
-          for (let k = 0; k < 2 && still; k++) {
+          for (let k = 0; k < 2 && still && !totalExpired(); k++) {
             bumpAttempt(f);
             emit({ type: 'upload-file', name: f.base.slice(0, 64), bytes: f.size, attempt: stats.attempts[f.base], phase: 'click-retry' });
             try { await adapter.clickRetry(f); } catch { /* ignore */ }
-            await sleep(k === 0 ? 2000 : 4000);
-            const pr = await pollBatch([f], Math.min(60000, batchWaitMs(f.size + 1, timeoutSec)));
+            await sleep(Math.min(k === 0 ? 2000 : 4000, remainingMs()));
+            const pr = await pollBatch([f], Math.min(60000, batchWaitMs(f.size + 1, timeoutSec), remainingMs()));
+            if (pr.totalTimeout) return { ok: false, failedFile: f, timeout: true, totalTimeout: true };
             if (pr.ok) still = false;
           }
-          for (let k = 0; k < 2 && still; k++) {
+          for (let k = 0; k < 2 && still && !totalExpired(); k++) {
             bumpAttempt(f);
             emit({ type: 'upload-file', name: f.base.slice(0, 64), bytes: f.size, attempt: stats.attempts[f.base], phase: 'delete-redeliver' });
             try { await adapter.deleteCard(f); } catch { /* ignore */ }
-            await sleep(8000);
+            // 删除确认至少 800ms；若总截止先到则中止，不再 setFiles 重投。
+            const confirmWait = Math.min(8000, remainingMs());
+            if (totalExpired() || confirmWait < 800) return { ok: false, failedFile: f, timeout: true, totalTimeout: true };
+            await sleep(confirmWait);
+            if (totalExpired()) return { ok: false, failedFile: f, timeout: true, totalTimeout: true };
             try { await adapter.setFiles([f.path]); } catch { /* ignore */ }
-            const pr = await pollBatch([f], Math.min(60000, batchWaitMs(f.size + 1, timeoutSec)));
+            const pr = await pollBatch([f], Math.min(60000, batchWaitMs(f.size + 1, timeoutSec), remainingMs()));
+            if (pr.totalTimeout) return { ok: false, failedFile: f, timeout: true, totalTimeout: true };
             if (pr.ok) still = false;
           }
           if (still) {
             limit = Math.max(1, Math.floor(limit / 2));
             stats.batchLimit = limit;
-            return { ok: false, failedFile: f, timeout: false };
+            return { ok: false, failedFile: f, timeout: totalExpired(), totalTimeout: totalExpired() };
           }
         }
-        r = await pollBatch(batch, Math.min(60000, batchWaitMs(batch.reduce((a, f) => a + f.size, 0), timeoutSec)));
+        r = await pollBatch(batch, Math.min(60000, batchWaitMs(batch.reduce((a, f) => a + f.size, 0), timeoutSec), remainingMs()));
         if (!r.ok) {
           limit = Math.max(1, Math.floor(limit / 2));
           stats.batchLimit = limit;
-          return { ok: false, failedFile: r.failed[0] || batch[0], timeout: !!r.timeout };
+          return { ok: false, failedFile: r.failed[0] || batch[0], timeout: !!r.timeout, totalTimeout: !!r.totalTimeout };
         }
       }
     }
@@ -264,16 +292,19 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
   }
 
   let result = await oneRound(stats.batchLimit);
-  if (!result.ok) {
+  if (!result.ok && !result.totalTimeout && !totalExpired()) {
     stats.pageRounds = 1;
     emit({ type: 'upload-page-retry', reason: (result.failedFile && result.failedFile.name) || 'failed', batchLimit: stats.batchLimit });
     try { if (typeof adapter.clearAll === 'function') await adapter.clearAll(); } catch { /* ignore */ }
-    await sleep(1000);
-    await markBaseline();
-    result = await oneRound(stats.batchLimit);
+    await sleep(Math.min(1000, remainingMs()));
+    if (!totalExpired()) {
+      await markBaseline();
+      result = await oneRound(stats.batchLimit);
+    }
   }
   if (!result.ok) {
-    emit({ type: 'upload-failed', failed: (result.failedFile && result.failedFile.name) || '', timeout: !!result.timeout });
+    stats.elapsedMs = Math.max(0, now() - startedAt);
+    emit({ type: 'upload-failed', failed: (result.failedFile && result.failedFile.name) || '', timeout: !!result.timeout, totalTimeout: !!result.totalTimeout, elapsedMs: stats.elapsedMs, deadlineSec: totalSec });
     const err = uploadError(result.timeout ? 'upload-timeout' : 'upload-failed', result.failedFile, stats);
     // 0.10.2 P2-2：上传适配器从浏览器 performance 资源项捕获 chat_upload HTTP 405 → 确定性平台 WAF 信号（可回流知识库）。
     if (typeof adapter.detectUploadWaf === 'function') {
@@ -288,6 +319,9 @@ export async function runUploadPipeline(inputFiles, adapter = {}, opts = {}) {
         }
       } catch { /* ignore */ }
     }
+    err.timeoutTotal = !!result.totalTimeout;
+    err.elapsedMs = stats.elapsedMs;
+    err.deadlineSec = totalSec;
     throw err;
   }
   const cards = await readCards();

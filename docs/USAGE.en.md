@@ -1,6 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.11.3-fixed-r1`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.11.4`. Chinese: [USAGE.md](USAGE.md).
+
+> 0.11.4: Scheduler drift auditing / browser state visibility / upload total deadline / stale-task TTL & delivery hardening (no focus steal by default; uploadTimeoutSec=600s configurable 30–1800).
 
 > 0.11.3-fixed-r1: Upload-card / SVG image-card and model auto-degradation hotfix (residual stale cards isolated by baseline, `clearAll` waits per round, image cards use `img[alt]`; stale same-agent `self-held` write reservation is taken over after 30s; model tiers GLM-5.4 Deep → GLM-5.3 Extreme → GLM-5.3-Flash Extreme degrade after 3 consecutive busy/error responses per tier, and the third tier pauses 5 minutes with a delegator notice; `/health.activeTaskPages` exposes task/page/tier/pause state); all other capabilities as 0.11.3.
 

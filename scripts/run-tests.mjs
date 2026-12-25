@@ -45,6 +45,9 @@ const CASES = [
   { name: 'test-0.11.0-alm-v14.mjs' },
   { name: 'test-0.11.1-rename-recovery.mjs' },
   { name: 'test-0.11.2-window-control.mjs' },
+  { name: 'test-0.11.4-model-fallback.mjs' },
+  { name: 'test-0.11.4-model-degrade-flow.mjs' },
+  { name: 'test-0.11.4-scheduler-hardening.mjs' },
 ];
 const SKIP_TOP = new Set(['.git', 'output', 'config.json', 'node_modules', 'history', 'trash', 'docs']);
 const COPY_DIRS = ['scripts', 'programfiles', 'dev'];

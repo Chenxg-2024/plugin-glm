@@ -7,6 +7,7 @@ import { ensureChromeForWork, chromeHealthLive, noteChromeLoginState } from './c
 import { normalizeLegacyErrorCode, retryAfterSecOf, canAutoRetry, recoveryClass, detectFlapping, onRecovered as autoRecoveryOnRecovered, exhaustedNextAction, rearmForExternalChange, rearmForUser, initialAutoRecovery, normalizeAutoRecovery } from './auto-recovery.mjs';
 import { digestFiles } from './fast-digest.mjs';
 import { MAX_UPLOAD_FILES, MAX_UPLOAD_TOTAL_BYTES } from './upload-pipeline.mjs';
+import { buildPageDrift, classifyDriftFailure, clampUploadTimeoutSec, decideDriftRecovery, decidePageActivation } from './scheduler-resilience.mjs';
 import { resolveProfile } from './profile.mjs';
 import { listTargets, evaluate, getWindowForTarget, activateTarget } from './cdp.mjs';
 import {
@@ -367,12 +368,33 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
       }
       if (code === 'conversation-drift-during-wait' || /页面会话已漂移/.test(msg)) {
         recoverRounds++;
-        if (Date.now() < end && recoverRounds <= 8) {
-          try { await recoverPage(recoverRounds, e); } catch { /* ignore */ }
+        const curT = taskId ? (getTask(taskId) || {}) : {};
+        const pNow = getPage() || {};
+        const drift = buildPageDrift({
+          expectedCid: expectedCid || taskCid(curT) || '',
+          currentCid: (e && (e.currentCid || (e.page && e.page.currentCid))) || '',
+          targetId: pNow.id || curT.targetId || '',
+          stage: 'wait', action: 'readonly-recover', recoverable: false, cause: msg,
+        });
+        auditLog({ action: 'page-drift-detected', agentId, taskId, expectedCid: drift.expectedCid.slice(0, 16), currentCid: drift.currentCid.slice(0, 16), targetId: drift.targetId, stage: 'wait', recoverRounds });
+        if (taskId) {
+          try { await updateTask(taskId, { pageDrift: drift, lastRecoveryAction: 'page-drift-detect', errorCode: 'conversation-drift' }, { recovery: true }); } catch { /* ignore */ }
+        }
+        let recoverErr = null;
+        const limit = 5;
+        if (recoverRounds <= limit && Date.now() < end) {
+          try { await recoverPage(recoverRounds, e); await sleep(800); continue; }
+          catch (re) { recoverErr = re; }
+        }
+        const causeKind = classifyDriftFailure(String((recoverErr && recoverErr.message) || msg));
+        const decision = decideDriftRecovery({ attempt: recoverRounds, limit, causeKind, recoverSucceeded: false, nowMs: Date.now(), endMs: end });
+        if (decision.action === 'retry') {
           await sleep(Math.min(15000, 1000 * Math.min(5, recoverRounds)));
           continue;
         }
-        throw e;
+        const err = e instanceof Error ? e : new Error(msg);
+        err.code = decision.errorCode; err.errorCode = decision.errorCode; err.recoverable = false; err.noResend = decision.noResend; err.driftCause = causeKind; err.recoveryAction = decision.recoveryAction;
+        throw err;
       }
       throw e;
     }
@@ -550,6 +572,25 @@ export async function clearSendSubmitIfUnsent(taskId, started) {
   if (!taskId || !started || started.ok !== false) return;
   if (!PRE_SEND_UNSENT_ERRORS.has(String(started.error || ''))) return;
   await updateTask(String(taskId), { sendSubmitAt: '' }).catch(() => {});
+}
+
+const TASK_ACTIVATED = new Set();
+async function maybeActivateTaskPage(taskId, targetId) {
+  try {
+    const cfg = readConfig();
+    const tid = String(taskId || ''); const pid = String(targetId || '');
+    if (!tid || !pid) return false;
+    let pages = [];
+    try { pages = await listTargets(); } catch { pages = []; }
+    const dec = decidePageActivation({ configFlag: cfg.bringTaskPageToFront === true, activated: TASK_ACTIVATED.has(tid), pages, targetId: pid });
+    if (!dec.allow) {
+      if (dec.reason === 'external-page' || dec.reason === 'once-per-task') auditLog({ action: dec.reason === 'external-page' ? 'page-activate-skipped-external' : 'page-activate-skipped-once', taskId: tid, targetId: pid });
+      return false;
+    }
+    TASK_ACTIVATED.add(tid);
+    try { await activateTarget(pid); auditLog({ action: 'page-activated', taskId: tid, targetId: pid }); return true; }
+    catch (e) { auditLog({ action: 'page-activate-failed', taskId: tid, targetId: pid, error: String((e && e.message) || e).slice(0, 160) }); return false; }
+  } catch { return false; }
 }
 
 function makeSendBinding(page, promptText, started) {
@@ -2892,6 +2933,7 @@ export async function callTool(name, args) {
         let selfFileDeadline = 0;
         let selfSendBinding = null;
         let selfUploadSeq = 0;
+        await maybeActivateTaskPage(selfTask.taskId, page.id);
         result = await uploadAndAsk(
           ws,
           args.files.map((f) => path.resolve(ROOT, f)),
@@ -2906,14 +2948,17 @@ export async function callTool(name, args) {
           guard.pageCid,
           {
             onBeforeSubmit: async () => { await updateTask(selfTask.taskId, { sendSubmitAt: new Date().toISOString() }); },
+            uploadTimeoutSec: clampUploadTimeoutSec(readConfig().uploadTimeoutSec, 600),
             onEvent: (ev) => {
               selfUploadSeq++;
-              if (!['upload-start', 'upload-complete', 'upload-failed', 'upload-page-retry'].includes(ev.type) && selfUploadSeq % 6 !== 1) return;
+              if (!['upload-start', 'upload-complete', 'upload-failed', 'upload-page-retry', 'upload-progress', 'upload-deadline-warning'].includes(ev.type) && selfUploadSeq % 6 !== 1) return;
               const curT = getTask(selfTask.taskId) || {};
               const up = { ...(curT.upload && typeof curT.upload === 'object' ? curT.upload : {}), lastEvent: ev.type, updatedAt: new Date().toISOString() };
-              if (ev.type === 'upload-start') { up.total = Number(ev.count) || 0; up.done = 0; up.failed = 0; }
+              if (ev.type === 'upload-start') { up.total = Number(ev.count) || 0; up.done = 0; up.failed = 0; up.deadlineSec = Number(ev.deadlineSec) || 0; }
               if (ev.type === 'upload-complete') up.done = Number(ev.count) || up.total || 0;
               if (ev.type === 'upload-failed') up.failed = (Number(up.failed) || 0) + 1;
+              if (ev.elapsedMs != null) up.elapsedMs = Number(ev.elapsedMs) || 0;
+              if (ev.deadlineSec != null) up.deadlineSec = Number(ev.deadlineSec) || 0;
               updateTask(selfTask.taskId, { upload: up, progress: { stage: 'uploading', updatedAt: new Date().toISOString() } }).catch(() => {});
             },
             onStarted: async (started) => {
@@ -3416,6 +3461,7 @@ export async function callTool(name, args) {
     const allowCidAdoptUpload = !guard.pageCid && !guard.rec.conversationId;
     let uploadSendBinding = null;
     let uploadEventSeq = 0;
+    await maybeActivateTaskPage(args.taskId, page.id);
     const result = await uploadAndAsk(
       ws,
       args.files.map((f) => path.resolve(ROOT, f)),
@@ -3430,15 +3476,18 @@ export async function callTool(name, args) {
       guard.rec.conversationId,
       {
         onBeforeSubmit: async () => { await updateTask(args.taskId, { sendSubmitAt: new Date().toISOString() }); },
+        uploadTimeoutSec: clampUploadTimeoutSec(readConfig().uploadTimeoutSec, 600),
         onEvent: (ev) => {
           uploadEventSeq++;
-          if (!['upload-start', 'upload-complete', 'upload-failed', 'upload-page-retry'].includes(ev.type) && uploadEventSeq % 6 !== 1) return;
+          if (!['upload-start', 'upload-complete', 'upload-failed', 'upload-page-retry', 'upload-progress', 'upload-deadline-warning'].includes(ev.type) && uploadEventSeq % 6 !== 1) return;
           const curT = getTask(args.taskId) || {};
           const up = { ...(curT.upload && typeof curT.upload === 'object' ? curT.upload : {}) };
-          if (ev.type === 'upload-start') { up.total = Number(ev.count) || 0; up.done = 0; up.failed = 0; up.retrying = 0; up.attempt = 0; }
+          if (ev.type === 'upload-start') { up.total = Number(ev.count) || 0; up.done = 0; up.failed = 0; up.retrying = 0; up.attempt = 0; up.deadlineSec = Number(ev.deadlineSec) || 0; }
           if (ev.type === 'upload-complete') { up.done = Number(ev.count) || up.total || 0; }
-          if (ev.type === 'upload-failed') { up.failed = (Number(up.failed) || 0) + 1; }
+          if (ev.type === 'upload-failed') { up.failed = (Number(up.failed) || 0) + 1; up.elapsedMs = Number(ev.elapsedMs) || up.elapsedMs || 0; }
           if (ev.type === 'upload-file') { up.attempt = Math.max(Number(up.attempt) || 0, Number(ev.attempt) || 0); }
+          if (ev.elapsedMs != null) up.elapsedMs = Number(ev.elapsedMs) || 0;
+          if (ev.deadlineSec != null) up.deadlineSec = Number(ev.deadlineSec) || 0;
           up.lastEvent = ev.type;
           up.updatedAt = new Date().toISOString();
           updateTask(args.taskId, { upload: up, progress: { stage: 'uploading', updatedAt: new Date().toISOString() } }).catch(() => {});
@@ -4368,11 +4417,14 @@ export function classifyTaskFailure(e, task = {}) {
   if (codeIsChrome && /cdp|chrome|ECONNREFUSED|ECONNRESET|WebSocket|Target closed|connect.*9024|浏览器/.test(msg) && !/page-budget|window-full/.test(msg)) {
     return { action: 'blocked', phase: 'blocked_runtime', errorCode: /ECONNREFUSED|connect|cdp/i.test(msg) ? 'cdp-timeout' : 'chrome-unavailable', recoveryAction: 'blocked-probe', nextAction: 'Chrome/CDP 不可用；恢复后自动继续，或检查 Chrome 实例' };
   }
-  if (/reply-timeout|等待回复超时|monitor-timeout|page-lost|page-recovery-required|conversation-drift|页面会话已漂移|recover-timeout/i.test(msg)) {
+  if (/conversation-drift|页面会话已漂移/.test(msg) && !/reply-timeout|等待回复超时|monitor-timeout|page-lost|page-recovery-required|recover-timeout/i.test(msg)) {
+    return { action: 'blocked', phase: 'blocked_runtime', errorCode: 'conversation-drift', recoveryAction: 'manual', nextAction: '页面会话漂移且原会话不可恢复（不重发已发送任务）；请人工取回原会话或调用 glm_cancel 取消' };
+  }
+  if (/reply-timeout|等待回复超时|monitor-timeout|page-lost|page-recovery-required|recover-timeout/i.test(msg)) {
     if (wasSent) {
       return {
         action: 'retry',
-        errorCode: /conversation-drift|漂移/i.test(msg) ? 'conversation-drift' : (/等待回复超时|reply-timeout/.test(msg) ? 'reply-timeout' : 'page-recovery-required'),
+        errorCode: /等待回复超时|reply-timeout/.test(msg) ? 'reply-timeout' : 'page-recovery-required',
         recoveryAction: 'recover-wait', recoveryMode: 'collector', nextAction: '任务保留，按 cid 重开/恢复等待，不重发',
       };
     }

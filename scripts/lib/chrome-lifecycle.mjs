@@ -7,6 +7,7 @@ import { ensureChromeReady, profileDir } from './heal.mjs';
 import { readGuardState } from './chrome-guard.mjs';
 import { readTasks, rearmTaskRecovery } from './task-store.mjs';
 import { recoveryClass } from './auto-recovery.mjs';
+import { computeFlapping, recordRestartHistory } from './scheduler-resilience.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
@@ -27,6 +28,9 @@ const state = {
   lastGeneration: 0,
   wasReachable: null,
   lastLoginState: '',
+  restartHistory: [],
+  lastRestartAt: 0,
+  lastFlappingAuditAt: 0,
 };
 
 export function noteChromeLoginState(loginState) {
@@ -108,6 +112,8 @@ export function ensureChromeForWork(reason = 'work') {
           state.lastResult = 'started';
           state.lastError = '';
           state.lastStartedAt = Date.now();
+          state.lastRestartAt = state.lastStartedAt;
+          state.restartHistory = recordRestartHistory(state.restartHistory, state.lastStartedAt, 600000);
           state.wasReachable = true;
           const g = readGuardState();
           const gen = Number((g && g.generation) || (r && r.generation)) || 0;
@@ -205,6 +211,9 @@ export function chromeHealth() {
     keepaliveRuns: state.keepaliveRuns,
     keepaliveSkips: state.keepaliveSkips,
     pausedUntil: state.pausedUntil ? new Date(state.pausedUntil).toISOString() : '',
+    recentRestarts: (() => { const f = computeFlapping(state.restartHistory, Date.now()); return f.recent.map((t) => new Date(t).toISOString()); })(),
+    flapping: computeFlapping(state.restartHistory, Date.now()).flapping,
+    lastRestartAt: state.lastRestartAt ? new Date(state.lastRestartAt).toISOString() : '',
   };
 }
 
@@ -221,6 +230,7 @@ export function configureChromeLifecycleTest(overrides = {}) {
     state.ensureCount = 0; state.lastEnsureAt = ''; state.lastError = ''; state.lastResult = '';
     state.quickExits = []; state.pausedUntil = 0; state.keepaliveRuns = 0; state.keepaliveSkips = 0;
     state.lastStartedAt = 0; state.lastGeneration = 0; state.wasReachable = null; state.lastLoginState = '';
+    state.restartHistory = []; state.lastRestartAt = 0; state.lastFlappingAuditAt = 0;
     inflight.clear();
   }
 }

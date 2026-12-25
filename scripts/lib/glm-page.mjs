@@ -6,6 +6,7 @@ import { resolveProfile } from './profile.mjs';
 import { URL_PARSE_SOURCE, parseChatUrl } from './agent-sessions.mjs';
 import { hash as nodeHash } from 'node:crypto';
 import { runUploadPipeline, normalizeUploadFiles, sizeLabel } from './upload-pipeline.mjs';
+import { clampUploadTimeoutSec } from './scheduler-resilience.mjs';
 
 const DEEP_LABEL = '深度';
 
@@ -1353,8 +1354,10 @@ export async function uploadFilesViaSequence(wsUrl, absFiles, opts = {}) {
     await evaluate(wsUrl, `(() => { try { if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(1000); if (performance.clearResourceTimings) performance.clearResourceTimings(); } catch (e) {} return true; })()`, 5);
   } catch { /* ignore */ }
   // 0.10.2 P1-3：clearBeforeStart=true 让流水线在首批投递前先 clearAll 清理复用页残留失败卡（含 200ms 等待）。
+  const totalTimeoutSec = clampUploadTimeoutSec(opts.uploadTimeoutSec != null ? opts.uploadTimeoutSec : (opts.totalTimeoutSec != null ? opts.totalTimeoutSec : 600));
   const cards = await runUploadPipeline(list, adapter, {
     timeoutSec: Math.max(30, Number(opts.timeoutSec) || 900),
+    totalTimeoutSec,
     onEvent: opts.onEvent,
     clearBeforeStart: true,
   });
@@ -1367,7 +1370,7 @@ export async function uploadAndAsk(wsUrl, files, instruction, timeoutSec = 900, 
   }
   const before = await pageStatus({ wsUrl });
   if (modelTierOf(before.modelButton) < 0) await ensureModelTier(wsUrl, 0);
-  const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)), { timeoutSec, onEvent: opts.onEvent });
+  const cards = await uploadFilesViaSequence(wsUrl, files.map((f) => path.resolve(f)), { timeoutSec, uploadTimeoutSec: opts.uploadTimeoutSec, onEvent: opts.onEvent });
   await beforeSend();
   const reply = await sendPrompt(wsUrl, instruction, timeoutSec, expectedCid, opts);
   return { text: reply.text, cards, elapsedSec: reply.elapsedSec, startedUrl: reply.startedUrl || '', adoptedCid: reply.adoptedCid || '' };

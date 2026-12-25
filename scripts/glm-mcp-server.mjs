@@ -21,6 +21,7 @@ import { checkLocalRequest } from './lib/local-origin.mjs';
 import { sumLogBytes } from './lib/log-rotate.mjs';
 import { startSchedulerLoop, stopSchedulerLoop, schedulerHealth } from './lib/task-scheduler.mjs';
 import { rectificationKBStatus } from './lib/rectification-kb.mjs';
+import { summarizeTaskPage } from './lib/scheduler-resilience.mjs';
 import { schedulerCoreStatus } from './lib/scheduler-core.mjs';
 import { diagnosticsBytes, healDiagnosticsLockOnStartup } from './lib/task-diagnostics.mjs';
 
@@ -338,6 +339,7 @@ const server = http.createServer(async (req, res) => {
         phase: String(t.phase || ''), progress: String((t.progress && t.progress.stage) || ''),
         modelTier: Number(t.modelTier) || 0, modelFailStreak: Number(t.modelFailStreak) || 0,
         modelPauseUntil: String(t.modelPauseUntil || ''), updatedAt: String(t.updatedAt || ''),
+        ...summarizeTaskPage(t, Date.now()),
       }));
       const chromeH = RUNTIME_MODE === 'isolated' ? { reachable: false, cached: false, mode: 'isolated' } : lastChromeHealth;
       const nonceHash = nonceHashValue();
