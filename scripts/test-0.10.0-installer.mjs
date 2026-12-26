@@ -394,7 +394,7 @@ try {
   // ---------- 10) 静态：退出码/CLI/菜单/MANIFEST/Chrome profile 保护逻辑 ----------
   const instText = fs.readFileSync(path.join(ROOT, 'install.ps1'), 'utf8');
   const batText = fs.readFileSync(path.join(ROOT, 'install.bat'), 'utf8');
-  ok('installer-exitcodes-static', /-SelfCheckOnly/.test(instText) && /'refusing standalone install[^']*' 5/.test(instText) && /exit 6/.test(instText) && /exit 8/.test(instText) && /43/.test(instText) && /MANIFEST\.sha256/.test(instText) && /exit 2/.test(instText));
+  ok('installer-exitcodes-static', /-SelfCheckOnly/.test(instText) && /'refusing standalone install[^']*' 5/.test(instText) && /Exit-Install 6/.test(instText) && /Exit-Install 8/.test(instText) && /43/.test(instText) && /MANIFEST\.sha256/.test(instText) && /Exit-Install 2/.test(instText));
   ok('installer-menu-six-options', /Show-Menu/.test(instText) && /1\. 受管安装/.test(instText) && /2\. 独立安装/.test(instText) && /3\. 仅自检/.test(instText) && /4\. 预演/.test(instText) && /5\. 帮助/.test(instText) && /0\. 退出/.test(instText) && /非法输入超过 3 次/.test(instText));
   ok('install-bat-thin-wrapper-forward-exit', /%~dp0install\.ps1" %\*/.test(batText) && /exit \/b %ERRORLEVEL%/.test(batText) && !/^\s*pause\s*$/m.test(batText) && batText.includes('Press any key'), batText);
   ok('installer-chrome-profile-preserve-logic', /Get-ProfileSnapshot/.test(instText) && /chrome-profile-config-modified/.test(instText) && /config\.json-modified/.test(instText) && /kept byte-for-byte; Chrome profile reused/.test(instText) && /output\/profile\.json are preserved byte-for-byte/.test(instText));

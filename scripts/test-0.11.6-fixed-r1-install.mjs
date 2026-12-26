@@ -55,8 +55,21 @@ try {
 
   const inst = fs.readFileSync(path.join(ROOT, 'install.ps1'), 'utf8');
   const st = fs.readFileSync(path.join(ROOT, 'scripts/start.ps1'), 'utf8');
-  ok('installer-fixed-r1-contract', /\[string\]\$RunningProcess/.test(inst) && /\[switch\]\$NoPause/.test(inst) && /\[switch\]\$SkipServiceTest/.test(inst) && /\[DEFERRED\] 未安装：保留现有进程，稍后安装/.test(inst) && /function Test-ServiceCanStart/.test(inst) && /function Finish-InstallResult/.test(inst) && /\[OK\] 安装成功：/.test(inst) && /\[ERROR\] 安装失败：/.test(inst) && /install-hosts\.mjs/.test(inst) && /ALM 委托失败/.test(inst) && /--agents/.test(inst));
+  ok('installer-fixed-r1-contract', /\[string\]\$RunningProcess/.test(inst) && /\[switch\]\$NoPause/.test(inst) && /\[switch\]\$PauseAtEnd/.test(inst) && /\[switch\]\$SkipServiceTest/.test(inst) && /\[DEFERRED\] 未安装：保留现有进程，稍后安装/.test(inst) && /function Test-ServiceCanStart/.test(inst) && /function Finish-InstallResult/.test(inst) && /\[OK\] 安装成功：/.test(inst) && /\[ERROR\] 安装失败：/.test(inst) && /install-hosts\.mjs/.test(inst) && /ALM 委托失败/.test(inst) && /--agents/.test(inst));
   ok('start-takeover-contract', /\[switch\]\$NoPrompt/.test(st) && /function Read-TakeoverPrompt/.test(st) && /choice\.exe \/c 10 \/n \/t 10 \/d 0/.test(st) && /\[保留\] 已有 plugin-glm 实例继续运行/.test(st) && /\[1\] 接管/.test(st));
+
+  // menu-pause：双击 install.bat 菜单子进程带 -PauseAtEnd 时必须停留并显示结论；自动化 -NoPause 保持静默
+  const runInstPause = (args) => spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'install.ps1'), ...args], { encoding: 'utf8', input: '', timeout: 120000 });
+  ok('menu-child-args-contract', /'-Managed', '-NonInteractive', '-Yes', '-PauseAtEnd'/.test(inst) && /'-Yes', '-PauseAtEnd'/.test(inst) && /'-SelfCheckOnly', '-PauseAtEnd'/.test(inst) && /'-DryRun', '-NonInteractive', '-Yes', '-PauseAtEnd'/.test(inst));
+  ok('wait-pause-contract', /if \(\$NonInteractive -and -not \$PauseAtEnd\) \{ return \}/.test(inst) && /function Exit-Install/.test(inst) && /^trap \{/m.test(inst));
+  const rOkPause = runInstPause(['-NonInteractive', '-Yes', '-NoWriteMcp', '-SkipServiceTest', '-PauseAtEnd', '-DataDir', path.join(TMP, 'pause-data')]);
+  ok('pause-success-visible', rOkPause.status === 0 && /\[OK\]/.test(rOkPause.stdout) && /Press any key to close/.test(rOkPause.stdout), JSON.stringify({ status: rOkPause.status, tail: String(rOkPause.stdout || '').slice(-400), err: String(rOkPause.stderr || '').slice(-200) }));
+  const rParamPause = runInstPause(['-NonInteractive', '-PauseAtEnd', '-BogusOption']);
+  ok('pause-paramfail-visible', rParamPause.status === 2 && /\[ERROR\]/.test(rParamPause.stdout) && /Press any key to close/.test(rParamPause.stdout), JSON.stringify({ status: rParamPause.status, tail: String(rParamPause.stdout || '').slice(-300) }));
+  const rSelfPause = runInstPause(['-SelfCheckOnly', '-PauseAtEnd']);
+  ok('pause-selfcheck-visible', rSelfPause.status === 0 && /Press any key to close/.test(rSelfPause.stdout), JSON.stringify({ status: rSelfPause.status, tail: String(rSelfPause.stdout || '').slice(-240) }));
+  const rNoPause = runInstPause(['-SelfCheckOnly', '-NonInteractive', '-NoPause']);
+  ok('nopause-automation-silent', rNoPause.status === 0 && !/Press any key to close/.test(rNoPause.stdout), JSON.stringify({ status: rNoPause.status, tail: String(rNoPause.stdout || '').slice(-240) }));
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }

@@ -12,6 +12,7 @@
     [string]$DataDir = '',
     [string]$RunningProcess = '',
     [switch]$NoPause,
+    [switch]$PauseAtEnd,
     [switch]$SkipServiceTest,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -25,18 +26,47 @@ $Pkg = $null
 try { $Pkg = Get-Content -LiteralPath (Join-Path $Root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
 $PkgVersion = if ($Pkg -and $Pkg.version) { [string]$Pkg.version } else { '' }
 
+function Wait-InstallPause {
+    if ($NoPause) { return }
+    if ($NonInteractive -and -not $PauseAtEnd) { return }
+    try {
+        $redirected = $false
+        try { $redirected = [Console]::IsInputRedirected } catch { $redirected = $true }
+        if (-not $redirected) {
+            Write-Host ''
+            Write-Host 'Press any key to close' -NoNewline
+            try { [void][Console]::ReadKey($true) } catch { [void](Read-Host) }
+            Write-Host ''
+        } elseif ($PauseAtEnd) {
+            # 菜单子进程在重定向/非交互测试下也输出停留提示；stdin 关闭时 Read-Host 立即返回，便于行为断言。
+            Write-Host ''
+            Write-Host 'Press any key to close' -NoNewline
+            try { [void](Read-Host) } catch { }
+            Write-Host ''
+        }
+    } catch { }
+}
+function Exit-Install([int]$Code) { Wait-InstallPause; exit $Code }
+
+trap {
+    $errMsg = [string]$_.Exception.Message
+    Write-Host ('[ERROR] 安装异常：' + $errMsg) -ForegroundColor Red
+    Write-Host '错误码：1；退出码：1'
+    Exit-Install 1
+}
+
 function Line([string]$Text) { Write-Host $Text }
 function Step([string]$Text) { Write-Host ('[*] ' + $Text) }
 function Warn([string]$Text) { Write-Host ('[WARN] ' + $Text) -ForegroundColor Yellow }
-function Fail([string]$Text, [int]$Code = 1) { Write-Host ('[ERROR] ' + $Text) -ForegroundColor Red; exit $Code }
+function Fail([string]$Text, [int]$Code = 1) { Write-Host ('[ERROR] ' + $Text) -ForegroundColor Red; Exit-Install $Code }
 function FailSelfCheck([string]$ErrorCode, [int]$Code = 7, [string]$Detail = '') {
     if ($Detail) { Write-Host ('[ERROR] ' + $Detail) -ForegroundColor Red }
     $obj = [ordered]@{ ok = $false; stage = 'self-check'; errorCode = $ErrorCode; exitCode = [int]$Code; detail = [string]$Detail }
     Write-Host ($obj | ConvertTo-Json -Compress -Depth 4)
     # exit 43 用于端口/实例冲突；其余自检失败 exit 7（见 §5.7.4）
-    exit $Code
+    Exit-Install $Code
 }
-function ParamFail([string]$Detail) { Write-Host ('[ERROR] ' + $Detail) -ForegroundColor Red; exit 2 }
+function ParamFail([string]$Detail) { Write-Host ('[ERROR] ' + $Detail) -ForegroundColor Red; Exit-Install 2 }
 function Show-Help {
     Line '用法：'
     Line '  install.ps1 -Managed -NonInteractive -Yes [-DataDir <dir>]        受管模式（ALM 调用；只初始化 target config.json）'
@@ -46,6 +76,7 @@ function Show-Help {
     Line '  install.ps1 -Managed -DryRun -NonInteractive -Yes                受管 dry-run（零写入）'
     Line '  install.ps1 -NonInteractive -Yes -RunningProcess keep|kill        已有运行中 plugin-glm 时的进程策略（keep=保留稍后安装 exit44 / kill=停止并立即安装）'
     Line '  install.ps1 -NonInteractive -Yes -NoPause                         结束不等待按键（自动化调用；交互默认 Press any key）'
+    Line '  install.ps1 -PauseAtEnd                                          即使带 -NonInteractive 也在结束时停留（菜单子进程使用）'
     Line '退出码：0 成功，1 写入失败回滚，2 参数错误，5 提权拒绝，6 目标非法，7 自检失败（零写入），8 安装后验证/服务可拉起性失败，43 端口/实例冲突，44 保留现有进程暂缓安装'
 }
 function Show-Menu {
@@ -56,7 +87,7 @@ function Show-Menu {
         Line (' plugin-glm ' + $PkgVersion + ' setup')
         Line '=========================================='
         Line '1. 受管安装（仅由 ALM 调用；-Managed -NonInteractive -Yes）'
-        Line '2. 独立安装（探测到可用 ALM 则委托，否则预置默认数据目录；-NonInteractive -Yes）'
+        Line '2. 独立安装（探测到可用 ALM 则委托，否则预置默认数据目录；-Yes，可交互处理运行中进程）'
         Line '3. 仅自检（-SelfCheckOnly，退出 0/7）'
         Line '4. 预演（不写入；-DryRun -NonInteractive -Yes）'
         Line '5. 帮助'
@@ -67,17 +98,17 @@ function Show-Menu {
         if ($a -eq '0' -or $a -eq 'q') { Line '已退出'; return }
         if ($a -eq '5' -or $a -eq 'help') { Show-Help; continue }
         $argList = $null
-        if ($a -eq '1') { $argList = @('-Managed', '-NonInteractive', '-Yes') }
-        elseif ($a -eq '2') { $argList = @('-NonInteractive', '-Yes') }
-        elseif ($a -eq '3') { $argList = @('-SelfCheckOnly') }
-        elseif ($a -eq '4') { $argList = @('-DryRun', '-NonInteractive', '-Yes') }
+        if ($a -eq '1') { $argList = @('-Managed', '-NonInteractive', '-Yes', '-PauseAtEnd') }
+        elseif ($a -eq '2') { $argList = @('-Yes', '-PauseAtEnd') }
+        elseif ($a -eq '3') { $argList = @('-SelfCheckOnly', '-PauseAtEnd') }
+        elseif ($a -eq '4') { $argList = @('-DryRun', '-NonInteractive', '-Yes', '-PauseAtEnd') }
         if ($argList) {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $self @argList
             exit $LASTEXITCODE
         }
         $badCount++
         Warn ('非法输入（' + $badCount + '/3）')
-        if ($badCount -ge 3) { Write-Host '[ERROR] 菜单非法输入超过 3 次，退出码 2' -ForegroundColor Red; exit 2 }
+        if ($badCount -ge 3) { Write-Host '[ERROR] 菜单非法输入超过 3 次，退出码 2' -ForegroundColor Red; Exit-Install 2 }
     }
 }
 
@@ -529,17 +560,17 @@ try {
         foreach ($sub in @('scripts', 'programfiles')) {
             if (Test-Under $TargetDir (Join-Path $Root $sub)) {
                 Write-Host ('[ERROR] target-inside-source: ' + $TargetDir) -ForegroundColor Red
-                exit 6
+                Exit-Install 6
             }
         }
         if ((Test-Under $TargetDir $Root) -and -not (Same-Path $TargetDir $Root)) {
             Write-Host ('[ERROR] target-inside-source: ' + $TargetDir) -ForegroundColor Red
-            exit 6
+            Exit-Install 6
         }
     }
     if (-not (Test-DirWritableReadOnly $TargetDir)) {
         Write-Host ('[ERROR] target-not-writable: ' + $TargetDir) -ForegroundColor Red
-        exit 6
+        Exit-Install 6
     }
 
     # ⑦ 独立安装未提权（DryRun/SelfCheckOnly 只告警）
@@ -589,7 +620,7 @@ Step 'self-check passed (8 items, read-only)'
 if ($SelfCheckOnly) {
     $okObj = [ordered]@{ ok = $true; stage = 'self-check'; exitCode = 0; detail = 'all checks passed (read-only)' }
     Write-Host ($okObj | ConvertTo-Json -Compress -Depth 4)
-    exit 0
+    Exit-Install 0
 }
 
 # -------- 0.11.6-fixed-r1：结果输出（结论先行）、失败日志、停留、进程策略、服务可拉起性测试 --------
@@ -613,17 +644,6 @@ function Write-InstallLogFile([string]$Kind, [string[]]$Lines) {
     try { [System.IO.File]::WriteAllLines($p, [string[]]$Lines, (New-Object System.Text.UTF8Encoding($false))) } catch { }
     return $p
 }
-function Wait-InstallPause {
-    if ($NoPause -or $NonInteractive) { return }
-    try {
-        if (-not [Console]::IsInputRedirected) {
-            Write-Host ''
-            Write-Host 'Press any key to close' -NoNewline
-            try { [void][Console]::ReadKey($true) } catch { [void](Read-Host) }
-            Write-Host ''
-        }
-    } catch { }
-}
 function Start-DryRunResult([string]$First) {
     Write-Host ''
     Write-Host '================================================================================'
@@ -642,8 +662,7 @@ function Finish-InstallResult {
         $script:InstallLogPath = $lp
         if ($lp) { Write-Host ('日志：' + $lp) } else { Write-Host '日志：写入失败（日志目录不可写）' }
     }
-    Wait-InstallPause
-    exit $Code
+    Exit-Install $Code
 }
 function Test-ServiceCanStart {
     param([string]$Dir, [string]$BindHost, [int]$Port, [string]$Version, [string]$NodeExe)
@@ -1055,7 +1074,7 @@ if ($Uninstall) {
         $obj = [ordered]@{ ok = $false; stage = 'uninstall'; errorCode = $code; exitCode = $exitCode; detail = $detail; nextAction = $nextAction }
         if ($detail) { Write-Host ('[ERROR] ' + $detail) -ForegroundColor Red }
         Write-Host ($obj | ConvertTo-Json -Compress -Depth 4)
-        exit $exitCode
+        Exit-Install $exitCode
     }
     if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) { FailUninstall 'target-missing' ('未找到已安装目录：' + $TargetDir) 6 }
     try {
@@ -1128,8 +1147,7 @@ if ($Uninstall) {
         Step 'kept: config.json, output/ (incl. profile.json, tasks.json), Chrome profile'
         $prevObj = [ordered]@{ ok = $true; stage = 'uninstall'; dryRun = $true; wouldDeleteFiles = $delFilesU.Count; hostWriteMode = $hostPlanU }
         Write-Host ($prevObj | ConvertTo-Json -Compress -Depth 4)
-        Wait-InstallPause
-        exit 0
+        Exit-Install 0
     }
     # 0.11.6-fixed-r1：多宿主条目级清理（codex/workbuddy/pi/loomy/hermes；opencode 由下方旧备份还原逻辑处理）
     $multiHostU = 'skipped'
@@ -1177,9 +1195,8 @@ if ($Uninstall) {
     }
     $outU = [ordered]@{ ok = ($failedU.Count -eq 0); stage = 'uninstall'; removedFiles = $removedU; failedFiles = $failedU.Count; hostWriteMode = $hostPlanU; hostResult = $hostResultU; multiHost = $multiHostU; multiHostDetail = $multiHostDetailU; kept = 'config.json,output/' }
     Write-Host ($outU | ConvertTo-Json -Compress -Depth 4)
-    Wait-InstallPause
-    if ($failedU.Count -gt 0) { exit 1 }
-    exit 0
+    if ($failedU.Count -gt 0) { Exit-Install 1 }
+    Exit-Install 0
 }
 
 $explicitWriteMcp = $PSBoundParameters.ContainsKey('WriteMcp')
@@ -1195,8 +1212,7 @@ if ($IsManagedMode) {
         Step 'managed mode: no host config / skill / Chrome / ALM writes'
         Step 'managed mode: existing config.json and output/profile.json are preserved byte-for-byte (Chrome profile reuse)'
         Line '(dry run: no files changed)'
-        Wait-InstallPause
-        exit 0
+        Exit-Install 0
     }
     $profileBefore = Get-ProfileSnapshot $Root
     $cfgExisted = Test-Path -LiteralPath $CfgFile -PathType Leaf
@@ -1231,10 +1247,10 @@ if ($IsManagedMode) {
     if ($verifyErrors.Count -gt 0) {
         Write-Host '[ERROR] 受管模式安装后验证失败（文件/版本）；由 ALM 按 v0.4 非零失败整单回滚' -ForegroundColor Red
         Write-Host ('[ERROR] ' + ($verifyErrors -join ','))
-        exit 8
+        Exit-Install 8
     }
     Line 'Done (managed).'
-    exit 0
+    Exit-Install 0
 }
 
 # -------- 独立/预置模式 --------

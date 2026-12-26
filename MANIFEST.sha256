@@ -9,7 +9,7 @@ ec27afad039594aa8241f48c1feee4663eb723b5e6ec8d1c4d3aaf2e6ebb8fdf  RELEASE-NOTES.
 b3ebf91a8a8bf9e9c80ae89c5db5dab17f68647781151fafcb5b9a9bc58d216b  docs/USAGE.en.md
 fcb95a92f252ed11693a00231f2640773077e6fc8df9d1769dd8348bb5f6c157  docs/USAGE.md
 47c81e01e70e6d03bbb08fe0d384e3653eaf21aa9d10d5d18e4910dac4901464  install.bat
-e0f501be89f51436c0630b2b942175c8e07fac368a5a4352179082b573b09550  install.ps1
+3d90cbd96cfc4f2d3a869c1bd712a7c0c3b6581c3bc34ebf977abe76f83948e4  install.ps1
 e6629c7f0e423951e0d8b5af4dbe6addb4776f79e5b90e65644b3c130615a0b9  mcp-plugin.json
 27313e3806a045088d83ba5693a4b55900fa0cb7b508a6ea42013cfb9058e7e2  package.json
 7f130fbe32b6a7bc8490cc8bc959253bcab6894836f05f3d3d3506cf93f61fe7  programfiles/skills/plugin-glm/SKILL.md
@@ -98,7 +98,7 @@ fce9a10637ab3a53d21a82f509542c8eb0203816bb2be651628247d92752ecd8  scripts/start.
 7103496550116a9f66a8660bcb67431c18aea0e63b0417041dad3a8a03ef9bbd  scripts/start.ps1
 d2103e9c3bfcfed042e11e3f7c5bfa9a3a4b167779247027025568d95a6399c7  scripts/stop.bat
 c639ab1767cd9877c7c2e1523fe4a8e3a3765d15c3d1b3205e56c0f458fc90fc  scripts/stop.ps1
-dac5eb8450a6fccc098a307f99502ba42700f57569d94241a1569cfe4ec698a2  scripts/test-0.10.0-installer.mjs
+c439d3ea2068acf6458d38bfc9ec26ff7154416a103731d77c5fe3d8c5605c1c  scripts/test-0.10.0-installer.mjs
 c6691ddf42153be4c2cd2f21c29bc432ae48b49080a7a727c4f8d0fc05f9d628  scripts/test-0.10.0-scheduler.mjs
 86b84e4c371271d792b4ec3c60b30be2512814dacab9c8e3801b36bfe579c643  scripts/test-0.10.1-auto-recovery.mjs
 5ac3250b0ae0d343ed5c6844f02960d3f3bbdf7e66280774d279582f6a51f64c  scripts/test-0.10.1-auto-run.mjs
@@ -121,7 +121,7 @@ f7997583b189ea3e34667bc9d8f7270331f955ac7990f6ad0c55703307a005e4  scripts/test-0
 1ad5f92c9783c4055c329f7d32d7e96f341da851f75c918c6b1bf805c84775b6  scripts/test-0.11.5-scope-addendum.mjs
 6cb173d174e3d57378eb5a9e924071bf8f136c5d6c48bc151fa347193254d04a  scripts/test-0.11.6-blank-tab-sweep.mjs
 f52987a1b0d08755e68ddbe7c6cfeff352da8194b8d88368daffa778f298bb3e  scripts/test-0.11.6-fixed-r1-flow.mjs
-940f2a30af5d9dfdacc6eb43cdc994edfc3147c2874648869a5b2f313442e9f9  scripts/test-0.11.6-fixed-r1-install.mjs
+de0e2dbb414cf9cfbf32427e977be222c779718765b63556223cfdeee04dc9dd  scripts/test-0.11.6-fixed-r1-install.mjs
 da209277e01b672e98a26f8600a132058deec42ac6f2fa77808c0003ce530390  scripts/test-0.11.6-result-cache-24h.mjs
 f58dc46c920bea82f2d4155d3be881fc5ad7fd937cce98cf8485fafe88efd99d  scripts/test-0.11.6-session-rebind.mjs
 20953663e0e5177c96bd64a6b6a4cd455c61fb0bdfa3a056282cbe6e32a57ff7  scripts/test-0.11.6-suspend-resume.mjs
