@@ -1,6 +1,6 @@
 # plugin-glm 0.11.6 升级发布说明（小白也能看懂）
 
-> 作者：陈湘国（Ansel ~ Chen） · 发布日期：2026-12-26 · 适用：Windows 上使用 OpenCode / Codex / WorkBuddy / Claude 等 MCP 客户端调用 chatglm.cn 网页版的用户
+> 作者：Ansel · Chen · 发布日期：2026-12-26 · 适用：Windows 上使用 OpenCode / Codex / WorkBuddy / Claude 等 MCP 客户端调用 chatglm.cn 网页版的用户
 
 ## 一句话总结
 
