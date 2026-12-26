@@ -4,7 +4,7 @@ A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on ch
 
 Current version: `0.11.6` · [中文](README.md)
 
-> **0.11.6 (plain-language highlights)**: this plugin automates GLM web chat for you. This release fixes four "stuck / wait forever / blank tabs" problems:
+> **0.11.6 (highlights)**: this plugin automates GLM web chat for you. This release fixes four "stuck / wait forever / blank tabs" problems:
 > - **Deleted session keeps running**: when a GLM session is deleted or its page is emptied, the plugin first confirms it with bounded sampling (3 × 700 ms, so a momentary blank page is not misread), then creates a new session and rebinds the same task (same task ID, attempt count unchanged, at most 2 rebuilds, then suspended).
 > - **"Stop answer" no longer loops**: a confirmed user stop is saved as suspended (recoverable within 24 hours) instead of auto-regenerating; agent `glm_cancel` is still a terminal cancel.
 > - **24-hour result cache**: the same request returns the cached result without rerunning; written on completion, expired automatically, corrupted files rebuilt.

@@ -1,4 +1,4 @@
-# plugin-glm 0.11.6 Release Notes (plain language)
+# plugin-glm 0.11.6 Release Notes
 
 > Author: Ansel · Chen · Released: 2026-12-26 · For Windows users calling chatglm.cn through MCP clients such as OpenCode, Codex, WorkBuddy and Claude
 
