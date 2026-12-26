@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.11.6",
+  "version": "0.11.6-fixed-r1",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",
@@ -33,6 +33,7 @@
     "scripts/glm-mcp-server.mjs",
     "scripts/glm-mcp.mjs",
     "scripts/heal-cli.mjs",
+    "scripts/install-hosts.mjs",
     "scripts/install-mcp-config.mjs",
     "scripts/install-skill.mjs",
     "scripts/lib/agent-sessions.mjs",
@@ -54,6 +55,7 @@
     "scripts/lib/file-lock.mjs",
     "scripts/lib/glm-page.mjs",
     "scripts/lib/heal.mjs",
+    "scripts/lib/host-registry.mjs",
     "scripts/lib/http-body.mjs",
     "scripts/lib/http-response.mjs",
     "scripts/lib/idle-reclaim.mjs",
@@ -123,6 +125,8 @@
     "scripts/test-0.11.5-rename-refresh-verify.mjs",
     "scripts/test-0.11.5-scope-addendum.mjs",
     "scripts/test-0.11.6-blank-tab-sweep.mjs",
+    "scripts/test-0.11.6-fixed-r1-flow.mjs",
+    "scripts/test-0.11.6-fixed-r1-install.mjs",
     "scripts/test-0.11.6-result-cache-24h.mjs",
     "scripts/test-0.11.6-session-rebind.mjs",
     "scripts/test-0.11.6-suspend-resume.mjs",

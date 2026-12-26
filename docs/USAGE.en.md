@@ -1,8 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.11.6`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.11.6-fixed-r1`. Chinese: [USAGE.md](USAGE.md).
 
-> 0.11.6: deleted sessions are rebuilt and the same task is re-bound (bounded recheck first, at most 2 rebuilds); a user stop is saved as suspended for 24 hours (no auto-regenerating); identical requests hit a 24-hour result cache; blank tabs are swept automatically; rename modals only clean plugin-owned overlays. Also includes 0.11.5 installer F1–F9 and rename refresh-verify R1–R4; `-Uninstall` removes the plugin and restores host entries; see README and `RELEASE-NOTES.en.md`.
+> 0.11.6-fixed-r1: deleted sessions are rebuilt and the same task is re-bound (bounded recheck first, at most 2 rebuilds); a user stop is saved as suspended for 24 hours (no auto-regenerating); identical requests hit a 24-hour result cache; blank tabs are swept automatically; rename modals only clean plugin-owned overlays. Also includes 0.11.5 installer F1–F9 and rename refresh-verify R1–R4; `-Uninstall` removes the plugin and restores host entries; see README and `RELEASE-NOTES.en.md`.
 >
 > 0.11.4: Scheduler drift auditing / browser state visibility / upload total deadline / stale-task TTL & delivery hardening (no focus steal by default; uploadTimeoutSec=600s configurable 30–1800).
 
@@ -47,12 +47,16 @@ scripts\start.bat -mcp-bg
 
 The MCP endpoint is fixed at `http://127.0.0.1:9030/mcp`.
 
+- Install success = self-check passed + deployed to the ALM location + file/version/config-preservation verification passed + service start test passed (start temporarily → `/health` → standard stop → port released; nothing left running). Failure exits 8; results lead with `[OK]` / `[ERROR]` / `[DEFERRED]` / `[DRY-RUN]`, and interactive terminals end with `Press any key` unless `-NoPause` / `-NonInteractive` is passed.
+- Registers 6 hosts (OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes); failures never block the install and keep a warning log. `-Uninstall` cleans up per host while keeping `config.json` and `output/`.
+
 ## 1.1 Single-instance launcher and takeover
 
 - Double-clicking `start.bat` with no arguments always opens the menu; it also opens while only the background `mcp-bg` service is running, with a hint that choosing 1/2 takes it over.
-- Repeated launch commands exit 0 without opening new windows when a visible/hidden host is active.
-- When only a background `mcp-bg` service is running, menu choices 1/2 or manual `-mcp` / `-visible` / `-hidden` forcibly take over (old background MCP stops, new owned MCP starts, in-flight tasks are interrupted with a warning).
-- Use `-takeover` to replace an existing host. `install.bat` is refused while active (exit 2). `start-mcp.bat` client entry is exempt.
+- When a plugin-glm instance is already running, `start.ps1` (`-visible` / `-hidden` / `-mcp` / `-mcp-bg`) shows a 10-second takeover prompt: press `1` to take over (identity check, standard stop of the old instance, start in the requested mode and verify `/health`, including background `mcp-bg` → foreground `visible`), or press `0` / no input / timeout to keep the existing instance and exit 0.
+- Non-interactive terminals and `-NoPrompt` keep the existing instance by default (exit 0); use `-takeover` to replace it directly (e.g. `start.bat -visible -takeover`, `start.bat -mcp-bg -takeover`).
+- Takeover failure exits non-zero (exit 7) and writes `output\start.log`; non-plugin processes are never killed. `install.bat` is refused while active (exit 2); `start-mcp.bat` client entry is exempt.
+- Installer with a running instance: interactive terminals offer `[1] keep the existing process and install later` (default, exit 44) / `[2] stop it and install now`; non-interactive scripts use `-RunningProcess keep|kill`.
 
 ## 1.2 Delegated tasks and page state (v8)
 

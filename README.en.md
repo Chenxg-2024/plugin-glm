@@ -2,9 +2,15 @@
 
 A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.11.6` · [中文](README.md)
+Current version: `0.11.6-fixed-r1` · [中文](README.md)
 
-> **0.11.6 (highlights)**: this plugin automates GLM web chat for you. This release fixes four "stuck / wait forever / blank tabs" problems:
+> **0.11.6-fixed-r1 (highlights)**: this plugin automates GLM web chat for you. This release fixes four "stuck / wait forever / blank tabs" problems and hardens installation and takeover:
+> - **Install success + service start test**: self-check + deployment + file/version/config-preservation verification + start test (temp start → `/health` → standard stop → port released, nothing kept running); failure prints `[ERROR] 安装失败` and exits 8. Results lead with `[OK]` / `[ERROR]` / `[DEFERRED]` / `[DRY-RUN]`, failures include the log path, clean success keeps no install log, and interactive runs end with `Press any key` (`-NoPause` / `-NonInteractive` skip it).
+> - **Running-process policy**: when a plugin-glm instance is running, install offers `[1] keep it and install later` (default, exit 44) / `[2] stop it and install now`; CLI `-RunningProcess keep|kill`; non-interactive without a policy exits 2; a non-plugin port conflict exits 43 and never kills other processes.
+> - **Six host registrations**: OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes are detected and registered where present; failures or zero hosts never block installation, and `r/h`, failure reasons and warning log paths are listed. `-Uninstall` cleans up per host.
+> - **10-second start/takeover prompt**: when an instance is running, `start.bat` / `start.ps1` shows a 10-second prompt: `1` takes over (identity check → standard stop → start in requested mode → `/health`), `0` / no input / timeout keeps the existing instance (exit 0); non-interactive and `-NoPrompt` default to keep; `-takeover` replaces directly; failure exits non-zero, writes `output\start.log`, and never kills non-plugin processes.
+> - **Optional ALM delegation**: when ALM is capable and a host is detected, calls `memory mcp install --dir <pkg> --agents <hosts> --yes --force --json`; any failure is recorded and falls back to standalone deployment; zero hosts skip ALM.
+> - **Version compare**: `-fixed-rN` sorts above the plain release and higher `rN` wins.
 > - **Deleted session keeps running**: when a GLM session is deleted or its page is emptied, the plugin first confirms it with bounded sampling (3 × 700 ms, so a momentary blank page is not misread), then creates a new session and rebinds the same task (same task ID, attempt count unchanged, at most 2 rebuilds, then suspended).
 > - **"Stop answer" no longer loops**: a confirmed user stop is saved as suspended (recoverable within 24 hours) instead of auto-regenerating; agent `glm_cancel` is still a terminal cancel.
 > - **24-hour result cache**: the same request returns the cached result without rerunning; written on completion, expired automatically, corrupted files rebuilt.
@@ -90,7 +96,7 @@ MCP endpoint: `http://127.0.0.1:9030/mcp`
 - If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
 - MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
 
-## Delegated tasks and page state (0.11.6)
+## Delegated tasks and page state (0.11.6-fixed-r1)
 
 - Agents only call MCP tools to submit/query/wait; the plugin launches Chrome, creates/recovers/activates pages, monitors and delivers. Agents must not run `ensure-page.mjs` / `start.bat` or manipulate Chrome.
 - After idle reclaim, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` without creating a page; submit `glm_ask` / `glm_review` directly.

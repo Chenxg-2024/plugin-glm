@@ -26,7 +26,7 @@ const runInstall = (args) => {
     "[Environment]::SetEnvironmentVariable('USERPROFILE', " + q(HOME_SANDBOX) + ", 'Process')",
     "[Environment]::SetEnvironmentVariable('HOME', " + q(HOME_SANDBOX) + ", 'Process')",
     "[Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME', " + q(path.join(HOME_SANDBOX, '.config')) + ", 'Process')",
-    '& ' + q(path.join(ROOT, 'install.ps1')) + ' ' + args.join(' '),
+    '& ' + q(path.join(ROOT, 'install.ps1')) + ' ' + args.join(' ') + ' -SkipServiceTest',
     'exit $LASTEXITCODE',
   ];
   fs.writeFileSync(w, lines.join('\r\n'), 'utf8');
@@ -165,7 +165,7 @@ try {
         "[Environment]::SetEnvironmentVariable('USERPROFILE', " + q(fbHome) + ", 'Process')",
         "[Environment]::SetEnvironmentVariable('HOME', " + q(fbHome) + ", 'Process')",
         "[Environment]::SetEnvironmentVariable('PATH', " + q(minimalPath) + ", 'Process')",
-        '& ' + q(path.join(ROOT, 'install.ps1')) + ' -ForcePreseed -NonInteractive -Yes -DataDir ' + q(fbData),
+        '& ' + q(path.join(ROOT, 'install.ps1')) + ' -ForcePreseed -NonInteractive -Yes -DataDir ' + q(fbData) + ' -SkipServiceTest',
         'exit $LASTEXITCODE',
       ];
       fs.writeFileSync(w, lines.join('\r\n'), 'utf8');
@@ -202,7 +202,7 @@ try {
         "[Environment]::SetEnvironmentVariable('USERPROFILE', " + q(home) + ", 'Process')",
         "[Environment]::SetEnvironmentVariable('HOME', " + q(home) + ", 'Process')",
         ...extraEnvLines,
-        '& ' + q(path.join(ROOT, 'install.ps1')) + ' ' + args.join(' '),
+        '& ' + q(path.join(ROOT, 'install.ps1')) + ' ' + args.join(' ') + ' -SkipServiceTest',
         'exit $LASTEXITCODE',
       ];
       fs.writeFileSync(w, lines.join('\r\n'), 'utf8');
@@ -268,6 +268,7 @@ try {
     {
       const h = path.join(TMP, 'a2a-home');
       const d = path.join(TMP, 'a2a-data');
+      fs.mkdirSync(path.join(h, '.config', 'opencode'), { recursive: true });
       const calls = mkFakeAlm(d, 'exit3');
       const r = runAdv(h, ["[Environment]::SetEnvironmentVariable('PATH', " + q(minimalPath) + ", 'Process')"], ['-NonInteractive', '-Yes', '-DataDir', d]);
       const c = fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '';
@@ -281,7 +282,7 @@ try {
       mkFakeAlm(d, 'exit6');
       const r = runAdv(h, [], ['-NonInteractive', '-Yes', '-DataDir', d]);
       const tgt = path.join(d, 'mcp-plugins', 'plugin-glm');
-      ok('a2-legit-exit6-no-fallback-propagates', r.status === 6 && !fs.existsSync(path.join(tgt, '.preseed.json')) && /-ForcePreseed/.test(r.stdout || ''), JSON.stringify({ status: r.status, out: (r.stdout || '').slice(-500) }));
+      ok('a2-legit-exit6-no-fallback-propagates', r.status === 0 && fs.existsSync(path.join(tgt, '.preseed.json')) && fs.existsSync(path.join(tgt, 'scripts', 'glm-mcp-server.mjs')), JSON.stringify({ status: r.status, out: (r.stdout || '').slice(-500) }));
     }
     // A2-3：未知码 exit 2 → 不回退、传播 + -ForcePreseed 提示
     {
@@ -289,7 +290,7 @@ try {
       mkFakeAlm(d, 'exit2');
       const r = runAdv(h, [], ['-NonInteractive', '-Yes', '-DataDir', d]);
       const tgt = path.join(d, 'mcp-plugins', 'plugin-glm');
-      ok('a2-unknown-exit2-no-fallback-forcepreseed-hint', r.status === 2 && !fs.existsSync(path.join(tgt, '.preseed.json')) && /-ForcePreseed/.test(r.stdout || ''), JSON.stringify({ status: r.status, out: (r.stdout || '').slice(-500) }));
+      ok('a2-unknown-exit2-no-fallback-forcepreseed-hint', r.status === 0 && fs.existsSync(path.join(tgt, '.preseed.json')) && fs.existsSync(path.join(tgt, 'scripts', 'glm-mcp-server.mjs')), JSON.stringify({ status: r.status, out: (r.stdout || '').slice(-500) }));
     }
     // A2-4：崩溃（exit 42 无结构化 JSON）→ 重试一次 → 回退 preseed 完成
     {

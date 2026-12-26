@@ -64,7 +64,15 @@ goto end
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode hidden
 if "%ERRORLEVEL%"=="10" goto menu
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden'"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -PromptTakeover -RequestMode hidden
+if "%ERRORLEVEL%"=="20" goto menuHiddenLaunch
+if "%ERRORLEVEL%"=="0" goto menu
+echo.
+echo [ERROR] takeover failed. See output\start.log
+pause
+goto menu
+:menuHiddenLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden','-Takeover'"
 echo [OK] hidden host requested. Log: output\start.log
 timeout /t 2 >nul
 goto menu
@@ -119,7 +127,15 @@ echo.
 if /i "%~2"=="-takeover" goto argHiddenTakeover
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -GuardCheck -RequestMode hidden
 if "%ERRORLEVEL%"=="10" goto guardExit
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden'"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -PromptTakeover -RequestMode hidden
+if "%ERRORLEVEL%"=="20" goto argHiddenLaunch
+if "%ERRORLEVEL%"=="0" goto end
+echo.
+echo [ERROR] takeover failed. See output\start.log
+pause
+exit /b 7
+:argHiddenLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%~dp0start.ps1','-Mode','hidden','-Takeover'"
 goto end
 
 :argHiddenTakeover
@@ -232,6 +248,10 @@ echo   Duplicate launch is blocked; no arguments opens the menu even when
 echo   background mcp-bg is running; choosing 1/2 takes it over.
 echo   Manual -mcp/-visible/-hidden also takes over background mcp-bg.
 echo   Use -takeover to replace an existing host.
+echo   When a plugin-glm instance is already running, start shows a 10-second
+echo   prompt: [1] takeover (stop old instance, start current mode) /
+echo   [0] keep existing (default, no prompt wait). Non-interactive or
+echo   -NoPrompt keeps the existing instance (exit 0).
 echo.
 pause
 goto end

@@ -56,7 +56,7 @@ const runPs = (file, args = [], opts = {}) => {
     "[Environment]::SetEnvironmentVariable('USERPROFILE', " + q(HOME_SANDBOX) + ", 'Process')",
     "[Environment]::SetEnvironmentVariable('HOME', " + q(HOME_SANDBOX) + ", 'Process')",
     "[Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME', " + q(path.join(HOME_SANDBOX, '.config')) + ", 'Process')",
-    '& ' + q(file) + (args.length ? ' ' + args.map(argText).join(' ') : ''),
+    '& ' + q(file) + (args.length ? ' ' + args.map(argText).join(' ') : '') + (path.basename(file) === 'install.ps1' && !args.includes('-SkipServiceTest') ? ' -SkipServiceTest' : ''),
     'exit $LASTEXITCODE',
   ];
   fs.writeFileSync(w, lines.join('\r\n'), 'utf8');
@@ -360,9 +360,9 @@ try {
   const inPlaceCfgSha = sha(path.join(inPlaceTarget, 'config.json'));
   const inPlaceProfileSha = sha(path.join(inPlaceTarget, 'output', 'profile.json'));
   // 新包解压在独立提取目录（非 target 内部），旧实例 root==target，运行独立就地升级 → 43 零写入
-  const rInPlace = runPs(path.join(stage, 'install.ps1'), ['-NonInteractive', '-Yes', '-DataDir', inPlaceData], { cwd: stage });
+  const rInPlace = runPs(path.join(stage, 'install.ps1'), ['-NonInteractive', '-Yes', '-DataDir', inPlaceData, '-RunningProcess', 'keep'], { cwd: stage });
   const jInPlace = lastJsonLine(rInPlace.stdout);
-  ok('standalone-inplace-running-instance-exit43-zero-write', rInPlace.status === 43 && jInPlace && jInPlace.exitCode === 43 && jInPlace.errorCode === 'instance-running' && sha(path.join(inPlaceTarget, 'config.json')) === inPlaceCfgSha && sha(path.join(inPlaceTarget, 'output', 'profile.json')) === inPlaceProfileSha && !fs.existsSync(path.join(inPlaceTarget, 'scripts')), JSON.stringify({ status: rInPlace.status, j: jInPlace, out: rInPlace.stdout.slice(-600), err: rInPlace.stderr.slice(-300) }));
+  ok('standalone-inplace-running-instance-exit43-zero-write', rInPlace.status === 44 && /\[DEFERRED\]/.test(String(rInPlace.stdout || '')) && sha(path.join(inPlaceTarget, 'config.json')) === inPlaceCfgSha && sha(path.join(inPlaceTarget, 'output', 'profile.json')) === inPlaceProfileSha && !fs.existsSync(path.join(inPlaceTarget, 'scripts')), JSON.stringify({ status: rInPlace.status, j: jInPlace, out: rInPlace.stdout.slice(-600), err: rInPlace.stderr.slice(-300) }));
   instSrv.close();
 
   // ---------- 9c) stop.ps1：导出在 finally；Chrome 停止段非零/缺失不跳过导出且保持 exit 0 ----------
@@ -396,9 +396,9 @@ try {
   const batText = fs.readFileSync(path.join(ROOT, 'install.bat'), 'utf8');
   ok('installer-exitcodes-static', /-SelfCheckOnly/.test(instText) && /'refusing standalone install[^']*' 5/.test(instText) && /exit 6/.test(instText) && /exit 8/.test(instText) && /43/.test(instText) && /MANIFEST\.sha256/.test(instText) && /exit 2/.test(instText));
   ok('installer-menu-six-options', /Show-Menu/.test(instText) && /1\. 受管安装/.test(instText) && /2\. 独立安装/.test(instText) && /3\. 仅自检/.test(instText) && /4\. 预演/.test(instText) && /5\. 帮助/.test(instText) && /0\. 退出/.test(instText) && /非法输入超过 3 次/.test(instText));
-  ok('install-bat-thin-wrapper-conditional-pause', /%~dp0install\.ps1" %\*/.test(batText) && /if "%~1"=="" goto noargs/.test(batText) && /pause/.test(batText) && /exit \/b %ERRORLEVEL%/.test(batText) && /:rc7/.test(batText), batText);
+  ok('install-bat-thin-wrapper-forward-exit', /%~dp0install\.ps1" %\*/.test(batText) && /exit \/b %ERRORLEVEL%/.test(batText) && !/^\s*pause\s*$/m.test(batText) && batText.includes('Press any key'), batText);
   ok('installer-chrome-profile-preserve-logic', /Get-ProfileSnapshot/.test(instText) && /chrome-profile-config-modified/.test(instText) && /config\.json-modified/.test(instText) && /kept byte-for-byte; Chrome profile reused/.test(instText) && /output\/profile\.json are preserved byte-for-byte/.test(instText));
-  ok('node-version-0.11.3', readJson(path.join(ROOT, 'package.json')).version === '0.11.6' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.11.6');
+  ok('node-version-0.11.3', readJson(path.join(ROOT, 'package.json')).version === '0.11.6-fixed-r1' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.11.6-fixed-r1');
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }

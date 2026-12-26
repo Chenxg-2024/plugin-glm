@@ -56,6 +56,8 @@ const CASES = [
   { name: 'test-0.11.6-suspend-resume.mjs' },
   { name: 'test-0.11.6-result-cache-24h.mjs' },
   { name: 'test-0.11.6-blank-tab-sweep.mjs' },
+  { name: 'test-0.11.6-fixed-r1-install.mjs' },
+  { name: 'test-0.11.6-fixed-r1-flow.mjs' },
 ];
 const SKIP_TOP = new Set(['.git', 'output', 'config.json', 'node_modules', 'history', 'trash', 'docs']);
 const COPY_DIRS = ['scripts', 'programfiles', 'dev'];

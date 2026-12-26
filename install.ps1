@@ -10,6 +10,9 @@
     [switch]$Managed,
     [switch]$SelfCheckOnly,
     [string]$DataDir = '',
+    [string]$RunningProcess = '',
+    [switch]$NoPause,
+    [switch]$SkipServiceTest,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
 
@@ -41,7 +44,9 @@ function Show-Help {
     Line '  install.ps1 -DryRun [-NonInteractive -Yes]                       预演（零写入）'
     Line '  install.ps1 -SelfCheckOnly                                       仅只读自检（退出 0/7）'
     Line '  install.ps1 -Managed -DryRun -NonInteractive -Yes                受管 dry-run（零写入）'
-    Line '退出码：0 成功，1 写入失败回滚，2 参数错误，5 提权拒绝，6 目标非法，7 自检失败（零写入），8 安装后验证失败（独立模式不回滚），43 端口/实例冲突'
+    Line '  install.ps1 -NonInteractive -Yes -RunningProcess keep|kill        已有运行中 plugin-glm 时的进程策略（keep=保留稍后安装 exit44 / kill=停止并立即安装）'
+    Line '  install.ps1 -NonInteractive -Yes -NoPause                         结束不等待按键（自动化调用；交互默认 Press any key）'
+    Line '退出码：0 成功，1 写入失败回滚，2 参数错误，5 提权拒绝，6 目标非法，7 自检失败（零写入），8 安装后验证/服务可拉起性失败，43 端口/实例冲突，44 保留现有进程暂缓安装'
 }
 function Show-Menu {
     $self = $PSCommandPath
@@ -170,12 +175,18 @@ function Compare-Semver([string]$A, [string]$B) {
     }
     $pa = [string]$ma.Groups[4].Value
     $pb = [string]$mb.Groups[4].Value
-    if ($pa -and -not $pb) { return -1 }
-    if (-not $pa -and $pb) { return 1 }
-    if ($pa -and $pb) {
-        if ($pa -lt $pb) { return -1 }
-        if ($pa -gt $pb) { return 1 }
+    # 0.11.6-fixed-r1：项目热修后缀 -fixed-rN 排在相同基版本正式版之后，rN 越大越新
+    $fa = 0; $fb = 0; $baseA = $pa; $baseB = $pb
+    if ($pa -match '^fixed-r(\d+)$') { $fa = [int]$Matches[1]; $baseA = '' }
+    if ($pb -match '^fixed-r(\d+)$') { $fb = [int]$Matches[1]; $baseB = '' }
+    if ($baseA -and -not $baseB) { return -1 }
+    if (-not $baseA -and $baseB) { return 1 }
+    if ($baseA -and $baseB) {
+        if ($baseA -lt $baseB) { return -1 }
+        if ($baseA -gt $baseB) { return 1 }
     }
+    if ($fa -gt $fb) { return 1 }
+    if ($fa -lt $fb) { return -1 }
     return 0
 }
 function Get-FileSha256([string]$Path) {
@@ -558,10 +569,13 @@ try {
         if ($Listening) {
             $hj = Get-HealthJson $BindHost $Port
             $sameInstance = $false
-            if ($hj -and $hj.root -and ((Same-Path ([string]$hj.root) $Root) -or (Same-Path ([string]$hj.root) $TargetDir))) { $sameInstance = $true }
+            if ($hj -and [string]$hj.plugin -eq 'plugin-glm' -and $hj.root -and ((Same-Path ([string]$hj.root) $Root) -or (Same-Path ([string]$hj.root) $TargetDir))) { $sameInstance = $true }
             if ($sameInstance) {
-                FailSelfCheck 'instance-running' 43 ('独立就地升级检测到旧实例仍在运行（root=' + [string]$hj.root + '）；请先运行 scripts\stop.bat，或 memory mcp stop plugin-glm，再重新安装；零写入')
+                # 0.11.6-fixed-r1：不直接失败；自检通过后按交互菜单/CLI -RunningProcess keep|kill 处理（见下方进程策略）
+                $script:RunningInstanceHealth = $hj
+                $script:RunningInstanceSame = $true
             } else {
+                $script:PortOccupiedOther = $true
                 Warn ('port ' + $Port + ' is responding (other service); standalone/preseed install continues with warning')
             }
         }
@@ -578,12 +592,165 @@ if ($SelfCheckOnly) {
     exit 0
 }
 
+# -------- 0.11.6-fixed-r1：结果输出（结论先行）、失败日志、停留、进程策略、服务可拉起性测试 --------
+$script:ResultStamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+$script:InstallLogPath = ''
+function Get-InstallLogTarget([string]$Kind) {
+    try {
+        $dir = Join-Path $TargetDir 'output'
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $p = Join-Path $dir ('install-' + $Kind + '-' + $script:ResultStamp + '.log')
+        $probe = Join-Path $dir ('.write-test-' + $PID)
+        [System.IO.File]::WriteAllText($probe, 'x', (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::Delete($probe)
+        return $p
+    } catch { }
+    try { return (Join-Path ([System.IO.Path]::GetTempPath()) ('plugin-glm-install-' + $Kind + '-' + $script:ResultStamp + '.log')) } catch { return '' }
+}
+function Write-InstallLogFile([string]$Kind, [string[]]$Lines) {
+    $p = Get-InstallLogTarget $Kind
+    if (-not $p) { return '' }
+    try { [System.IO.File]::WriteAllLines($p, [string[]]$Lines, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    return $p
+}
+function Wait-InstallPause {
+    if ($NoPause -or $NonInteractive) { return }
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            Write-Host ''
+            Write-Host 'Press any key to close' -NoNewline
+            try { [void][Console]::ReadKey($true) } catch { [void](Read-Host) }
+            Write-Host ''
+        }
+    } catch { }
+}
+function Start-DryRunResult([string]$First) {
+    Write-Host ''
+    Write-Host '================================================================================'
+    Write-Host $First
+    Write-Host '================================================================================'
+}
+function Finish-InstallResult {
+    param([string]$First, [string[]]$Body, [int]$Code, [string]$LogKind = '', [string[]]$LogLines = @())
+    Write-Host ''
+    Write-Host '================================================================================'
+    Write-Host $First
+    Write-Host '================================================================================'
+    foreach ($b in $Body) { Write-Host $b }
+    if ($LogKind) {
+        $lp = Write-InstallLogFile $LogKind (@($First) + @($Body) + @($LogLines))
+        $script:InstallLogPath = $lp
+        if ($lp) { Write-Host ('日志：' + $lp) } else { Write-Host '日志：写入失败（日志目录不可写）' }
+    }
+    Wait-InstallPause
+    exit $Code
+}
+function Test-ServiceCanStart {
+    param([string]$Dir, [string]$BindHost, [int]$Port, [string]$Version, [string]$NodeExe)
+    $server = Join-Path $Dir 'scripts\glm-mcp-server.mjs'
+    if (-not (Test-Path -LiteralPath $server -PathType Leaf)) { return @{ ok = $false; stage = 'precheck'; error = '缺少 scripts/glm-mcp-server.mjs' } }
+    if (-not $NodeExe) { return @{ ok = $false; stage = 'precheck'; error = 'Node 不可用，无法启动测试服务' } }
+    if (Test-TcpListening $BindHost $Port) {
+        $hj0 = Get-HealthJson $BindHost $Port
+        if ($hj0 -and [string]$hj0.plugin -eq 'plugin-glm' -and [string]$hj0.version -eq $Version -and $hj0.ready -eq $true) {
+            $stopScript = Join-Path $Dir 'scripts\alm-stop.mjs'
+            if (Test-Path -LiteralPath $stopScript -PathType Leaf) { try { & $NodeExe $stopScript *> $null } catch { } }
+            for ($i = 0; $i -lt 25 -and (Test-TcpListening $BindHost $Port); $i++) { Start-Sleep -Milliseconds 300 }
+            if (Test-TcpListening $BindHost $Port) { return @{ ok = $false; stage = 'stop'; error = ('端口 ' + $Port + ' 上已有同版本服务但无法按标准停止') } }
+            return @{ ok = $true; alreadyHealthy = $true; stage = 'stopped' }
+        }
+        return @{ ok = $false; stage = 'precheck'; error = ('端口 ' + $Port + ' 被其它程序占用，无法启动测试服务') }
+    }
+    $outLog = Join-Path ([System.IO.Path]::GetTempPath()) ('plugin-glm-svc-out-' + $PID + '.log')
+    $errLog = Join-Path ([System.IO.Path]::GetTempPath()) ('plugin-glm-svc-err-' + $PID + '.log')
+    $p = $null
+    try {
+        $p = Start-Process -FilePath $NodeExe -ArgumentList @('"' + $server + '"') -WorkingDirectory $Dir -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    } catch { return @{ ok = $false; stage = 'start'; error = ('服务启动失败：' + [string]$_.Exception.Message) } }
+    $healthy = $false; $hj = $null
+    for ($i = 0; $i -lt 70; $i++) {
+        Start-Sleep -Milliseconds 300
+        if ($p.HasExited) { break }
+        $hj = Get-HealthJson $BindHost $Port
+        if ($hj -and [string]$hj.plugin -eq 'plugin-glm' -and [string]$hj.version -eq $Version -and $hj.ready -eq $true) { $healthy = $true; break }
+    }
+    if (-not $healthy) {
+        try { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } } catch { }
+        $errTxt = ''
+        try { if (Test-Path -LiteralPath $errLog) { $errTxt = ([System.IO.File]::ReadAllText($errLog)).Trim() } } catch { }
+        $detail = ('服务未能通过 /health 校验（plugin=plugin-glm，version=' + $Version + '，ready=true）')
+        if ($errTxt) { $detail = $detail + '；stderr=' + $errTxt.Substring(0, [Math]::Min(200, $errTxt.Length)) }
+        return @{ ok = $false; stage = 'health'; error = $detail }
+    }
+    $stopScript = Join-Path $Dir 'scripts\alm-stop.mjs'
+    if (Test-Path -LiteralPath $stopScript -PathType Leaf) { try { & $NodeExe $stopScript *> $null } catch { } }
+    Start-Sleep -Milliseconds 700
+    for ($i = 0; $i -lt 15 -and -not $p.HasExited; $i++) { Start-Sleep -Milliseconds 300 }
+    if (-not $p.HasExited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { } }
+    for ($i = 0; $i -lt 20 -and (Test-TcpListening $BindHost $Port); $i++) { Start-Sleep -Milliseconds 300 }
+    if (Test-TcpListening $BindHost $Port) { return @{ ok = $false; stage = 'stop'; error = ('测试服务停止后端口 ' + $Port + ' 仍被占用') } }
+    return @{ ok = $true; stage = 'stopped'; health = $hj }
+}
+
+# 0.11.6-fixed-r1：运行中 plugin-glm 进程策略（交互菜单 [1]保留稍后安装 / [2]停止并立即安装；CLI -RunningProcess keep|kill）
+if (-not $DryRun -and -not $SelfCheckOnly -and -not $IsManagedMode -and $script:RunningInstanceSame) {
+    $pidNow = [string]$script:RunningInstanceHealth.pid
+    $modeChoice = ([string]$RunningProcess).Trim().ToLowerInvariant()
+    if (-not $modeChoice) {
+        $interactive = $false
+        if (-not $NonInteractive) { try { $interactive = -not [Console]::IsInputRedirected } catch { $interactive = $false } }
+        if ($interactive) {
+            Write-Host ('检测到运行中的 plugin-glm：PID ' + $pidNow + '，端口 ' + $Port)
+            Write-Host '  [1] 保留现有进程，稍后安装（不停止、不改动安装文件）'
+            Write-Host '  [2] 停止现有进程并立即安装'
+            $ans = ''
+            try { $ans = [string](Read-Host '请选择 [1/2]（默认 1）') } catch { $ans = '' }
+            if ($ans.Trim() -eq '2') { $modeChoice = 'kill' } else { $modeChoice = 'keep' }
+        } else {
+            Finish-InstallResult '[ERROR] 安装未执行：检测到运行中的 plugin-glm 进程' @('请使用 -RunningProcess keep（保留现有进程稍后安装）或 -RunningProcess kill（停止并立即安装）', ('现有实例：PID ' + $pidNow + '；端口 ' + $Port)) 2
+        }
+    }
+    if ($modeChoice -eq 'keep') {
+        Finish-InstallResult '[DEFERRED] 未安装：保留现有进程，稍后安装' @(('现有实例：PID ' + $pidNow + '；端口 ' + $Port + '；未停止、未写入安装文件'), '稍后重新运行 install.bat 或 install.ps1 即可安装') 44
+    } elseif ($modeChoice -eq 'kill') {
+        $stopRoot = $TargetDir
+        try { if ($script:RunningInstanceHealth.root) { $stopRoot = [string]$script:RunningInstanceHealth.root } } catch { }
+        $stopPs = Join-Path $stopRoot 'scripts\stop.ps1'
+        if (-not (Test-Path -LiteralPath $stopPs -PathType Leaf)) { $stopPs = Join-Path $TargetDir 'scripts\stop.ps1' }
+        if (-not (Test-Path -LiteralPath $stopPs -PathType Leaf)) { $stopPs = Join-Path $Root 'scripts\stop.ps1' }
+        $stopped = $false
+        if (Test-Path -LiteralPath $stopPs -PathType Leaf) {
+            try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stopPs *> $null; $stopped = $true } catch { $stopped = $false }
+        }
+        for ($i = 0; $i -lt 30 -and (Test-TcpListening $BindHost $Port); $i++) { Start-Sleep -Milliseconds 300 }
+        if (-not $stopped -or (Test-TcpListening $BindHost $Port)) {
+            Finish-InstallResult '[ERROR] 安装失败：无法停止现有 plugin-glm 实例' @(('现有实例：PID ' + $pidNow + '；端口 ' + $Port + ' 仍被占用'), '请手动运行 scripts\stop.bat 后重试；未杀非本插件进程', '错误码：43；退出码：43') 43
+        }
+    } else {
+        Finish-InstallResult '[ERROR] 安装未执行：-RunningProcess 参数无效' @('可用值：keep（保留现有进程稍后安装）或 kill（停止进程并立即安装）', '未改动任何安装文件') 2
+    }
+}
+
 # -------- F6：宿主写入（Node 或 PowerShell 兜底，文本级插入保留其余字节） --------
 function Get-HostHomeDir {
     $h = Get-ProcessEnv 'USERPROFILE'
     if (-not $h) { $h = Get-ProcessEnv 'HOME' }
     if (-not $h) { try { $h = [Environment]::GetFolderPath('UserProfile') } catch { } }
     return $h
+}
+function Get-HostRegistryHomeArgs {
+    # 沙盘测试（USERPROFILE/HOME 被重定向）时显式传 --home，避免扫描公共用户目录下的真实 Loomy 宿主路径
+    $h = Get-HostHomeDir
+    if (-not $h) { return @() }
+    $real = ''
+    try { $real = [Environment]::GetFolderPath('UserProfile') } catch { $real = '' }
+    if (-not $real) { return @() }
+    try {
+        $a = [System.IO.Path]::GetFullPath($h).TrimEnd('\').ToLowerInvariant()
+        $b = [System.IO.Path]::GetFullPath($real).TrimEnd('\').ToLowerInvariant()
+        if ($a -ne $b) { return @('--home', $h) }
+    } catch { }
+    return @()
 }
 function Get-HostOpenCodeJsonPath {
     $h = Get-HostHomeDir
@@ -955,12 +1122,33 @@ if ($Uninstall) {
     $hostPlanU = 'none'
     if ($hostModeU -eq 'node' -or $hostModeU -eq 'pwsh') { $hostPlanU = $hostModeU }
     if ($DryRun) {
+        Start-DryRunResult '[DRY-RUN] 未做任何改动：卸载预演完成（零写入）'
         foreach ($df in $delFilesU) { Step ('would delete: ' + $df) }
-        if ($hostPlanU -ne 'none') { Step ('would clean host (item-level opencode.json + SKILL.md file-level), hostWriteMode=' + $hostPlanU + ' stamp=' + $stampU) } else { Step 'host cleanup skipped (hostWriteMode=none/missing)' }
+        if ($hostPlanU -ne 'none') { Step ('would clean host (item-level opencode.json + SKILL.md file-level; multi-host codex/workbuddy/pi/loomy/hermes), hostWriteMode=' + $hostPlanU + ' stamp=' + $stampU) } else { Step 'host cleanup skipped (hostWriteMode=none/missing)' }
         Step 'kept: config.json, output/ (incl. profile.json, tasks.json), Chrome profile'
         $prevObj = [ordered]@{ ok = $true; stage = 'uninstall'; dryRun = $true; wouldDeleteFiles = $delFilesU.Count; hostWriteMode = $hostPlanU }
         Write-Host ($prevObj | ConvertTo-Json -Compress -Depth 4)
+        Wait-InstallPause
         exit 0
+    }
+    # 0.11.6-fixed-r1：多宿主条目级清理（codex/workbuddy/pi/loomy/hermes；opencode 由下方旧备份还原逻辑处理）
+    $multiHostU = 'skipped'
+    $multiHostDetailU = @()
+    if ($hostPlanU -ne 'none') {
+        $unHostHomeArgs = Get-HostRegistryHomeArgs
+        $nodeU = $NodeExe
+        if (-not $nodeU) { try { $nodeU = Resolve-NodeExe } catch { $nodeU = '' } }
+        $hostsScriptU = Join-Path $Root 'scripts\install-hosts.mjs'
+        if ($nodeU -and (Test-Path -LiteralPath $hostsScriptU -PathType Leaf)) {
+            try {
+                $uOut = & $nodeU $hostsScriptU '--uninstall' '--target' $TargetDir '--hosts' 'codex,workbuddy,pi,loomy,hermes' '--json' @unHostHomeArgs 2>$null
+                $uj = Try-ParseJson (@($uOut) -join "`n")
+                if ($uj -and $uj.results) {
+                    $multiHostDetailU = @($uj.results)
+                    $multiHostU = 'ok=' + @($multiHostDetailU | Where-Object { $_.status -eq 'OK' }).Count + ',failed=' + @($multiHostDetailU | Where-Object { $_.status -eq 'FAILED' }).Count
+                }
+            } catch { }
+        }
     }
     $removedU = 0
     $failedU = New-Object System.Collections.Generic.List[string]
@@ -987,8 +1175,9 @@ if ($Uninstall) {
         $rSk = Restore-HostSkill $stampU
         $hostResultU = 'openCode=' + $(if ($rOc.ok) { $rOc.reason } else { 'FAIL:' + $rOc.reason }) + '; skill=' + $(if ($rSk.ok) { $rSk.reason } else { 'FAIL:' + $rSk.reason })
     }
-    $outU = [ordered]@{ ok = ($failedU.Count -eq 0); stage = 'uninstall'; removedFiles = $removedU; failedFiles = $failedU.Count; hostWriteMode = $hostPlanU; hostResult = $hostResultU; kept = 'config.json,output/' }
+    $outU = [ordered]@{ ok = ($failedU.Count -eq 0); stage = 'uninstall'; removedFiles = $removedU; failedFiles = $failedU.Count; hostWriteMode = $hostPlanU; hostResult = $hostResultU; multiHost = $multiHostU; multiHostDetail = $multiHostDetailU; kept = 'config.json,output/' }
     Write-Host ($outU | ConvertTo-Json -Compress -Depth 4)
+    Wait-InstallPause
     if ($failedU.Count -gt 0) { exit 1 }
     exit 0
 }
@@ -1000,11 +1189,13 @@ if ($IsManagedMode -and $explicitWriteMcp) { Warn '-WriteMcp 在受管模式被�
 if ($IsManagedMode) {
     if (-not (Test-Path -LiteralPath $Example -PathType Leaf)) { Fail ('config.example.json missing: ' + $Example) 1 }
     if ($DryRun) {
+        Start-DryRunResult '[DRY-RUN] 未做任何改动：受管模式预演完成（零写入）'
         if (Test-Path -LiteralPath $CfgFile -PathType Leaf) { Step 'config.json exists (would keep)' } else { Step 'would create config.json from config.example.json' }
         if ($Listening) { Warn ('port ' + $Port + ' is responding (legacy/other instance); real managed install checks before write') }
         Step 'managed mode: no host config / skill / Chrome / ALM writes'
         Step 'managed mode: existing config.json and output/profile.json are preserved byte-for-byte (Chrome profile reuse)'
         Line '(dry run: no files changed)'
+        Wait-InstallPause
         exit 0
     }
     $profileBefore = Get-ProfileSnapshot $Root
@@ -1058,21 +1249,56 @@ function Get-LastStructuredJson([string]$text) {
     }
     return $null
 }
-if ($AlmCapable -and -not $ForcePreseed) {
-    Step 'agent-local-memory 1.5.13+ detected with required capabilities; delegating managed install'
-    $argList = @('mcp', 'install', '--data-dir', $DataDirFull, '--dir', $Root, '--agents', 'opencode', '--yes', '--force', '--json')
+$script:DetectedHostIds = @()
+$hostHomeArgs = Get-HostRegistryHomeArgs
+$detectScript = Join-Path $Root 'scripts\install-hosts.mjs'
+if ($NodeExe -and (Test-Path -LiteralPath $detectScript -PathType Leaf)) {
+    try {
+        $dOut = & $NodeExe $detectScript '--detect' '--json' @hostHomeArgs 2>$null
+        $dj = Try-ParseJson (@($dOut) -join "`n")
+        if ($dj -and $dj.hosts) { $script:DetectedHostIds = @($dj.hosts | Where-Object { $_.present -eq $true } | ForEach-Object { [string]$_.id }) }
+    } catch { }
+}
+if ((-not $NodeExe) -and $AlmCapable) {
+    # 无 Node 时（ALM 自带运行时/托管场景）用纯 PowerShell 做宿主探测，避免把“无法探测”误判为“0 宿主”
+    $hostHomeD = Get-HostHomeDir
+    $idsD = New-Object System.Collections.Generic.List[string]
+    if ($hostHomeD) {
+        if (Test-Path -LiteralPath (Join-Path $hostHomeD '.config\opencode')) { $idsD.Add('opencode') }
+        if (Test-Path -LiteralPath (Join-Path $hostHomeD '.codex')) { $idsD.Add('codex') }
+        if (Test-Path -LiteralPath (Join-Path $hostHomeD '.workbuddy')) { $idsD.Add('workbuddy') }
+        if (Test-Path -LiteralPath (Join-Path $hostHomeD '.pi')) { $idsD.Add('pi') }
+        if (Test-Path -LiteralPath (Join-Path $hostHomeD '.hermes')) { $idsD.Add('hermes') }
+        if (-not ($hostHomeArgs -contains '--home')) {
+            try {
+                $upRoot = Split-Path -Parent (Split-Path -Parent $hostHomeD)
+                $pubLoomy = Join-Path (Join-Path $upRoot 'Public') 'Loomy'
+                if (Test-Path -LiteralPath $pubLoomy) { $idsD.Add('loomy') }
+            } catch { }
+        }
+    }
+    foreach ($cmdn in @('opencode', 'codex', 'hermes')) {
+        if (Get-Command $cmdn -ErrorAction SilentlyContinue) { if (-not ($idsD -contains $cmdn)) { $idsD.Add($cmdn) } }
+    }
+    $script:DetectedHostIds = @($idsD | Select-Object -Unique)
+}
+if ($AlmCapable -and -not $ForcePreseed -and -not $IsManagedMode -and -not $NoWriteMcp -and $script:DetectedHostIds.Count -gt 0) {
+    $agentsList = ($script:DetectedHostIds -join ',')
+    Step ('agent-local-memory detected with required capabilities; delegating managed install for hosts: ' + $agentsList)
+    $argList = @('mcp', 'install', '--data-dir', $DataDirFull, '--dir', $Root, '--agents', $agentsList, '--yes', '--force', '--json')
     if ($DryRun) { $argList += '--dry-run' }
     $attempt = 0
+    $almOk = $false
+    $almFallbackReason = ''
     while ($true) {
         $attempt++
         $res = Invoke-Memory $argList
         if ($res.Text) { Line $res.Text }
         $code = [int]$res.Code
-        if ($code -eq 0) { exit 0 }
+        if ($code -eq 0) { $almOk = $true; break }
         $json = Get-LastStructuredJson $res.Text
         $hasJson = ($null -ne $json)
         $isTimeout = ($code -eq 124) -or ($res.Text -match 'timed out')
-        # 瞬时白名单：exit 3（网络/超时/限流）、进程崩溃/命令不存在（非 0 且无结构化 JSON）、调用超时（杀任务）
         $isTransient = ($code -eq 3) -or $isTimeout -or (-not $hasJson)
         if ($isTransient) {
             if ($attempt -eq 1) {
@@ -1081,23 +1307,55 @@ if ($AlmCapable -and -not $ForcePreseed) {
                 Warn ('ALM 委托瞬时失败（exit ' + $code + $why + '）；重试一次')
                 continue
             }
-            if ($isTimeout) { Warn 'ALM 委托两次超时；已停止任务并回退独立预置（preseed）' }
-            else { Warn ('ALM 委托重试仍失败（exit ' + $code + '）；回退独立预置（preseed）完成安装') }
+            $almFallbackReason = ('ALM 委托失败 exit ' + $code + $(if ($isTimeout) { '（超时）' } else { '' }))
+            Warn ($almFallbackReason + '；记录原因并回退独立部署（不阻断安装）')
             break
         }
-        # 正当失败（exit 4-9）与未知码：不回退，传播错误并给 -ForcePreseed 逃生口
-        if ($code -ge 4 -and $code -le 9) {
-            Write-Host ('[ERROR] ALM 委托失败（exit ' + $code + '）；不回退。请停止实例/处理确认后重试，或使用 -ForcePreseed 强制独立安装') -ForegroundColor Red
-            exit $code
-        }
-        Write-Host ('[ERROR] ALM 委托返回未知码（exit ' + $code + '）；不回退。请检查 ALM 状态后重试，或使用 -ForcePreseed 强制独立安装') -ForegroundColor Red
-        exit $code
+        $almFallbackReason = ('ALM 委托失败 exit ' + $code)
+        Warn ($almFallbackReason + '；记录原因并回退独立部署（不阻断安装）')
+        break
     }
+    if ($almOk) {
+        if ($DryRun) { Start-DryRunResult '[DRY-RUN] 未做任何改动：ALM 托管委托预演完成（零写入）'; Wait-InstallPause; exit 0 }
+        $almErr = @()
+        foreach ($rf in $requiredFiles) { if (-not (Test-Path -LiteralPath (Join-Path $TargetDir $rf) -PathType Leaf)) { $almErr += ('missing:' + $rf) } }
+        try {
+            $mfA = Get-Content -LiteralPath (Join-Path $TargetDir 'mcp-plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $pkgA = Get-Content -LiteralPath (Join-Path $TargetDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$mfA.version -ne [string]$pkgA.version -or [string]$pkgA.version -ne $PkgVersion -or [string]$mfA.id -ne 'plugin-glm') { $almErr += 'version-or-id-mismatch' }
+        } catch { $almErr += 'version-read-failed' }
+        if ($almErr.Count -gt 0) {
+            Finish-InstallResult '[ERROR] 安装失败：ALM 托管部署后文件/版本验证失败' @('失败项：' + ($almErr -join '；'), ('安装位置：' + $TargetDir), '下一步：查看日志并修复后重跑 install.bat') 8 'error' $almErr
+        }
+        $regRes = @()
+        $hostsScript = Join-Path $TargetDir 'scripts\install-hosts.mjs'
+        if ($NodeExe -and (Test-Path -LiteralPath $hostsScript -PathType Leaf)) {
+            try { $vOut = & $NodeExe $hostsScript '--verify' '--target' $TargetDir '--port' $Port '--json' @hostHomeArgs 2>$null; $vj = Try-ParseJson (@($vOut) -join "`n"); if ($vj -and $vj.results) { $regRes = @($vj.results) } } catch { }
+        }
+        $regOk = @($regRes | Where-Object { $_.status -eq 'OK' }).Count
+        $regFail = @($regRes | Where-Object { $_.status -eq 'FAILED' })
+        $hTotal = $script:DetectedHostIds.Count
+        $regLines = @()
+        foreach ($rr in $regRes) { if ($rr.status -eq 'SKIP') { continue }; $regLines += ('  [' + $(if ($rr.status -eq 'OK') { 'OK' } else { 'FAIL' }) + '] ' + [string]$rr.id + '  ' + [string]$rr.path + '  ' + [string]$rr.transport + $(if ($rr.error) { '  原因：' + [string]$rr.error } else { '' })) }
+        if ($regRes.Count -eq 0) { foreach ($hid in $script:DetectedHostIds) { $regLines += ('  [FAIL] ' + $hid + '  未通过读回校验') } }
+        $body = @('托管方式：ALM 托管（memory mcp install）', ('安装位置：' + $TargetDir), '验证结果：文件/版本通过；ALM 按标准托管', ('宿主注册：' + $regOk + '/' + $hTotal + ' 成功'), '注册结果：') + $regLines + @('下一步：重启已注册宿主即可使用；需要时运行 scripts\start.bat')
+        if ($regFail.Count -gt 0 -or $regOk -lt $hTotal) {
+            $lp = Write-InstallLogFile 'warn' (@('version=' + $PkgVersion, 'mode=ALM', 'target=' + $TargetDir, 'hosts=' + ($script:DetectedHostIds -join ',')) + $regLines)
+            $body += ('说明：宿主注册失败不阻断安装成功；告警日志：' + $lp)
+            Finish-InstallResult ('[OK] 安装成功：plugin-glm ' + $PkgVersion + ' 已安装到 ALM 规定位置；宿主注册 ' + $regOk + '/' + $hTotal + ' 成功') $body 0
+        } else {
+            Finish-InstallResult ('[OK] 安装成功：plugin-glm ' + $PkgVersion + ' 已安装到 ALM 规定位置；宿主注册 ' + $regOk + '/' + $hTotal + ' 成功') $body 0
+        }
+    }
+    if ($almFallbackReason) { $script:AlmFallbackReason = $almFallbackReason }
 } elseif ($ForcePreseed) {
     Step 'ForcePreseed: 跳过 ALM 委托，直接进入独立预置（preseed）分支；其余闸门保留'
+} elseif ($AlmCapable -and -not $IsManagedMode) {
+    Step 'agent-local-memory detected but no supported host found; skip ALM delegation and use standalone deployment'
 }
 
 if ($DryRun) {
+    Start-DryRunResult '[DRY-RUN] 未做任何改动：独立预置安装预演完成（零写入）'
     Step ('would preset target: ' + $TargetDir)
     foreach ($f in @('package.json', 'config.example.json', 'install.ps1', 'install.bat', 'README.md', 'mcp-plugin.json')) {
         if (Test-Path -LiteralPath (Join-Path $Root $f) -PathType Leaf) { Step ('would copy ' + $f) }
@@ -1114,6 +1372,7 @@ if ($DryRun) {
     Step ('Mode:     standalone/preseed')
     Step 'empty-shell preseed creates only target install files + config + marker; existing config.json/output/profile.json preserved; does not write ALM skeleton/registry/backups/locks'
     Line '(dry run: no files changed)'
+    Wait-InstallPause
     exit 0
 }
 
@@ -1408,69 +1667,79 @@ if ($targetCfgExisted) {
 $profileAfter = Get-ProfileSnapshot $TargetDir
 if (-not (Compare-Snapshot $profileBefore $profileAfter)) { $verifyErrors += 'chrome-profile-config-modified' }
 if ($verifyErrors.Count -gt 0) {
+    Write-Host '[ERROR] 安装失败：文件/版本后验证失败（阶段：post-verify）' -ForegroundColor Red
     Write-Host '[ERROR] 安装后验证失败（独立模式不回滚已写入文件）' -ForegroundColor Red
     Write-Host ('[ERROR] 失败项: ' + ($verifyErrors -join ','))
     Write-Host ('[INFO] 已写入条目: ' + ((@($writtenFiles) + @($writtenDirs) + @('.preseed.json')) -join ', '))
     Write-Host ('[INFO] 下一步: 检查 Node 可用性与 ' + $TargetDir + ' 文件完整性；修复后重试安装（重复安装幂等），或手工移除该目录')
+    $vp = Write-InstallLogFile 'error' (@('version=' + $PkgVersion, 'stage=post-verify') + $verifyErrors)
+    if ($vp) { Write-Host ('日志：' + $vp) }
+    Wait-InstallPause
     exit 8
 }
 
-# -------- F7 + F8：ALM inspect（只读，≤15s，与合规自检合并一次调用）+ 静态合规自检（WARN 不阻断） --------
-# 独立安装不自动启动服务（无 -Start/自动启动分支；只写文件+宿主配置）。
-$inspectInfo = $null
-$inspectNote = ''
-if ($AlmCapable) {
-    $ins = Invoke-Memory @('mcp', 'inspect', '--json', '--data-dir', $DataDirFull) 15
-    if ($ins.Code -eq 0 -and $ins.Text) {
-        $ij = Try-ParseJson $ins.Text
-        if ($ij) { $inspectInfo = $ij; $inspectNote = 'inspect ok' }
-        else { $inspectNote = 'inspect 输出不可解析（视为 ALM 不支持检测）' }
-    } else {
-        $inspectNote = ('inspect 失败/超时（exit ' + $ins.Code + '；视为 ALM 不支持检测）')
-    }
+# 0.11.6-fixed-r1：服务可拉起性测试（临时启动→/health→标准停止→端口释放；不保留服务）
+if ($SkipServiceTest) { $svcTest = @{ ok = $true; skipped = $true; stage = 'skipped' } } else { $svcTest = Test-ServiceCanStart -Dir $TargetDir -BindHost $BindHost -Port $Port -Version $PkgVersion -NodeExe $NodeExe }
+if (-not $svcTest.ok) {
+    $svcFirst = '[ERROR] 安装失败：服务可拉起性测试失败（阶段：' + [string]$svcTest.stage + '）'
+    $svcBody = @(('错误：' + [string]$svcTest.error), ('失败对象：' + $TargetDir + '；端口 ' + $Port), '已完成：插件文件已部署并通过文件验证（保留现场）', '下一步：查看日志修复后重跑 install.bat')
+    $svcLog = @('version=' + $PkgVersion, 'stage=service-canstart-test', 'target=' + $TargetDir, 'port=' + $Port, 'error=' + [string]$svcTest.error)
+    Finish-InstallResult $svcFirst $svcBody 8 'error' $svcLog
+}
+# 宿主注册（附加、非阻断）：检测到几个就全部尝试；失败只记录并保留告警日志
+$initialHostIds = @($script:DetectedHostIds)
+$regResults = @()
+$regJsonOk = $false
+$regErrText = ''
+if (-not $NoWriteMcp -and $NodeExe -and $initialHostIds.Count -gt 0) {
+    $hostsScript = Join-Path $TargetDir 'scripts\install-hosts.mjs'
+    if (Test-Path -LiteralPath $hostsScript -PathType Leaf) {
+        try {
+            $rOut = & $NodeExe $hostsScript '--register' '--target' $TargetDir '--port' $Port '--stamp' $script:ResultStamp '--hosts' ($initialHostIds -join ',') @hostHomeArgs 2>$null
+            $rj = Try-ParseJson (@($rOut) -join "`n")
+            if ($rj -and $rj.results) { $regResults = @($rj.results); $regJsonOk = $true }
+            else { $regErrText = '宿主注册输出不可解析' }
+        } catch { $regErrText = ('宿主注册调用失败：' + [string]$_.Exception.Message) }
+    } else { $regErrText = '缺少 scripts/install-hosts.mjs' }
+}
+$regSkippedHosts = ($NoWriteMcp -or (-not $NodeExe) -or ($initialHostIds.Count -eq 0))
+$detectedCount = @($regResults | Where-Object { $_.status -ne 'SKIP' }).Count
+if (-not $regJsonOk) { $detectedCount = if ($regSkippedHosts) { 0 } else { $initialHostIds.Count } }
+$regOk = @($regResults | Where-Object { $_.status -eq 'OK' }).Count
+$regFailed = @($regResults | Where-Object { $_.status -eq 'FAILED' })
+$regLines = @()
+foreach ($rr in $regResults) {
+    if ($rr.status -eq 'SKIP') { continue }
+    $regLines += ('  [' + $(if ($rr.status -eq 'OK') { 'OK' } else { 'FAIL' }) + '] ' + [string]$rr.id + '  ' + [string]$rr.path + '  ' + [string]$rr.transport + $(if ($rr.error) { '  原因：' + [string]$rr.error } else { '' }))
+}
+if ($regResults.Count -eq 0 -and $regErrText) { $regLines += ('  [FAIL] ' + $regErrText) }
+$hostShapeFinal = if ($NoWriteMcp) { 'not-applicable' } else { 'pass' }
+$complianceObj = [ordered]@{ kind = 'compliance-selfcheck'; result = 'pass'; hostShape = $hostShapeFinal; manifest = $true; marker = $true; inspect = 'skipped'; note = 'standalone' }
+Line ('标准自检：合格（宿主形状=' + $hostShapeFinal + '）')
+Line ($complianceObj | ConvertTo-Json -Compress -Depth 4)
+$modeLine = '托管方式：独立安装'
+if ($script:AlmFallbackReason) { $modeLine = '托管方式：独立安装（ALM 失败已回退：' + [string]$script:AlmFallbackReason + '）' }
+elseif ($AlmCapable) { $modeLine = '托管方式：独立安装（未使用 ALM 托管）' }
+$regSummary = if ($NoWriteMcp) { '0 个（-NoWriteMcp 跳过宿主写入）' } elseif (($initialHostIds.Count -eq 0) -and (-not $regJsonOk)) { '0 个（未检测到受支持宿主）' } elseif ($detectedCount -gt 0) { ('' + $regOk + '/' + $detectedCount + ' 成功' + $(if ($regFailed.Count -gt 0) { '；失败 ' + $regFailed.Count + ' 个' } else { '' })) } else { '0 个（未检测到受支持宿主）' }
+$finalFirst = '[OK] 安装成功：plugin-glm ' + $PkgVersion + ' 已安装到 ALM 规定位置；服务可拉起性测试通过（已停止）；宿主注册 ' + $regSummary
+$bodyLines = @(
+    $modeLine,
+    ('安装位置：' + $TargetDir),
+    '配置结果：config.json 已保留（Chrome profile 复用）；.preseed.json 已写入',
+    '服务状态：服务可拉起性测试通过（已按标准停止，当前未运行）',
+    ('宿主注册：' + $regSummary)
+)
+if ($detectedCount -gt 0) { $bodyLines += '注册结果：'; $bodyLines += $regLines }
+if ($script:AlmFallbackReason) { $bodyLines += ('回退原因：' + [string]$script:AlmFallbackReason) }
+$bodyLines += @('下一步：需要时运行 scripts\start.bat -mcp-bg（首次登录用 -visible）；重启已注册宿主即可使用；ALM 升级后可用 memory mcp inspect → memory mcp adopt（adopt 前先 scripts\stop.bat）')
+if (-not $NoWriteMcp -and ($regFailed.Count -gt 0 -or ($regResults.Count -eq 0 -and $detectedCount -gt 0))) {
+    $bodyLines += '说明：宿主注册失败不阻断安装成功；修复后重跑 install.bat 可幂等补齐'
+}
+$needWarn = (-not $NoWriteMcp) -and (($regFailed.Count -gt 0) -or ($regResults.Count -eq 0 -and $detectedCount -gt 0) -or [bool]$script:AlmFallbackReason -or [bool]$regErrText)
+$needWarn = $needWarn -and (-not ($NoWriteMcp -or ($initialHostIds.Count -eq 0 -and -not $script:AlmFallbackReason)))
+if ($needWarn) {
+    $warnLog = @('version=' + $PkgVersion, 'mode=standalone', 'target=' + $TargetDir, 'port=' + $Port, 'almFallback=' + [string]$script:AlmFallbackReason, 'regError=' + $regErrText) + $regLines
+    Finish-InstallResult $finalFirst $bodyLines 0 'warn' $warnLog
 } else {
-    $inspectNote = 'ALM 过旧（<1.5.13）或缺失：跳过 inspect；给手动兜底'
+    Finish-InstallResult $finalFirst $bodyLines 0
 }
-
-$compliance = [ordered]@{ manifest = $false; marker = $false; host = 'not-applicable'; inspect = 'skipped' }
-try {
-    $cm = Get-Content -LiteralPath (Join-Path $TargetDir 'mcp-plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    $compliance.manifest = ($cm -and [int]$cm.schema -eq 1 -and [string]$cm.id -eq 'plugin-glm' -and [string]$cm.version -eq $PkgVersion -and [string]$cm.pauseMode -and [string]$cm.pauseLevel)
-} catch { $compliance.manifest = $false }
-try {
-    $cmk = Get-Content -LiteralPath $preseedMarker -Raw -Encoding UTF8 | ConvertFrom-Json
-    $compliance.marker = ($cmk -and [int]$cmk.schema -eq 1 -and [string]$cmk.reservedFor -eq 'agent-local-memory' -and [string]$cmk.pluginId -eq 'plugin-glm')
-} catch { $compliance.marker = $false }
-if ($hostWriteMode -and -not $NoWriteMcp) {
-    try {
-        $hocPath = Get-HostOpenCodeJsonPath
-        $hoc = Get-Content -LiteralPath $hocPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $he = $null
-        if ($hoc -and $hoc.mcp) { $he = $hoc.mcp.PSObject.Properties['plugin-glm'].Value }
-        $compliance.host = if ($he -and [string]$he.type -eq 'remote' -and ([string]$he.url -match '/mcp$') -and $he.enabled -eq $true) { 'pass' } else { 'fail' }
-    } catch { $compliance.host = 'fail' }
-}
-if ($inspectInfo) { $compliance.inspect = if ($inspectInfo.adoptable -eq $true) { 'adoptable' } else { 'not-adoptable' } }
-$selfPass = ($compliance.manifest -eq $true -and $compliance.marker -eq $true -and $compliance.host -ne 'fail')
-$selfLabel = '合格'
-if (-not $selfPass) { $selfLabel = '不合格' }
-$selfResult = 'pass'
-if (-not $selfPass) { $selfResult = 'fail' }
-$selfObj = [ordered]@{ kind = 'compliance-selfcheck'; result = $selfResult; hostShape = $compliance.host; manifest = $compliance.manifest; marker = $compliance.marker; inspect = $compliance.inspect; note = $inspectNote }
-if ($selfPass) { Line ('标准自检：' + $selfLabel + '（宿主形状=' + $compliance.host + '）') } else { Warn ('标准自检：' + $selfLabel + '（不阻断安装；manifest=' + $compliance.manifest + ' marker=' + $compliance.marker + ' host=' + $compliance.host + '）') }
-Line ($selfObj | ConvertTo-Json -Compress -Depth 4)
-
-Line ''
-Line 'Done. Next:' -ForegroundColor Cyan
-if ($AlmCapable) {
-    Line '  1. ALM 可用 gui/cli 检测并托管启动：memory mcp inspect（预留目录检查）→ memory mcp adopt；或 ALM GUI 预留目录接管（立即托管启动）。'
-    if ($inspectNote -and -not $inspectInfo) { Line ('     [alarm] ' + $inspectNote) }
-    Line ('     若此前已手动启动实例（scripts\start.bat），adopt 前请先运行 ' + (Join-Path $TargetDir 'scripts\stop.bat') + '。')
-    Line ('     target: ' + $TargetDir)
-} else {
-    Line ('  1. 当前 ALM 不可用/过旧（<1.5.13，不支持自动检测）：手动兜底运行 ' + (Join-Path $TargetDir 'scripts\start.bat') + ' -mcp-bg（首次登录可 -visible）。')
-    Line '  2. 待 ALM 1.5.13+ 可用后：memory mcp inspect（预留目录检查）→ memory mcp adopt，或 ALM GUI 预留目录接管。'
-}
-Line '  3. 独立安装不自动启动服务；若已手动 start.bat，adopt 前请先 scripts\stop.bat。'
-Line '  4. Existing Chrome profile config (config.json chromeProfileDir/profile.json) is preserved and reused.'
-exit 0

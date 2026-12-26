@@ -108,7 +108,7 @@ try {
     const ocDir = path.join(fbHome, '.config', 'opencode');
     fs.mkdirSync(ocDir, { recursive: true });
     const ocPath = path.join(ocDir, 'opencode.json');
-    const runFallback = () => runInstall({ home: fbHome, pathValue: minimalPath, args: ['-ForcePreseed', '-NonInteractive', '-Yes', '-DataDir', fbData] });
+    const runFallback = () => runInstall({ home: fbHome, pathValue: minimalPath, args: ['-ForcePreseed', '-NonInteractive', '-Yes', '-SkipServiceTest', '-DataDir', fbData] });
     const fixtures = [
       { name: 'empty-root', content: '{}\n', check: (j, raw) => j.mcp && j.mcp['plugin-glm'] && j.mcp['plugin-glm'].type === 'remote' && (raw.match(/"plugin-glm"\s*:/g) || []).length === 1 },
       { name: 'nonempty-root', content: '{"theme":"dark"}\n', check: (j, raw) => j.theme === 'dark' && j.mcp && j.mcp['plugin-glm'] && j.mcp['plugin-glm'].type === 'remote' && (raw.match(/"plugin-glm"\s*:/g) || []).length === 1 },

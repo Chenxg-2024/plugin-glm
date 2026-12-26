@@ -1,8 +1,8 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.11.6`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.11.6-fixed-r1`。English: [USAGE.en.md](USAGE.en.md)。
 
-> 0.11.6：会话被删会自动新建并改绑续跑（先确认、最多重建 2 次）；用户点停止会挂起 24h 可恢复（不再自动重发）；相同请求 24h 内命中结果缓存；空白页自动清理；改名弹窗只清插件自己的遮罩。另含 0.11.5 安装器 F1–F9 与改名刷新验证 R1–R4；`-Uninstall` 可卸载并恢复宿主项；详情见 README 与 `RELEASE-NOTES.md`。
+> 0.11.6-fixed-r1：会话被删会自动新建并改绑续跑（先确认、最多重建 2 次）；用户点停止会挂起 24h 可恢复（不再自动重发）；相同请求 24h 内命中结果缓存；空白页自动清理；改名弹窗只清插件自己的遮罩。另含 0.11.5 安装器 F1–F9 与改名刷新验证 R1–R4；`-Uninstall` 可卸载并恢复宿主项；详情见 README 与 `RELEASE-NOTES.md`。
 >
 > 0.11.4：调度器漂移审计/浏览器状态可见性/上传总时限/旧任务 TTL 与交付闭环硬化（默认不抢前台；uploadTimeoutSec=600s 可配 30–1800）。
 
@@ -47,12 +47,16 @@ scripts\start.bat -mcp-bg
 
 MCP 地址固定为 `http://127.0.0.1:9030/mcp`。
 
+- 安装成功 = 自检通过 + 部署到 ALM 规定位置 + 文件/版本/config 保留验证通过 + 服务可拉起性测试通过（临时启动→`/health`→标准停止→端口释放，测试后不常驻）；失败 exit 8，结果结论先行（`[OK]`/`[ERROR]`/`[DEFERRED]`/`[DRY-RUN]`），交互终端默认结尾提示 `Press any key`（`-NoPause`/`-NonInteractive` 跳过）。
+- 自动注册 6 类宿主（OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes），失败不阻断安装并保留告警日志；`-Uninstall` 做多宿主条目级清理并保留 `config.json`/`output/`。
+
 ## 1.1 单实例与接管
 
 - 无参数双击 `start.bat` 始终打开引导菜单；仅后台 `mcp-bg` 服务运行时也打开，并提示选择 1/2 会接管后台 MCP。
-- 已有可见/隐藏宿主时重复启动类 bat 直接退出 0，不新开窗口。
-- 仅后台 `mcp-bg` 服务运行时，菜单选 1/2 或人工 `-mcp`/`-visible`/`-hidden` 会强制接管（旧后台 MCP 停止、新 owned MCP 启动，在途任务中断并提示）。
-- 已有宿主时需 `-takeover` 显式替换；`install.bat` 活动期拒绝（exit 2）；`start-mcp.bat` 客户端入口豁免。
+- 已有本插件实例时，`start.ps1`（含 `-visible`/`-hidden`/`-mcp`/`-mcp-bg`）显示 10 秒接管菜单：按 `1` 接管（校验身份、标准停止旧实例、按当前模式启动并过 `/health`，支持后台 `mcp-bg`→前台 `visible`），按 `0`/不选/超时保留现有实例并退出 0。
+- 非交互终端或 `-NoPrompt` 默认保留现有实例（exit 0）；需要直接替换时用 `-takeover`（如 `start.bat -visible -takeover`、`start.bat -mcp-bg -takeover`）。
+- 接管失败返回非 0（exit 7）并写 `output\start.log`，不会强杀非本插件进程；`install.bat` 活动期拒绝（exit 2）；`start-mcp.bat` 客户端入口豁免。
+- 安装器遇到运行中实例：交互终端 `[1] 保留现有进程，稍后安装`（默认，exit 44）/ `[2] 停止现有进程并立即安装`；非交互用 `-RunningProcess keep|kill`。
 
 ## 1.2 委托任务与页面状态（v8）
 

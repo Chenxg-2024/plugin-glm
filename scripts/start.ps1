@@ -15,6 +15,8 @@
     [switch]$NoMcp,
     [switch]$StatusLine,
     [switch]$Takeover,
+    [switch]$NoPrompt,
+    [switch]$PromptTakeover,
     [switch]$GuardCheck,
     [ValidateSet('menu', 'visible', 'hidden', 'mcp', 'mcp-bg', 'profile', 'install', 'profile-status')][string]$RequestMode = 'visible',
     [switch]$ClientEntry,
@@ -192,12 +194,27 @@ function Enter-PluginInstance {
     param([string]$RequestMode)
     $info = Get-PluginGuardInfo
     $takeBg = $false
-    if ($Takeover) {
+    $doTakeover = [bool]$Takeover
+    $existing = $false
+    if ($info) {
+        if ($info.hostAlive -or ([int]$info.mcpPid -gt 0) -or $info.serviceRunning) { $existing = $true }
+    }
+    if (-not $doTakeover -and $existing) {
+        $choice = Read-TakeoverPrompt $RequestMode $info
+        if ($choice -eq 'takeover') {
+            $doTakeover = $true
+        } else {
+            $pidTxt = if ($info.mcpPid -and [int]$info.mcpPid -gt 0) { [string]$info.mcpPid } elseif ($info.hostPid -and [int]$info.hostPid -gt 0) { [string]$info.hostPid } else { '?' }
+            Write-Host ('[保留] 已有 plugin-glm 实例继续运行（PID ' + $pidTxt + '）；本次不接管')
+            return $false
+        }
+    }
+    if ($doTakeover) {
         Write-Log ('instance-guard-takeover request=' + $RequestMode)
         Test-PluginActiveTasksWarning
         $ok = Stop-McpForTakeover
         if (-not $ok) {
-            Write-Host '[plugin-glm] ERROR: takeover timed out; old instance is still running.' -ForegroundColor Red
+            Write-Host '[ERROR] 接管失败：旧实例未能在限定时间内停止（未强杀非本插件进程；日志：output\start.log）' -ForegroundColor Red
             $script:GuardFatal = $true
             return $false
         }
@@ -205,7 +222,7 @@ function Enter-PluginInstance {
     } else {
         $decision = Get-PluginInstanceDecision -StateInfo $info -RequestMode $RequestMode
         if (-not $decision.allow) {
-            Show-PluginBlocked $RequestMode $info ($RequestMode -in @('visible', 'menu'))
+            Write-Host '[保留] 已有 plugin-glm 实例继续运行；本次不接管'
             return $false
         }
         $takeBg = [bool]$decision.takeoverBackground
@@ -250,9 +267,55 @@ function Enter-PluginInstance {
     return $true
 }
 
+function Read-TakeoverPrompt([string]$ReqMode, $Info) {
+    $interactive = $false
+    try { $interactive = -not [Console]::IsInputRedirected } catch { $interactive = $false }
+    if (-not $interactive -or $NoPrompt) { return 'keep' }
+    $pidTxt = '?'
+    if ($Info -and $Info.mcpPid -and [int]$Info.mcpPid -gt 0) { $pidTxt = [string]$Info.mcpPid }
+    elseif ($Info -and $Info.hostPid -and [int]$Info.hostPid -gt 0) { $pidTxt = [string]$Info.hostPid }
+    Write-Host ('检测到运行中的 plugin-glm：PID ' + $pidTxt + '；请求模式=' + $ReqMode)
+    Write-Host '  [1] 接管（停止旧实例并按当前模式启动）'
+    Write-Host '  [0] 保留现有实例（不停止、不改配置、不占端口）'
+    Write-Host '10 秒内按 1 接管；按 0 / 无输入 / 超时默认保留'
+    try {
+        & choice.exe /c 10 /n /t 10 /d 0 /m '选择 [1=接管 / 0=保留]（10秒默认保留）: ' | Out-Null
+        if ($LASTEXITCODE -eq 1) { return 'takeover' }
+    } catch { }
+    return 'keep'
+}
 if ($GuardCheck) {
+    $interactive = $false
+    try { $interactive = -not [Console]::IsInputRedirected } catch { $interactive = $false }
+    if ($interactive -and -not $NoPrompt) {
+        # 交互终端交给主流程显示 10 秒接管选择（[1] 接管 / [0] 保留）；非交互/-NoPrompt 保持原判定（默认保留）
+        exit 0
+    }
     if (Test-PluginBlockedRequest $RequestMode) { exit 10 }
     exit 0
+}
+if ($PromptTakeover) {
+    # 供 start.bat 的 hidden 分支在可见控制台先完成 10 秒接管选择；exit 20=继续启动、0=保留、7=接管失败
+    $info = Get-PluginGuardInfo
+    $existing = $false
+    if ($info -and ($info.hostAlive -or ([int]$info.mcpPid -gt 0) -or $info.serviceRunning)) { $existing = $true }
+    if (-not $existing) { exit 20 }
+    $choice = Read-TakeoverPrompt $RequestMode $info
+    if ($choice -ne 'takeover') {
+        $pidTxt = if ($info.mcpPid -and [int]$info.mcpPid -gt 0) { [string]$info.mcpPid } elseif ($info.hostPid -and [int]$info.hostPid -gt 0) { [string]$info.hostPid } else { '?' }
+        Write-Host ('[保留] 已有 plugin-glm 实例继续运行（PID ' + $pidTxt + '）；本次不接管')
+        Write-Log ('instance-guard-keep request=' + $RequestMode)
+        exit 0
+    }
+    Write-Log ('instance-guard-takeover request=' + $RequestMode)
+    Test-PluginActiveTasksWarning
+    $ok = Stop-McpForTakeover
+    if (-not $ok) {
+        Write-Host '[ERROR] 接管失败：旧实例未能在限定时间内停止（未强杀非本插件进程；日志：output\start.log）' -ForegroundColor Red
+        exit 7
+    }
+    Write-Host '[接管] 已停止旧实例，按当前模式启动'
+    exit 20
 }
 
 function Resolve-ProfileInfo([bool]$Ensure) {
@@ -660,24 +723,13 @@ if ($StatusLine) {
     exit 0
 }
 if ($McpBg) {
-    if ($Takeover) {
-        Write-Log 'instance-guard-takeover request=mcp-bg'
-        Test-PluginActiveTasksWarning
-        $ok = Stop-McpForTakeover
-        if (-not $ok) {
-            Write-Host '[plugin-glm] ERROR: takeover timed out; old instance still running.' -ForegroundColor Red
-            exit 7
-        }
-    } else {
-        $info = Get-PluginGuardInfo
-        $decision = Get-PluginInstanceDecision -StateInfo $info -RequestMode 'mcp-bg'
-        if (-not $decision.allow) {
-            Show-PluginBlocked 'mcp-bg' $info $false
-            exit 0
-        }
+    if (-not (Enter-PluginInstance 'mcp-bg')) {
+        if ($script:GuardFatal) { exit 7 }
+        exit 0
     }
     $h = Start-McpDetached
     if (-not $h) {
+        Write-Host '[ERROR] 启动失败：后台 MCP 未通过健康检查（日志：output\start.log）' -ForegroundColor Red
         if ($script:StartErrorCode -eq 43) { exit 43 }
         exit 1
     }
@@ -689,7 +741,10 @@ if ($Mcp) {
         if ($Takeover) {
             Write-Log 'instance-guard-takeover request=mcp-client'
             $ok = Stop-McpForTakeover
-            if (-not $ok) { exit 7 }
+            if (-not $ok) {
+                Write-Host '[ERROR] 接管失败：旧实例未能在限定时间内停止（日志：output\start.log）' -ForegroundColor Red
+                exit 7
+            }
         }
     } elseif (-not (Enter-PluginInstance 'mcp')) {
         if ($script:GuardFatal) { exit 7 }
@@ -697,6 +752,7 @@ if ($Mcp) {
     }
     $mcpInfo = Start-McpBound
     if (-not $mcpInfo) {
+        Write-Host '[ERROR] 启动失败：MCP 服务未通过健康检查（日志：output\start.log）' -ForegroundColor Red
         if ($script:StartErrorCode -eq 43) { exit 43 }
         exit 1
     }
@@ -718,7 +774,10 @@ if ($Mcp) {
 if ($ClientEntry) {
     if ($Takeover) {
         $ok = Stop-McpForTakeover
-        if (-not $ok) { exit 7 }
+        if (-not $ok) {
+            Write-Host '[ERROR] 接管失败：旧实例未能在限定时间内停止（日志：output\start.log）' -ForegroundColor Red
+            exit 7
+        }
     }
 } elseif (-not (Enter-PluginInstance $Mode)) {
     if ($script:GuardFatal) { exit 7 }
