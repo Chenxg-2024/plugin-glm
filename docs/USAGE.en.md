@@ -2,7 +2,7 @@
 
 Applies to `plugin-glm 0.11.6`. Chinese: [USAGE.md](USAGE.md).
 
-> 0.11.6: Install resilience (F1–F9) + rename refresh-verify (R1–R4) + user-deleted session handling (`conversation-deleted`); `-Uninstall` refuses managed targets and cleans standalone preseed targets by whitelist; see README for details.
+> 0.11.6 (plain-language): deleted sessions are rebuilt and the same task is re-bound (bounded recheck first, at most 2 rebuilds); a user stop is saved as suspended for 24 hours (no auto-regenerating); identical requests hit a 24-hour result cache; blank tabs are swept automatically; rename modals only clean plugin-owned overlays. Also includes 0.11.5 installer F1–F9 and rename refresh-verify R1–R4; `-Uninstall` removes the plugin and restores host entries; see README and `RELEASE-NOTES.en.md`.
 >
 > 0.11.4: Scheduler drift auditing / browser state visibility / upload total deadline / stale-task TTL & delivery hardening (no focus steal by default; uploadTimeoutSec=600s configurable 30–1800).
 

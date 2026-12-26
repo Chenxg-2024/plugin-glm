@@ -206,7 +206,7 @@ async function main() {
         if (!r.ok) {
           console.log('[run-tests] WARN first-run-failed → RETRY ' + (i + 1) + '/' + CASES.length + ' ' + r.name + ' (独立沙箱重跑一次以排除环境抖动；通过亦记 flaky)');
           const r2 = await runCase(base, CASES[i]);
-          if (r2.ok) { r2.retried = true; r2.firstFailure = (r.out || '').slice(-500); r = r2; retried.push(r.name); console.log('[run-tests] WARN retry-pass(flaky): ' + r.name); }
+          if (r2.ok) { r2.retried = true; r2.firstFailure = (r.out || '').slice(-500); console.log('[run-tests] flaky-first-failure-tail :: ' + String(r.out || '').replace(/\s+/g, ' ').slice(-700)); r = r2; retried.push(r.name); console.log('[run-tests] WARN retry-pass(flaky): ' + r.name); }
           else { r.out = (r.out || '') + '\n--- retry ---\n' + (r2.out || ''); r.ms = r.ms + r2.ms; }
         }
         results[i] = r;

@@ -107,5 +107,25 @@ const mkOne = (tabMeta, probe, reason = 'watchdog', keep = false) => {
   const stt2 = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'server-tools.mjs'), 'utf8');
   ok('a27-event-release-agent-and-wired', m.closed[0] === 'c9' && r.closed === 1 && rOther.closed === 0 && /releasePagesAfterTaskEvent/.test(stt2) && /await releasePagesAfterTaskEvent\(/.test(stt2) && /suspendTaskEv\(/.test(stt2) && /releaseAgentId = ''/.test(fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'blank-tab-sweep.mjs'), 'utf8')) && /reason, releaseAgentId \}/.test(fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'blank-tab-sweep.mjs'), 'utf8')), JSON.stringify({ closed: m.closed, rOther: rOther.closed }));
 }
+{
+  // 0.11.6 补正：defaultDeps 导出与接线（对象与 cdp 模块函数对应；不实际调用 CDP）
+  const d = await bs.defaultDeps();
+  const cdp = await import('./lib/cdp.mjs');
+  const okDeps = d && typeof d.listTargets === 'function' && typeof d.readTabs === 'function' && typeof d.unregisterTab === 'function' && typeof d.closeTarget === 'function' && typeof d.probeMessages === 'function' && typeof d.audit === 'function' && typeof cdp.listTargets === 'function';
+  ok('a27-default-deps-wired', okDeps, JSON.stringify({ keys: d && Object.keys(d) }));
+}
+{
+  // 0.11.6 补正：closeTarget 失败不计 closed（仅成功后自增），且不注销/不审计
+  const T = [{ id: 'c1', type: 'page', url: 'https://chatglm.cn/', webSocketDebuggerUrl: 'ws://c1' }];
+  const tabs = { c1: { createdAt: new Date(T0 - 60000).toISOString(), agentId: 'a1' } };
+  const unreg = []; const audits = [];
+  const deps = {
+    listTargets: async () => T, readTabs: async () => tabs,
+    unregisterTab: async (id) => { unreg.push(id); }, closeTarget: async () => { throw new Error('close-fail'); },
+    probeMessages: async () => ({ ok: true, messages: 0, login: false }), audit: (ev) => audits.push(ev),
+  };
+  const r = await bs.sweepBlankTabs({ now: T0, graceSec: 15, keepAtLeastOneTab: false, deps });
+  ok('a27-close-fail-stats-not-incremented', r.closed === 0 && r.errors === 1 && unreg.length === 0 && audits.length === 0, JSON.stringify({ r, unreg, audits }));
+}
 console.log(JSON.stringify({ pass, fail }));
 process.exit(fail ? 1 : 0);

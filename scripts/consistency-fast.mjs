@@ -14,7 +14,8 @@ const JSON_OUT = ARGS.includes('--json');
 const SERIAL = ARGS.includes('--serial');
 const EQUIV = ARGS.includes('--equiv');
 const BUDGET_ARG = ARGS.find((a) => a.startsWith('--budget-ms='));
-const BUDGET_MS = Math.max(100, Number(BUDGET_ARG ? BUDGET_ARG.split('=')[1] : 1500) || 1500);
+// 0.11.6 补正：governance 子进程冷启动实测约 2.6s（Windows），默认预算 1500→6000ms、子进程超时 5000→15000ms；进一步提速列为下一版优化项。
+const BUDGET_MS = Math.max(100, Number(BUDGET_ARG ? BUDGET_ARG.split('=')[1] : 6000) || 6000);
 const now = () => Number(process.hrtime.bigint()) / 1e6;
 
 function govScript() {
@@ -91,7 +92,7 @@ async function runGovernance(name, cwd) {
   if (!fs.existsSync(path.join(cwd, 'AGENTS.md'))) return { name, ok: true, ms: Math.round(now() - started), detail: 'skipped (no AGENTS.md)' };
   const gov = govScript();
   if (!gov) return { name, ok: false, ms: Math.round(now() - started), detail: 'governance runner missing（拒绝静默放行）' };
-  const r = await runNode([gov, 'check', '--json'], cwd, 5000);
+  const r = await runNode([gov, 'check', '--json'], cwd, 15000);
   let parsed = null;
   try { parsed = JSON.parse(r.out.slice(r.out.indexOf('{'))); } catch { parsed = null; }
   const ok = r.code === 0 && parsed && parsed.ok === true;

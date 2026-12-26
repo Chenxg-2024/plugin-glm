@@ -231,6 +231,15 @@ async function confirmPageEmptiedForDeleted(wsUrl) {
   }
   return isConfirmedPageEmptied(samples);
 }
+// B-01 补正（可测失败注入）：漂移判删除决策——仅三种 adoptBinding 且复核确认清空才判 conversation-deleted；否则回落普通 drift 恢复（不改绑）
+export async function decideDriftDeleteAfterRecheck(adoptBinding, confirmEmptiedFn) {
+  const binding = String(adoptBinding || '');
+  const set = new Set(['page-emptied-session-deleted', 'own-user-message-missing', 'page-lost-empty-cid']);
+  if (!set.has(binding)) return 'drift-recover';
+  let confirmed = false;
+  try { confirmed = typeof confirmEmptiedFn === 'function' ? !!(await confirmEmptiedFn()) : false; } catch { confirmed = false; }
+  return confirmed ? 'conversation-deleted' : 'drift-recover';
+}
 async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, timeoutSec, deadline, setPage, taskId = '', promptText = '', allowStoppedDebounce = false, allowCidAdopt = false, sendBinding = null, onAdoptCid = null }) {
   const end = Number(deadline) || (Date.now() + Math.max(30, Number(timeoutSec) || 600) * 1000);
   let current = page;
@@ -375,9 +384,8 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
           // 0.11.6 B-01：页面 URL 仍带 cid 但会话消息已清空/本任务消息缺失（会话被删，SPA 未跳转）→ 判 conversation-deleted → rebind
           // 但必须先经 A21 同口径有界复核（3 次×700ms 均同源且 0/0 消息）——瞬时空白/加载慢不判删除（走普通 drift 恢复）
           const wsNow = String((getPage() || {}).webSocketDebuggerUrl || '');
-          let emptiedConfirmed = false;
-          try { emptiedConfirmed = wsNow ? await confirmPageEmptiedForDeleted(wsNow) : false; } catch { emptiedConfirmed = false; }
-          if (emptiedConfirmed) {
+          const driftDecision = await decideDriftDeleteAfterRecheck(e.adoptBinding, async () => (wsNow ? confirmPageEmptiedForDeleted(wsNow) : false));
+          if (driftDecision === 'conversation-deleted') {
             const goneE = new Error('conversation-deleted：原会话已被删除或不存在（页面消息清空经 3×700ms 有界复核确认）');
             goneE.code = 'conversation-deleted'; goneE.errorCode = 'conversation-deleted';
             goneE.recoverable = false; goneE.recoveryAction = 'rebind';
@@ -4107,23 +4115,27 @@ export async function rebindBreakerSweep({ now = Date.now() } = {}) {
   return { ok: true, released: 0, probe: String(probe.taskId), remaining: blocked.length - 1 };
 }
 // T-10b：先收割——尝试重开旧会话；有完整答案→harvest；会话可打开无完整答案→soft；否则返回 ok:false（进入重建）
-async function defaultHarvestOldSession(aid, cid, task) {
+let harvestTestHooks = null;
+export function configureHarvestTest(hooks) { harvestTestHooks = hooks && typeof hooks === 'object' ? hooks : null; }
+export async function defaultHarvestOldSession(aid, cid, task) {
+  const H = harvestTestHooks || {};
   let pg = null;
   try {
     if (!cid) return { ok: false };
-    pg = await createManagedChatPage({ url: chatGeneralBase() + cid, agentId: aid, purpose: 'harvest', allowOverBudget: true });
-    const probe = await waitPageProbe(pg.webSocketDebuggerUrl, { timeoutSec: 8 }).catch(() => ({ ok: false }));
-    if (!probe || !probe.ok) { try { await closeManagedTabSafely(pg.id, 'harvest-not-ready'); } catch { /* ignore */ } return { ok: false }; }
+    pg = await (H.createPage || createManagedChatPage)({ url: chatGeneralBase() + cid, agentId: aid, purpose: 'harvest', allowOverBudget: true });
+    const probe = await (H.waitProbe || waitPageProbe)(pg.webSocketDebuggerUrl, { timeoutSec: 8 }).catch(() => ({ ok: false }));
+    if (!probe || !probe.ok) { try { await (H.closeTab || closeManagedTabSafely)(pg.id, 'harvest-not-ready'); } catch { /* ignore */ } return { ok: false }; }
     // 0.11.6：会话已被删时 SPA 仍停留在旧 cid URL 但消息为空——空页不算“会话可打开”，返回 ok:false 走重建（防软恢复死等）
     let counts = { u: 0, a: 0 };
-    try { const raw = await evaluate(pg.webSocketDebuggerUrl, "JSON.stringify({ u: document.querySelectorAll('.user-message-item').length, a: document.querySelectorAll('.assistant-message-item').length })", 8); counts = JSON.parse(raw || '{}') || counts; } catch { /* ignore */ }
-    if (Number(counts.u || 0) <= 0 && Number(counts.a || 0) <= 0) { try { await closeManagedTabSafely(pg.id, 'harvest-empty-deleted'); } catch { /* ignore */ } return { ok: false }; }
-    const st = await pageAnswerState(pg.webSocketDebuggerUrl).catch(() => null);
-    if (!st || !st.ok) { try { await closeManagedTabSafely(pg.id, 'harvest-probe-failed'); } catch { /* ignore */ } return { ok: false }; }
+    try { const raw = await (H.evaluate || evaluate)(pg.webSocketDebuggerUrl, "JSON.stringify({ u: document.querySelectorAll('.user-message-item').length, a: document.querySelectorAll('.assistant-message-item').length })", 8); counts = JSON.parse(raw || '{}') || counts; } catch { /* ignore */ }
+    if (Number(counts.u || 0) <= 0 && Number(counts.a || 0) <= 0) { try { await (H.closeTab || closeManagedTabSafely)(pg.id, 'harvest-empty-deleted'); } catch { /* ignore */ } return { ok: false }; }
+    let st = null;
+    try { st = await (H.pageAnswerState || pageAnswerState)(pg.webSocketDebuggerUrl); } catch { st = null; }
+    if (!st || !st.ok) { try { await (H.closeTab || closeManagedTabSafely)(pg.id, 'harvest-probe-failed'); } catch { /* ignore */ } return { ok: false }; }
     const ans = String(st.lastAnswer || st.answer || '').trim();
     if (ans && !/^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(ans)) return { ok: true, mode: 'harvest', answer: ans, pageId: pg.id, ws: pg.webSocketDebuggerUrl };
     return { ok: true, mode: 'soft', pageId: pg.id, ws: pg.webSocketDebuggerUrl };
-  } catch { if (pg && pg.id) { try { await closeManagedTabSafely(pg.id, 'harvest-error'); } catch { /* ignore */ } } return { ok: false }; }
+  } catch { if (pg && pg.id) { try { await (H.closeTab || closeManagedTabSafely)(pg.id, 'harvest-error'); } catch { /* ignore */ } } return { ok: false }; }
 }
 
 export async function writeBackAnchors(task, page) {

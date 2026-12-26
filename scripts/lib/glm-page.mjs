@@ -7,6 +7,7 @@ import { URL_PARSE_SOURCE, parseChatUrl } from './agent-sessions.mjs';
 import { hash as nodeHash } from 'node:crypto';
 import { runUploadPipeline, normalizeUploadFiles, sizeLabel } from './upload-pipeline.mjs';
 import { clampUploadTimeoutSec } from './scheduler-resilience.mjs';
+import { recordSelfAction } from './self-action-log.mjs';
 
 const DEEP_LABEL = '深度';
 
@@ -718,7 +719,11 @@ export async function deleteSessionByCid(wsUrl, cid) {
     await sleep(1200);
     return JSON.stringify({ ok: true, url: location.href });
   })()`;
-  return JSON.parse(await evaluate(wsUrl, expr, 45));
+  const out = JSON.parse(await evaluate(wsUrl, expr, 45));
+  if (out && out.ok) {
+    try { recordSelfAction({ action: 'delete', reason: 'delete-session', targetId: String(cid || '') }); } catch { /* ignore */ }
+  }
+  return out;
 }
 
 export async function ensureLoggedIn(wsUrl) {

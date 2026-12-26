@@ -4,7 +4,14 @@ A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on ch
 
 Current version: `0.11.6` · [中文](README.md)
 
-> 0.11.6: Install resilience (F1–F9: bundled ALM node candidate, delegation exit-code classification & preseed fallback, in-place upgrade with downgrade guard, default host opencode.json + skill write with PowerShell text-insert fallback, compliance self-check, `-Uninstall`) + rename refresh-verify (R1–R4); user-deleted session handling (`conversation-deleted`).
+> **0.11.6 (plain-language highlights)**: this plugin automates GLM web chat for you. This release fixes four "stuck / wait forever / blank tabs" problems:
+> - **Deleted session keeps running**: when a GLM session is deleted or its page is emptied, the plugin first confirms it with bounded sampling (3 × 700 ms, so a momentary blank page is not misread), then creates a new session and rebinds the same task (same task ID, attempt count unchanged, at most 2 rebuilds, then suspended).
+> - **"Stop answer" no longer loops**: a confirmed user stop is saved as suspended (recoverable within 24 hours) instead of auto-regenerating; agent `glm_cancel` is still a terminal cancel.
+> - **24-hour result cache**: the same request returns the cached result without rerunning; written on completion, expired automatically, corrupted files rebuilt.
+> - **Blank tabs are swept**: on startup, task completion (0 s), every 15 s, and never creating them at the source; cleans `chrome://newtab` and empty chatglm pages (always keeps at least one page, protects busy/login/has-message pages).
+> - Also includes 0.11.5 installer F1–F9 (bundled ALM node candidate, upgrade keeps old config, `-Uninstall`, host config written by default) and rename refresh-verify R1–R4; rename modal cleanup is more reliable (3.6 s window, only plugin-owned overlays, never user modals).
+> - Compared with 0.11.5: deleted sessions no longer fail, user stops no longer trigger endless regeneration, cache lasts 24 hours instead of 15 minutes, and blank tabs are cleaned automatically.
+> - Known limits: a rename modal appearing later than 3.6 s is treated as a user modal and not auto-cleaned (next version); a few blank spare pages may remain briefly within the 15 s grace period (by design). See `RELEASE-NOTES.en.md`.
 >
 > 0.11.4: Scheduler drift/browser-state/upload-deadline/delivery-loop hardening; task-page activation off by default (data visibility via activeTaskPages/glm_status); uploadTimeoutSec default 600s; stale-task TTL cleanup; pageDrift/Chrome flapping/idempotent delivery.
 

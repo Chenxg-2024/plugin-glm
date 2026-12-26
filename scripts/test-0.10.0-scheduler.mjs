@@ -679,7 +679,8 @@ try {
     });
     const colTask = await createTask({ taskId: 'col-stopped', agentId: 'agent-col', kind: 'ask', prompt: 'q-col', status: 'running', phase: 'recover-wait', conversationId: 'cid-col-1', cid: 'cid-col-1', userMsgBaseline: 1, assistantMsgBaseline: 1, latestBaseline: { userMsgBaseline: 1, assistantMsgBaseline: 1 }, errorCode: 'answer-stopped-real' });
     const colStarted = startRecoverCollector(colTask, { force: true });
-    const colFinished = await waitUntil(() => { const t = getTask('col-stopped'); return t && (t.status === 'done' || t.status === 'blocked' || t.status === 'suspended'); }, 6000);
+    // 0.11.6 补正：稳定等待 collector 真正退出（状态落盘与 collecting/gate 清理存在微任务间隔，并行负载下轮询可能落在中间态）
+    const colFinished = await waitUntil(() => { const t = getTask('col-stopped'); return t && (t.status === 'done' || t.status === 'blocked' || t.status === 'suspended') && recoveryCollectingSnapshot().length === 0 && taskGateStats().active === gateBase; }, 6000);
     const colOut = getTask('col-stopped');
     ok('collector-stopped-suspends-no-regen', colStarted && colFinished && colOut.status === 'suspended' && colOut.phase === 'suspended' && colOut.suspendReason === 'user-cancel' && colOut.deliveryState !== 'expired' && Number(colOut.regenCount || 0) === 0 && colRegens === 0 && colSeen.length >= 1 && colSeen.every((s) => s.debounce === true && s.sec <= 120 && s.cid === 'cid-col-1') && colSeen[0].beforeAnswers === 1 && recoveryCollectingSnapshot().length === 0 && taskGateStats().active === gateBase, JSON.stringify({ colOut: { s: colOut.status, ph: colOut.phase, sr: colOut.suspendReason, rc: colOut.regenCount }, colRegens, colWaits, colSeen, gate: taskGateStats(), collecting: recoveryCollectingSnapshot() }));
 
@@ -692,7 +693,7 @@ try {
     });
     const limTask = await createTask({ taskId: 'col-limit', agentId: 'agent-col2', kind: 'ask', prompt: 'q-lim', status: 'running', phase: 'recover-wait', conversationId: 'cid-col-2', cid: 'cid-col-2', userMsgBaseline: 1, assistantMsgBaseline: 1, latestBaseline: { userMsgBaseline: 1, assistantMsgBaseline: 1 } });
     startRecoverCollector(limTask, { force: true });
-    const limFinished = await waitUntil(() => { const t = getTask('col-limit'); return t && (t.status === 'blocked' || t.status === 'suspended'); }, 6000);
+    const limFinished = await waitUntil(() => { const t = getTask('col-limit'); return t && (t.status === 'blocked' || t.status === 'suspended') && recoveryCollectingSnapshot().length === 0; }, 6000);
     const limOut = getTask('col-limit');
     const limProbe = await probeBlockedTasksForScheduler(limOut, { force: true });
     ok('collector-stopped-suspends-at-limit', limFinished && limOut.status === 'suspended' && limOut.phase === 'suspended' && limOut.suspendReason === 'user-cancel' && recoveryCollectingSnapshot().length === 0 && limProbe.action === 'none', JSON.stringify({ limOut: { s: limOut.status, ph: limOut.phase, sr: limOut.suspendReason }, limRegens, limWaits, limProbe }));

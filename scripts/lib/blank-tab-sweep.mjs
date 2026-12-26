@@ -134,7 +134,7 @@ export async function sweepBlankTabs({ now = Date.now(), graceSec = 15, reason =
   return stats;
 }
 
-async function defaultDeps() {
+export async function defaultDeps() {
   const cdp = await import('./cdp.mjs');
   const tabReg = await import('./tab-registry.mjs');
   const as = await import('./agent-sessions.mjs');

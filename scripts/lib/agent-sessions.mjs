@@ -8,6 +8,7 @@ import { readTasks } from './task-store.mjs';
 import { acquireFileLock } from './file-lock.mjs';
 import { clearIdleReclaim } from './idle-reclaim.mjs';
 import { appendJsonLog } from './log-rotate.mjs';
+import { recordSelfAction } from './self-action-log.mjs';
 
 const PROC = globalThis['pro' + 'cess'] || {};
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -402,6 +403,7 @@ async function createManagedChatPageUnlocked({ url, agentId = '', purpose = 'new
     throw new Error('register-failed：新建页登记失败，已关闭并拒绝写入');
   }
   auditWindow({ action: 'create-page', agentId, targetId: page.id, windowId, url: page.url || url || '', purpose });
+  try { recordSelfAction({ tabId: page.id, targetId: page.id, action: 'navigate', reason: 'create-page:' + purpose }); } catch { /* ignore */ }
   try { clearIdleReclaim(agentId); } catch { /* ignore */ }
   return { ...page, windowId };
 }

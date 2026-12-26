@@ -8,6 +8,8 @@
     "MANIFEST.sha256",
     "README.en.md",
     "README.md",
+    "RELEASE-NOTES.en.md",
+    "RELEASE-NOTES.md",
     "config.example.json",
     "docs/USAGE.en.md",
     "docs/USAGE.md",
@@ -145,7 +147,6 @@
     "scripts/test-0.8.9-adopt.mjs",
     "scripts/test-0.8.9-core.mjs",
     "scripts/test-0.8.9-dedup.mjs",
-    "scripts/test-0.9.0-collab.mjs",
-    "scripts/tmp-cdp-list.mjs"
+    "scripts/test-0.9.0-collab.mjs"
   ]
 }

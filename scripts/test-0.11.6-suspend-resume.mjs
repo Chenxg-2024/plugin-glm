@@ -81,6 +81,14 @@ try {
   // B-01（T-13）：漂移判删除前必须经 A21 同口径有界复核
   const srcB01 = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'server-tools.mjs'), 'utf8');
   ok('a21-drift-delete-bounded-recheck', /confirmPageEmptiedForDeleted\(wsNow\)/.test(srcB01) && /isConfirmedPageEmptied/.test(srcB01) && st.isConfirmedPageEmptied([{ sameHost: true, users: 0, answers: 0 }, { sameHost: true, users: 0, answers: 0 }, { sameHost: true, users: 0, answers: 0 }]) === true && st.isConfirmedPageEmptied([{ sameHost: true, users: 0, answers: 0 }, { sameHost: true, users: 1, answers: 0 }, { sameHost: true, users: 0, answers: 0 }]) === false && st.isConfirmedPageEmptied([{ sameHost: false, users: 0, answers: 0 }, { sameHost: true, users: 0, answers: 0 }, { sameHost: true, users: 0, answers: 0 }]) === false, 'drift-delete bounded recheck missing');
+  // B-01 失败注入：曾看到自己的消息 → 页面瞬时清空（会话仍存活，复核未确认）→ 不判删除/不 rebind，回落普通 drift 恢复
+  const ddUnconf = await st.decideDriftDeleteAfterRecheck('page-emptied-session-deleted', async () => false);
+  const ddConf = await st.decideDriftDeleteAfterRecheck('page-emptied-session-deleted', async () => true);
+  const ddPageGone = await st.decideDriftDeleteAfterRecheck('page-lost-empty-cid', async () => false);
+  const ddOther = await st.decideDriftDeleteAfterRecheck('some-other-binding', async () => true);
+  const ddThrow = await st.decideDriftDeleteAfterRecheck('own-user-message-missing', async () => { throw new Error('probe-fail'); });
+  const ddSrcOk = /decideDriftDeleteAfterRecheck\(e\.adoptBinding/.test(srcB01) && /conversation-deleted-unconfirmed/.test(srcB01);
+  ok('a21-drift-delete-failure-injection-no-rebind', ddUnconf === 'drift-recover' && ddConf === 'conversation-deleted' && ddPageGone === 'drift-recover' && ddOther === 'drift-recover' && ddThrow === 'drift-recover' && ddSrcOk, JSON.stringify({ ddUnconf, ddConf, ddPageGone, ddOther, ddThrow, ddSrcOk }));
   // 6) 缓存优先 + supersede 挂起（源码顺序 + 行为：findResultByRequestHash + supersede 逻辑标记）
   const src = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'server-tools.mjs'), 'utf8');
   ok('a25-cache-before-suspended-order', src.indexOf('findResultByRequestHash(requestHash') > 0 && src.indexOf('findResultByRequestHash(requestHash') < src.indexOf('pickSuspendedForRequest(readTasks().tasks'), 'cache lookup must precede suspended association');
@@ -98,6 +106,26 @@ try {
   const dlSelf = st.resolveStopDecision({ taskId: 'ts', targetId: 'tab-self', retryAttempts: 0 }, { now: salNow });
   const dlUser = st.resolveStopDecision({ taskId: 'tu', targetId: 'tab-other', retryAttempts: 0 }, { now: salNow });
   ok('a24-self-action-log-5min-and-resolve', hitNow === true && hitLater === false && dlSelf.action === 'recover' && dlSelf.selfHit === true && dlUser.action === 'suspend' && dlUser.suspendReason === 'user-cancel' && dlUser.selfHit === false, JSON.stringify({ hitNow, hitLater, dlSelf, dlUser }));
+  // 0.11.6 补正：selfActionLog 并发写 + 环形上限 200 + 导航/删除动作接线
+  sal.configureSelfActionLog({ file: relSal, now: () => salNow });
+  sal.resetSelfActionLog();
+  for (let k = 0; k < 25; k++) sal.recordSelfAction({ tabId: 'tab-c-' + (k % 3), action: k % 2 ? 'navigate' : 'delete', reason: 'concurrent-' + k });
+  const conc = sal.readSelfActions(salNow);
+  ok('a24-self-action-log-concurrent-25', conc.length === 25 && conc.every((x) => x && x.source === 'plugin') && sal.SELF_ACTION_MAX === 200, JSON.stringify({ len: conc.length }));
+  sal.resetSelfActionLog();
+  for (let k = 0; k < 205; k++) sal.recordSelfAction({ tabId: 'tab-ring', action: 'navigate', reason: 'ring-' + k });
+  const ring = sal.readSelfActions(salNow);
+  ok('a24-self-action-log-ring-200', ring.length === 200 && ring[0].reason === 'ring-5' && ring[199].reason === 'ring-204', JSON.stringify({ len: ring.length, first: ring[0] && ring[0].reason, last: ring[199] && ring[199].reason }));
+  const gpSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'glm-page.mjs'), 'utf8');
+  const asSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'agent-sessions.mjs'), 'utf8');
+  ok('a24-self-action-nav-delete-wired', /recordSelfAction\(\{ action: 'delete'/.test(gpSrc) && /recordSelfAction\(\{ tabId: page\.id, targetId: page\.id, action: 'navigate'/.test(asSrc), 'navigate/delete self action not wired');
+  // 0.11.6 补正：resolveStopDecision 在 targetId 为空时不得广匹配任意近期自身动作（仅 targetId 非空才查）
+  sal.resetSelfActionLog();
+  sal.recordSelfAction({ tabId: 'tab-other-only', action: 'close', reason: 'guard-test' });
+  const emptyTgt = st.resolveStopDecision({ taskId: 't-empty-tgt', targetId: '', retryAttempts: 0 }, { now: salNow });
+  const hitOther = st.resolveStopDecision({ taskId: 't-hit', targetId: 'tab-other-only', retryAttempts: 0 }, { now: salNow });
+  ok('a24-resolve-stop-empty-target-no-broad-match', emptyTgt.selfHit === false && emptyTgt.action === 'suspend' && hitOther.selfHit === true && hitOther.action === 'recover', JSON.stringify({ emptyTgt, hitOther }));
+  sal.resetSelfActionLog();
   // B-01 行为：同 chainId 已有 done winner 时 completeTaskWithChainGuard 拒绝完成并记审计 duplicate_completion
   await store.createTask({ taskId: 't-a24-chain-w', agentId: 'a1', kind: 'ask', prompt: 'w', status: 'running', phase: 'waiting_answer', chainId: 'chain-z', conversationId: 'c-w' });
   await store.completeTask('t-a24-chain-w', { result: 'WIN-ANS' });
@@ -109,8 +137,8 @@ try {
   // 8) collector 恢复后重生成分支存在
   ok('a24-collector-resume-regen-branch', /resumedFromSuspend === true && prevRegen0 < maxRegen/.test(src) && /updateTask\(tid, \{ resumedFromSuspend: false \}\)/.test(src));
 } finally {
-  for (const r of [relTasks, relAgents, relCache, relSal]) { try { fs.rmSync(path.join(ROOT, r), { force: true }); } catch { /* ignore */ } }
-  try { fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a24.log'), { force: true }); } catch { /* ignore */ }
+  for (const r of [relTasks, relAgents, relCache, relSal]) { try { fs.rmSync(path.join(ROOT, r), { force: true }); fs.rmSync(path.join(ROOT, r + '.bak'), { force: true }); } catch { /* ignore */ } }
+  try { fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a24.log'), { force: true }); fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a24.log.bak'), { force: true }); } catch { /* ignore */ }
   try { sal.resetSelfActionLog(); } catch { /* ignore */ }
 }
 console.log(JSON.stringify({ pass, fail }));

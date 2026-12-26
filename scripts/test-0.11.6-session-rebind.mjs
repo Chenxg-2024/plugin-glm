@@ -148,10 +148,35 @@ try {
       && st.decideStopSource({ hasStopMarker: false, retryCount: 0, retryMax: 1 }).action === 'retry'
       && st.decideStopSource({ hasStopMarker: false, retryCount: 1, retryMax: 1 }).action === 'suspend' && st.decideStopSource({ hasStopMarker: false, retryCount: 1, retryMax: 1 }).suspendReason === 'unknown-cancel');
   }
+  // 0.11.6 补正：defaultHarvestOldSession 三分支（空页→ok:false 走重建；完整答案→harvest；思考中→soft；探测失败→ok:false）
+  {
+    const closes = [];
+    let hvMode = 'empty';
+    const mkHooks = (probeOk = true) => ({
+      createPage: async () => ({ id: 'pg-hv', webSocketDebuggerUrl: 'ws://hv' }),
+      waitProbe: async () => ({ ok: probeOk }),
+      evaluate: async () => (hvMode === 'empty' ? '{"u":0,"a":0}' : '{"u":1,"a":1}'),
+      pageAnswerState: async () => (hvMode === 'harvest' ? { ok: true, lastAnswer: 'COMPLETE-ANSWER' } : { ok: true, lastAnswer: '正在思考' }),
+      closeTab: async (id, reason) => { closes.push(id + ':' + reason); },
+    });
+    st.configureHarvestTest(mkHooks(true));
+    const hEmpty = await st.defaultHarvestOldSession('ag-h', 'cid-h', {});
+    hvMode = 'harvest';
+    const hHarvest = await st.defaultHarvestOldSession('ag-h', 'cid-h', {});
+    hvMode = 'soft';
+    const hSoft = await st.defaultHarvestOldSession('ag-h', 'cid-h', {});
+    st.configureHarvestTest(mkHooks(false));
+    const hProbeFail = await st.defaultHarvestOldSession('ag-h', 'cid-h', {});
+    st.configureHarvestTest(null);
+    ok('a23-harvest-empty-page-falls-to-rebuild', hEmpty && hEmpty.ok === false && closes.includes('pg-hv:harvest-empty-deleted'), JSON.stringify({ hEmpty, closes }));
+    ok('a23-harvest-complete-answer', hHarvest && hHarvest.ok === true && hHarvest.mode === 'harvest' && hHarvest.answer === 'COMPLETE-ANSWER', JSON.stringify(hHarvest));
+    ok('a23-harvest-thinking-soft-recover', hSoft && hSoft.ok === true && hSoft.mode === 'soft', JSON.stringify(hSoft));
+    ok('a23-harvest-probe-fail-skip', hProbeFail && hProbeFail.ok === false && closes.includes('pg-hv:harvest-not-ready'), JSON.stringify({ hProbeFail, closes }));
+  }
 } finally {
-  try { st.configureRebindTest(null); st.resetRebindBreaker(); } catch { /* ignore */ }
-  for (const r of [relTasks, relAgents, relCache]) { try { fs.rmSync(path.join(ROOT, r), { force: true }); } catch { /* ignore */ } }
-  try { fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a23.log'), { force: true }); } catch { /* ignore */ }
+  try { st.configureRebindTest(null); st.configureHarvestTest(null); st.resetRebindBreaker(); } catch { /* ignore */ }
+  for (const r of [relTasks, relAgents, relCache]) { try { fs.rmSync(path.join(ROOT, r), { force: true }); fs.rmSync(path.join(ROOT, r + '.bak'), { force: true }); } catch { /* ignore */ } }
+  try { fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a23.log'), { force: true }); fs.rmSync(path.join(ROOT, 'output', 'tmp', 'test-a23.log.bak'), { force: true }); } catch { /* ignore */ }
 }
 console.log(JSON.stringify({ pass, fail }));
 process.exit(fail ? 1 : 0);

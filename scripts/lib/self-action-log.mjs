@@ -6,6 +6,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 let FILE = path.join(ROOT, 'output', 'self-action-log.json');
 let NOW_FN = () => Date.now();
 export const SELF_ACTION_TTL_MS = 5 * 60 * 1000;
+export const SELF_ACTION_MAX = 200;
 export function configureSelfActionLog({ file = '', now = null } = {}) {
   if (file) FILE = path.resolve(ROOT, file);
   if (typeof now === 'function') NOW_FN = now;
@@ -27,7 +28,7 @@ export function recordSelfAction({ tabId = '', targetId = '', action = '', reaso
   try {
     fs.mkdirSync(path.dirname(FILE), { recursive: true });
     const tmp = FILE + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(list.slice(-200), null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(list.slice(-SELF_ACTION_MAX), null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, FILE);
   } catch { /* ignore */ }
   return true;
