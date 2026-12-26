@@ -56,17 +56,20 @@ import {
   listSidebarSessions,
   bindSidebarSession,
   renameSession,
+  verifyRenameAfterRefresh,
+  readRenameTitleByCid,
   buildDoneTitle,
   parseSessionTitle,
   DETECT_GENERATING_JS,
   ANSWER_EXTRACT_SOURCE,
 } from './glm-page.mjs';
 import { markInFlight, unmarkInFlight, markRenamePending, unmarkRenamePending, tabsHealth, touchTab } from './tab-registry.mjs';
-import { createTask, createTaskDedup, updateTask, completeTask, finalizeTask, markDelivered, migrateLegacyDeliveryFields, mutateTasks, requestDone, claimDoneApply, renewDoneClaim, clearDoneClaim, markDoneApplied, markDoneWarning, touchTask, getTask, readTasks, findTaskByPrompt, latestTaskForAgent, recentTaskResults, normalizeTaskStatus, displayTaskState, taskAgeSec, heartbeatAgeSec, claimTask, renewTaskLease, markTaskRetry, markTaskBlocked, cancelTask, newTaskId, validateStatePhase, TERMINAL_STATES, transitionTask, runLegacyBlockedMigration, rearmTaskRecovery, expireStaleTasks as expireStaleTasksStore } from './task-store.mjs';
+import { createTask, createTaskDedup, updateTask, completeTask, finalizeTask, markDelivered, migrateLegacyDeliveryFields, mutateTasks, requestDone, claimDoneApply, renewDoneClaim, clearDoneClaim, markDoneApplied, markDoneWarning, touchTask, getTask, readTasks, findTaskByPrompt, latestTaskForAgent, recentTaskResults, normalizeTaskStatus, displayTaskState, taskAgeSec, heartbeatAgeSec, claimTask, renewTaskLease, markTaskRetry, markTaskBlocked, cancelTask, newTaskId, validateStatePhase, TERMINAL_STATES, transitionTask, runLegacyBlockedMigration, rearmTaskRecovery, expireStaleTasks as expireStaleTasksStore, suspendTask, resumeTask } from './task-store.mjs';
 import { computeRequestHash, fileContentDigest, candidateSummary, findSimilarCandidates, dedupAgentScope, normalizeRootDir } from './request-dedup.mjs';
 import { scanFilesForRectification, scanFilesForRectificationAsync, genericUploadRectification, genericWafRectification, rectificationScanRules, rectificationFromScannedFiles } from './rectification-kb.mjs';
 import { preflightDigestScan as rustPreflightDigestScan } from './scheduler-core.mjs';
-import { listResults as listCachedResults, cacheInfo, getResult as getCachedTaskResult, putResult as putCachedTaskResult, markDelivered as markCachedDelivered } from './task-result-cache.mjs';
+import { listResults as listCachedResults, cacheInfo, getResult as getCachedTaskResult, putResult as putCachedTaskResult, markDelivered as markCachedDelivered, findResultByRequestHash, cleanupExpired as cleanupExpiredResults } from './task-result-cache.mjs';
+import { recordSelfAction, hasRecentSelfAction, configureSelfActionLog, resetSelfActionLog } from './self-action-log.mjs';
 import { noPageStatusFields, readAgentReclaimAt } from './status-semantics.mjs';
 import { waitWithPageRecovery } from './wait-recovery.mjs';
 import { writeDiagnostic, sanitizePage, textFingerprint } from './task-diagnostics.mjs';
@@ -81,6 +84,7 @@ const CONFIG_FILE = path.join(ROOT, 'config.json');
 async function closeManagedTabSafely(targetId, reason) {
   const id = String(targetId || '');
   if (!id) return false;
+  try { recordSelfAction({ tabId: id, targetId: id, action: 'close', reason }); } catch { /* ignore */ }
   try {
     const ok = await closeManagedTab(id);
     if (!ok) auditLog({ action: 'close-page-miss', reason, targetId: id });
@@ -92,6 +96,18 @@ async function closeManagedTabSafely(targetId, reason) {
   }
 }
 
+// T-10b：任务事件（done/suspend）同步释放页占用并关空白页（0s，无定时器；只关空白页，非空白保留）
+async function releasePagesAfterTaskEvent(agentId, reason = 'event') {
+  try {
+    const bs = await import('./blank-tab-sweep.mjs');
+    await bs.sweepBlankTabs({ graceSec: 0, reason: 'event', keepAtLeastOneTab: true, releaseAgentId: String(agentId || '') });
+  } catch { /* ignore */ }
+}
+async function suspendTaskEv(taskId, opts = {}) {
+  const r = await (suspendTask)(taskId, opts);
+  try { const t = getTask(taskId); if (t && normalizeTaskStatus(t.status) === 'suspended') await releasePagesAfterTaskEvent(t.agentId, 'suspend'); } catch { /* ignore */ }
+  return r;
+}
 async function activatePageBestEffort(page) {
   if (!page || !page.id) return false;
   try {
@@ -197,6 +213,24 @@ async function getProbePage() {
   return { ...page, probeNew: true };
 }
 
+// B-01（T-13）：漂移判删除前的有界复核（A21 同口径：3 次×700ms 采样，均同源且消息数 0/0 才确认页面清空=会话已删）
+export function isConfirmedPageEmptied(samples) {
+  const a = Array.isArray(samples) ? samples : [];
+  if (a.length < 3) return false;
+  return a.every((s) => s && s.sameHost === true && Number(s.users || 0) === 0 && Number(s.answers || 0) === 0);
+}
+async function confirmPageEmptiedForDeleted(wsUrl) {
+  const samples = [];
+  for (let k = 0; k < 3; k++) {
+    await new Promise((r) => setTimeout(r, 700));
+    try {
+      const raw = await evaluate(wsUrl, "JSON.stringify({ host: location.hostname, u: document.querySelectorAll('.user-message-item').length, a: document.querySelectorAll('.assistant-message-item').length })", 5);
+      const st = JSON.parse(raw || '{}');
+      samples.push({ sameHost: /chatglm\.cn$/i.test(String(st.host || '')), users: Number(st.u || 0), answers: Number(st.a || 0) });
+    } catch { samples.push({ sameHost: false, users: 0, answers: 0 }); }
+  }
+  return isConfirmedPageEmptied(samples);
+}
 async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, timeoutSec, deadline, setPage, taskId = '', promptText = '', allowStoppedDebounce = false, allowCidAdopt = false, sendBinding = null, onAdoptCid = null }) {
   const end = Number(deadline) || (Date.now() + Math.max(30, Number(timeoutSec) || 600) * 1000);
   let current = page;
@@ -314,48 +348,18 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
         const err = e instanceof Error ? e : new Error(msg);
         err.code = 'login-required'; err.page = e && e.page; throw err;
       }
-      if (code === 'answer-stopped-limit' || /answer-stopped-limit/.test(msg)) throw e;
-      // 已停止的回复：answer-stopped-real，或 reply-timeout 时页面 phase==='stopped'（重开页面后启动的等待无生成证据，
-      // 由 stoppedDebounce 去抖确证或超时 phase 兜底）；统一在重生成上限内重新生成，超限抛 answer-stopped-limit。
+      if (code === 'answer-stopped-limit' || /answer-stopped-limit/.test(msg)) {
+        const errL = e instanceof Error ? e : new Error(msg);
+        errL.code = 'user-stopped'; errL.errorCode = 'user-stopped'; errL.phase = 'stopped'; errL.recoverable = false; errL.page = e && e.page;
+        throw errL;
+      }
+      // 0.11.6：用户停止/取消回答（去抖确证）→ 不自动重生成，直接抛 user-stopped 交 classifyTaskFailure → resolveStopDecision → suspendTaskEv（挂起，可恢复后重生成）
       const stoppedTimeout = code === 'reply-timeout' && (e && (e.phase === 'stopped' || (e.page && e.page.stopped)));
       if (code === 'answer-stopped-real' || /回复已停止|answer-stopped/.test(msg) || stoppedTimeout) {
-        const limit = maxStoppedRegen();
-        const curTask = taskId ? (getTask(taskId) || {}) : null;
-        const curCount = taskId ? Math.max(0, Number((curTask && curTask.regenCount) ?? regenAttempts)) : regenAttempts;
-        if (curCount >= limit) {
-          const err = new Error('answer-stopped-limit：回复已停止并达到重新生成上限（' + curCount + '/' + limit + '），不再自动重新生成');
-          err.code = 'answer-stopped-limit';
-          err.errorCode = 'answer-stopped';
-          err.phase = 'stopped';
-          err.page = e && e.page;
-          err.recoverable = false;
-          throw err;
-        }
-        const nextRegen = curCount + 1;
-        regenAttempts = nextRegen;
-        if (taskId) {
-          try { await updateTask(taskId, { regenCount: nextRegen, lastRecoveryAction: 'regenerate' }, { recovery: true }); } catch { /* ignore */ }
-        }
-        const pageNow = getPage();
-        await writeTaskDiagnostic({ taskId, agentId, phase: 'answer_stopped' }, 'reply-stopped-detected', {
-          errorCode: 'answer-stopped-real', decision: 'confirmed-stopped', recoveryAction: 'regenerate', page: (e && e.page) || {}, detail: 'regenAttempt=' + nextRegen,
-        }).catch(() => '');
-        let regen = { ok: false };
-        try {
-          regen = await regenerateLastAnswer(pageNow.webSocketDebuggerUrl, { beforeAnswers: Number((started && started.beforeAnswers) ?? 0) || 0 }, expectedCid);
-        } catch { /* ignore */ }
-        if (!regen || !regen.ok) {
-          // 按钮不可用：重开同一 cid 页面后再等待（不重发原文）。
-          try { await recoverPage(nextRegen, e); } catch { /* ignore */ }
-        } else {
-          auditLog({ action: 'answer-regenerate-clicked', agentId, taskId, regenAttempt: nextRegen, targetIndex: regen.targetIndex });
-        }
-        if (Date.now() < end) {
-          if (nextRegen > 1) await sleep(Math.min(8000, 1000 * Math.pow(2, Math.min(3, nextRegen - 1))));
-          continue;
-        }
-        const err = e instanceof Error ? e : new Error(msg);
-        err.code = 'answer-stopped-real'; err.phase = 'answer_stopped'; err.regenCount = nextRegen; throw err;
+        const errS = new Error('user-stopped：回复已停止（用户停止/取消回答）');
+        errS.code = 'user-stopped'; errS.errorCode = 'user-stopped'; errS.phase = 'stopped'; errS.page = e && e.page; errS.recoverable = false;
+        auditLog({ action: 'answer-stopped-suspend-intent', agentId, taskId, error: msg.slice(0, 120) });
+        throw errS;
       }
       if (code === 'reply-timeout' || /等待回复超时/.test(msg)) {
         recoverRounds++;
@@ -367,6 +371,22 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
         throw e;
       }
       if (code === 'conversation-drift-during-wait' || /页面会话已漂移/.test(msg)) {
+        if (e && (e.adoptBinding === 'page-emptied-session-deleted' || e.adoptBinding === 'own-user-message-missing' || e.adoptBinding === 'page-lost-empty-cid')) {
+          // 0.11.6 B-01：页面 URL 仍带 cid 但会话消息已清空/本任务消息缺失（会话被删，SPA 未跳转）→ 判 conversation-deleted → rebind
+          // 但必须先经 A21 同口径有界复核（3 次×700ms 均同源且 0/0 消息）——瞬时空白/加载慢不判删除（走普通 drift 恢复）
+          const wsNow = String((getPage() || {}).webSocketDebuggerUrl || '');
+          let emptiedConfirmed = false;
+          try { emptiedConfirmed = wsNow ? await confirmPageEmptiedForDeleted(wsNow) : false; } catch { emptiedConfirmed = false; }
+          if (emptiedConfirmed) {
+            const goneE = new Error('conversation-deleted：原会话已被删除或不存在（页面消息清空经 3×700ms 有界复核确认）');
+            goneE.code = 'conversation-deleted'; goneE.errorCode = 'conversation-deleted';
+            goneE.recoverable = false; goneE.recoveryAction = 'rebind';
+            goneE.nextAction = '原会话已删除；自动新建会话并改绑继续（同一任务）';
+            auditLog({ action: 'conversation-deleted-detected', taskId, agentId, cid: String(expectedCid || '').slice(0, 16), via: e.adoptBinding, stage: 'wait', recheck: '3x700ms-confirmed' });
+            throw goneE;
+          }
+          auditLog({ action: 'conversation-deleted-unconfirmed', taskId, agentId, via: e.adoptBinding, note: 'bounded-recheck-not-emptied -> fallback drift recovery' });
+        }
         recoverRounds++;
         const curT = taskId ? (getTask(taskId) || {}) : {};
         const pNow = getPage() || {};
@@ -385,6 +405,14 @@ async function waitForReplyWithRecovery({ agentId, page, started, expectedCid, t
         if (recoverRounds <= limit && Date.now() < end) {
           try { await recoverPage(recoverRounds, e); await sleep(800); continue; }
           catch (re) { recoverErr = re; }
+        }
+        if (recoverErr && recoverErr.code === 'conversation-deleted') {
+          // 0.11.6：原会话已被用户删除 → 交 rebind 处理（自动新建会话改绑继续，同一 taskId）
+          recoverErr.errorCode = 'conversation-deleted';
+          recoverErr.recoverable = false;
+          recoverErr.recoveryAction = 'rebind';
+          recoverErr.nextAction = '原会话已删除；自动新建会话并改绑继续（同一任务）';
+          throw recoverErr;
         }
         const causeKind = classifyDriftFailure(String((recoverErr && recoverErr.message) || msg));
         const decision = decideDriftRecovery({ attempt: recoverRounds, limit, causeKind, recoverSucceeded: false, nowMs: Date.now(), endMs: end });
@@ -905,6 +933,191 @@ async function readVisibleSidebarTitles(wsUrl) {
   } catch { return []; }
 }
 
+// ================= R3：pending-verification 记录 + renameWithRefreshVerify 助手 =================
+// 每记录一文件（id=sanitize(cid+kind+newTitle)+hash 短码），原子写；落盘文件为唯一事实来源；消费按 id 删除。
+let PENDING_VERIFY_DIR = path.join(ROOT, 'output', 'pending-verification');
+export function configurePendingVerificationStorage(opts = {}) {
+  if (opts && opts.dir) PENDING_VERIFY_DIR = String(opts.dir);
+  return PENDING_VERIFY_DIR;
+}
+export function pendingVerificationDir() { return PENDING_VERIFY_DIR; }
+const PENDING_VERIFY_TTL_MS = 15 * 60 * 1000;
+const UNVERIFIED_COUNTS = new Map(); // per session unverified 计数（达 N=2 停手留痕；成功改名/会话重开复位）
+const UNVERIFIED_MAX = 2;
+function pvSanitize(s) { return String(s == null ? '' : s).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48); }
+function pvHashShort(s) { let h = 2166136261; const t = String(s || ''); for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h.toString(16).padStart(8, '0').slice(0, 8); }
+export function pendingVerificationId(rec) {
+  const cid = pvSanitize(rec.cid || '');
+  const kind = pvSanitize(rec.kind || 'verify');
+  const title = pvSanitize(rec.newTitle || '');
+  const sig = pvHashShort(String(rec.cid || '') + '|' + String(rec.kind || '') + '|' + String(rec.newTitle || ''));
+  return (cid + '-' + kind + '-' + title).slice(0, 72) + '-' + sig;
+}
+export function writePendingVerification(rec = {}) {
+  try {
+    const now = Date.now();
+    const full = {
+      kind: String(rec.kind || 'verify'), cid: String(rec.cid || ''), newTitle: String(rec.newTitle || ''),
+      beforeTitle: String(rec.beforeTitle || ''), createdAt: String(rec.createdAt || new Date(now).toISOString()),
+      ttlMs: Number(rec.ttlMs) || PENDING_VERIFY_TTL_MS, agentId: String(rec.agentId || ''), pageId: String(rec.pageId || ''),
+    };
+    full.id = pendingVerificationId(full);
+    fs.mkdirSync(PENDING_VERIFY_DIR, { recursive: true });
+    const fp = path.join(PENDING_VERIFY_DIR, full.id + '.json');
+    const tmp = fp + '.tmp-' + process.pid + '-' + now;
+    fs.writeFileSync(tmp, JSON.stringify(full, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, fp);
+    return { ok: true, id: full.id };
+  } catch (e) {
+    try { auditLog({ action: 'pending-verification-write-failed', error: String((e && e.message) || e).slice(0, 160) }); } catch { /* ignore */ }
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+export function readPendingVerifications(nowMs = Date.now()) {
+  const out = [];
+  try {
+    if (!fs.existsSync(PENDING_VERIFY_DIR)) return out;
+    for (const name of fs.readdirSync(PENDING_VERIFY_DIR)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(PENDING_VERIFY_DIR, name), 'utf8').replace(/^\uFEFF/, ''));
+        if (!j || !j.id) continue;
+        const at = Date.parse(j.createdAt || '') || 0;
+        const ttl = Math.max(1000, Number(j.ttlMs) || PENDING_VERIFY_TTL_MS);
+        out.push({ ...j, expired: (nowMs - at) > ttl });
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+export function deletePendingVerification(id) {
+  try { fs.unlinkSync(path.join(PENDING_VERIFY_DIR, String(id || '') + '.json')); return true; } catch { return false; }
+}
+function unverifiedKey(cid) { return String(cid || ''); }
+export function isUnverifiedBackoff(cid) { return (UNVERIFIED_COUNTS.get(unverifiedKey(cid)) || 0) >= UNVERIFIED_MAX; }
+function noteUnverified(cid) {
+  const k = unverifiedKey(cid);
+  const n = Math.min(UNVERIFIED_MAX + 1, (UNVERIFIED_COUNTS.get(k) || 0) + 1);
+  UNVERIFIED_COUNTS.set(k, n);
+  return n;
+}
+function resetUnverified(cid) { UNVERIFIED_COUNTS.delete(unverifiedKey(cid)); }
+export function unverifiedCount(cid) { return UNVERIFIED_COUNTS.get(unverifiedKey(cid)) || 0; }
+
+// R3/R4：改名 + pending 刷新回读 + 灰色确认按钮有界重试一次（R4）
+export async function renameWithRefreshVerify(wsUrl, title, cid, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const c = String(cid || '');
+  const renameFn = typeof o.renameFn === 'function' ? o.renameFn : renameSession;
+  const beforeTitle = String(o.beforeTitle || '');
+  const isBusy = typeof o.isBusy === 'function' ? o.isBusy : null;
+  let localBudget = 2; // 每次改名合计 reload ≤2（R4 重试 1 + R2 验证 1）
+  const consumeReload = typeof o.consumeReload === 'function' ? o.consumeReload : () => { if (localBudget <= 0) return false; localBudget--; return true; };
+  const allowConfirmRetry = o.allowConfirmRetry !== false;
+  const finishDeferred = (reason, kind, p) => {
+    const pending = { kind, cid: c, newTitle: String(title || ''), beforeTitle, at: new Date().toISOString() };
+    const w = writePendingVerification({ ...pending, agentId: o.agentId || '', pageId: o.pageId || '' });
+    return { ok: false, deferred: true, reason: String(reason || 'page-busy'), pending: p || pending, pendingId: w.ok ? w.id : '' };
+  };
+  if (!c) return { ok: false, skipped: 'no-cid' };
+  if (o.checkUnverifiedBackoff === true && isUnverifiedBackoff(c)) {
+    return { ok: false, skipped: 'unverified-backoff', error: 'unverified-backoff', cid: c };
+  }
+  try {
+    const r = await renameFn(wsUrl, title, c);
+    if (r && r.ok) { resetUnverified(c); return r; }
+    // R1 pending → R2 刷新回读验证
+    if (r && r.pending === 'refresh-verify') {
+      const v = await verifyRenameAfterRefresh(wsUrl, (r.cid || c), title, { beforeTitle: r.beforeTitle || beforeTitle, kind: 'verify', isBusy, consumeReload, readbackTimeoutMs: o.readbackTimeoutMs, readTitle: o.readTitle, reloadFn: o.reloadFn, sleep: o.sleep });
+      if (v && v.ok) { resetUnverified(r.cid || c); return { ok: true, verifiedAfterRefresh: true, title: v.title || title, before: beforeTitle, cid: r.cid || c, url: v.url || '' }; }
+      if (v && v.deferred) return finishDeferred(v.reason || 'page-busy', 'verify', v.pending);
+      if (v && v.unverified) { noteUnverified(r.cid || c); return { ...v, ok: false, unverified: true, error: v.error || 'unverified', cid: r.cid || c, title: '' }; }
+      return { ...(v || { ok: false, error: 'rename-not-applied-after-refresh' }), ok: false, cid: r.cid || c, title: String((v && v.title) || '') };
+    }
+    // R4：确认按钮灰 → 空闲前置 → reload → 按 cid 重选 → renameSession 重试 ≤1
+    if (r && (r.error === 'confirm-unavailable' || r.error === 'no-confirm') && allowConfirmRetry) {
+      const diag1 = (r && r.diagnostics) || null;
+      let busy = false;
+      if (isBusy) { try { busy = !!(await isBusy()); } catch { busy = false; } }
+      if (busy) return finishDeferred('page-busy', 'retry-rename');
+      if (!consumeReload()) return finishDeferred('reload-budget-exhausted', 'retry-rename');
+      if (typeof o.reloadFn === 'function') { try { await o.reloadFn(); } catch { /* ignore */ } }
+      else { try { await evaluate(wsUrl, 'location.reload(); "reloading"', 5); } catch { /* ignore */ } }
+      const sleepF = typeof o.sleep === 'function' ? o.sleep : (ms) => new Promise((rr) => setTimeout(rr, ms));
+      await sleepF(1500);
+      let r2 = null;
+      try { r2 = await renameFn(wsUrl, title, c); } catch (e2) { r2 = { ok: false, error: String((e2 && e2.message) || e2) }; }
+      if (r2 && r2.ok) { resetUnverified(c); return { ...r2, retriedAfterConfirmUnavailable: true }; }
+      if (r2 && r2.pending === 'refresh-verify') {
+        const v2 = await verifyRenameAfterRefresh(wsUrl, (r2.cid || c), title, { beforeTitle: r2.beforeTitle || beforeTitle, kind: 'verify', isBusy, consumeReload, readbackTimeoutMs: o.readbackTimeoutMs, readTitle: o.readTitle, reloadFn: o.reloadFn, sleep: o.sleep });
+        if (v2 && v2.ok) { resetUnverified(c); return { ok: true, verifiedAfterRefresh: true, title: v2.title || title, retriedAfterConfirmUnavailable: true }; }
+        if (v2 && v2.deferred) return finishDeferred(v2.reason || 'page-busy', 'verify', v2.pending);
+        if (v2 && v2.unverified) { noteUnverified(c); return { ...v2, ok: false, unverified: true }; }
+        return { ...(v2 || { ok: false }), ok: false };
+      }
+      if (r2 && (r2.error === 'confirm-unavailable' || r2.error === 'no-confirm')) {
+        return { ok: false, error: 'confirm-unavailable-after-refresh', confirmUnavailable: true, diagnostics: r2.diagnostics || null, previousDiagnostics: diag1, currentTitle: r2.currentTitle || beforeTitle };
+      }
+      return r2 || { ok: false, error: 'confirm-unavailable-after-refresh', confirmUnavailable: true, diagnostics: diag1 };
+    }
+    return r || { ok: false, error: 'unknown' };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e), cid: c };
+  }
+}
+
+// patrol 消费 pending-verification（按 kind 分流；TTL 到期分流：verify→unverified 计数；retry-rename→confirm-unavailable 确定失败、不计数、titleRepair 资格保留）
+export async function processPendingVerifications({ now = Date.now() } = {}) {
+  const stats = { checked: 0, verified: 0, notApplied: 0, unverified: 0, deferred: 0, expired: 0, retried: 0, confirmUnavailable: 0 };
+  const recs = readPendingVerifications(now);
+  for (const rec of recs) {
+    stats.checked++;
+    const cid = String(rec.cid || '');
+    const kind = String(rec.kind || 'verify');
+    if (rec.expired) {
+      deletePendingVerification(rec.id);
+      stats.expired++;
+      if (kind === 'retry-rename') {
+        stats.confirmUnavailable++;
+        auditLog({ action: 'pending-verification-expired', id: rec.id, kind, cid, outcome: 'confirm-unavailable' });
+      } else {
+        noteUnverified(cid);
+        stats.unverified++;
+        auditLog({ action: 'pending-verification-expired', id: rec.id, kind, cid, outcome: 'unverified' });
+      }
+      continue;
+    }
+    let page = null;
+    try { const reg = await registeredPageForCid(cid); page = reg && reg.target ? reg.target : null; } catch { page = null; }
+    const ws = String((page && page.webSocketDebuggerUrl) || '');
+    if (!ws) { stats.deferred++; continue; }
+    try {
+      if (kind === 'retry-rename') {
+        const cur = await readRenameTitleByCid(ws, cid);
+        if (cur && cur.ok && cur.found && String(cur.title || '') === String(rec.newTitle || '')) {
+          deletePendingVerification(rec.id); resetUnverified(cid); stats.verified++;
+          auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'verified-readback' });
+          continue;
+        }
+        if (cur && cur.ok && cur.found) {
+          const rr = await renameWithRefreshVerify(ws, rec.newTitle, cid, { beforeTitle: rec.beforeTitle || cur.title || '', agentId: rec.agentId || '', pageId: rec.pageId || '', allowConfirmRetry: true });
+          if (rr && rr.ok) { deletePendingVerification(rec.id); stats.verified++; stats.retried++; auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'verified-retry' }); }
+          else if (rr && rr.deferred) { stats.deferred++; }
+          else if (rr && rr.confirmUnavailable) { deletePendingVerification(rec.id); stats.confirmUnavailable++; auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'confirm-unavailable-after-refresh' }); }
+          else { stats.deferred++; }
+        } else { stats.deferred++; }
+        continue;
+      }
+      const v = await verifyRenameAfterRefresh(ws, cid, rec.newTitle, { beforeTitle: rec.beforeTitle || '', kind: 'verify', readbackTimeoutMs: 8000 });
+      if (v && v.ok) { deletePendingVerification(rec.id); resetUnverified(cid); stats.verified++; auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'verified' }); }
+      else if (v && v.deferred) { stats.deferred++; }
+      else if (v && v.unverified) { deletePendingVerification(rec.id); noteUnverified(cid); stats.unverified++; auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'unverified' }); }
+      else { deletePendingVerification(rec.id); stats.notApplied++; auditLog({ action: 'pending-verification-done', id: rec.id, kind, cid, outcome: 'not-applied' }); }
+    } catch { stats.deferred++; }
+  }
+  return stats;
+}
+
 export async function autoRenameSession(agentId, wsUrl, summary, expectedCid = '', forceTitle = false, opts = {}) {
   const hooks = titleTestHooks || {};
   const getRec = () => (hooks.records ? hooks.records[agentId] : listAgentRecords()[agentId]);
@@ -928,7 +1141,8 @@ export async function autoRenameSession(agentId, wsUrl, summary, expectedCid = '
       if (hooks && typeof hooks.readSelectedTitle === 'function') return String(await hooks.readSelectedTitle(wsUrl) || '').trim();
       return await readSelectedSidebarTitle(wsUrl);
     };
-    const renameFn = (hooks && typeof hooks.renameImpl === 'function') ? hooks.renameImpl : renameSession;
+    const renameFn = (hooks && typeof hooks.renameImpl === 'function') ? hooks.renameImpl
+      : ((w, t, c) => renameWithRefreshVerify(w, t, c, { agentId, pageId: String((opts && opts.pageId) || ''), beforeTitle: String((getRec() || {}).title || '') }));
     const isSame = async (ws, cid, title) => {
       if (hooks && typeof hooks.titleIsSameImpl === 'function') return !!(await hooks.titleIsSameImpl(ws, cid, title));
       return await titleIsSame(ws, cid, title);
@@ -1431,6 +1645,7 @@ export const TOOLS = [
         agentId: AGENT_SCHEMA,
         taskId: { type: 'string', description: '任务编号；异步提交时返回' },
         timeoutSec: { type: 'number', description: '最长等待秒数，默认 120，最大 600' },
+        resume: { type: 'boolean', description: '0.11.6：任务处于 suspended 时先恢复（resumeTask→queued）再等待；缺省 false 仅返回挂起摘要' },
       },
     },
   },
@@ -1895,7 +2110,7 @@ async function finishTask(task, result) {  const cid = String(result && result.c
     }
     if (result.resultMeta && typeof result.resultMeta === 'object') { for (const [k, v] of Object.entries(result.resultMeta)) if (payload[k] === undefined) payload[k] = v; }
   }
-  const done = await completeTask(task.taskId, {
+  const done = await completeTaskWithChainGuard(task.taskId, {
     result: String(result && result.text || ''),
     conversationId: cid,
     windowId: Number(result && result.windowId || 0) || 0,
@@ -2289,6 +2504,9 @@ function taskWaitResponse(task, { terminal = false, timedOut = false, waitedSec 
     retryAfterSec: st === 'blocked' ? retryAfterSecOf(task) : ((task.progress && task.progress.stage === 'waiting-chrome') ? (Number(task.progress.retryAfterSec) || 5) : 0),
   };
   attachRectificationReadonly(task, base);
+  if (st === 'suspended') {
+    return { ok: true, accepted: true, pending: false, ...base, terminal: false, suspended: true, suspendReason: String(task.suspendReason || ''), suspendExpiresAt: String(task.suspendExpiresAt || ''), cancelSource: String(task.cancelSource || ''), cancelEvidence: String(task.cancelEvidence || ''), resumeHint: '再次发起同任务（同 agent+kind+requestHash）或 glm_wait({taskId, resume:true}) 可恢复', result: null };
+  }
   if (doneOk) return { ok: true, accepted: true, pending: false, ...base, result: String(task.result) };
   if (isTerminal) {
     if (st === 'done') base.errorCode = 'empty-result';
@@ -2378,7 +2596,7 @@ async function handleCancelTool(agentId, args) {
     }
   } catch { /* best-effort */ }
   try { releaseWrite(task.agentId); } catch { /* ignore */ }
-  const out = await cancelTask(taskId, { reason: 'user-cancel', diagId });
+  const out = await cancelTask(taskId, { reason: 'agent-cancel', diagId });
   const cur = out && out.task ? out.task : (getTask(taskId) || task);
   return {
     ok: true, accepted: true, pending: false, taskId, status: normalizeTaskStatus(cur.status), phase: cur.phase,
@@ -2637,7 +2855,7 @@ export async function callTool(name, args) {
     const startedAt = Date.now();
     let task = getTask(taskId);
     if (!task) {
-      const cached = getCachedTaskResult(taskId, { ttlSec: Math.max(60, Number(readConfig().taskResultCacheSec) || 900) });
+      const cached = getCachedTaskResult(taskId, { ttlSec: Math.max(60, Number(readConfig().taskResultCacheSec) || 86400) });
       if (cached) {
         const hit = markCachedDelivered(taskId) || cached;
         return {
@@ -2653,7 +2871,15 @@ export async function callTool(name, args) {
     const followTask = resolveMergedTask(task);
     const followId = String((followTask && followTask.taskId) || taskId);
     let waited = followTask;
-    while (waited && !isTerminalTask(waited) && Date.now() < deadline) {
+    if (waited && normalizeTaskStatus(waited.status) === 'suspended') {
+      if (args.resume === true) {
+        await resumeTask(taskId, { source: 'glm_wait-resume' }).catch(() => {});
+        waited = getTask(followId) || waited;
+      } else {
+        return { ...taskWaitResponse(waited, { terminal: false, timedOut: false, waitedSec: 0 }) };
+      }
+    }
+    while (waited && !isTerminalTask(waited) && normalizeTaskStatus(waited.status) !== 'suspended' && Date.now() < deadline) {
       await sleepMs(500);
       waited = getTask(followId);
     }
@@ -2673,7 +2899,7 @@ export async function callTool(name, args) {
       const reqId = String(args.taskId);
       const rawTask = getTask(reqId);
       if (!rawTask) {
-        const cached = getCachedTaskResult(reqId, { ttlSec: Math.max(60, Number(readConfig().taskResultCacheSec) || 900) });
+        const cached = getCachedTaskResult(reqId, { ttlSec: Math.max(60, Number(readConfig().taskResultCacheSec) || 86400) });
         if (cached) {
           return {
             ok: true, accepted: true, pending: false, agentId, task: { ...cached, deliveryState: cached.deliveryState || 'available', terminal: true, pending: false, result: String(cached.result || '') }, taskId: reqId,
@@ -2727,7 +2953,7 @@ export async function callTool(name, args) {
       result: latestTaskRaw.result || '',
       updatedAt: latestTaskRaw.updatedAt || '',
     } : null;
-    const cacheTtlSec = Math.max(60, Number(readConfig().taskResultCacheSec) || 900);
+    const cacheTtlSec = Math.max(60, Number(readConfig().taskResultCacheSec) || 86400);
     const cached = listCachedResults({ agentId, ttlSec: cacheTtlSec, limit: 20 });
     const recentSource = cached.length ? cached : recentTaskResults({ agentId, maxAgeSec: cacheTtlSec, limit: 20 });
     const recentResults = recentSource.map((t) => ({
@@ -3016,7 +3242,7 @@ export async function callTool(name, args) {
       }
       if (args.title) syncChecked(selfAgent, { preferredTitle: args.title }, guard.pageCid || finalCid);
       if (!existingSession) await autoRenameSession(selfAgent, ws, args.title || args.instruction, finalCid);
-      await completeTask(selfTask.taskId, {
+      await completeTaskWithChainGuard(selfTask.taskId, {
         phase: 'completed',
         result: String(result.text || ''),
         conversationId: finalCid,
@@ -3063,9 +3289,13 @@ export async function callTool(name, args) {
             }
             if (info.action === 'blocked') {
               await markTaskBlocked(cur.taskId, info.phase || 'blocked_runtime', { reason: info.errorCode, errorCode: info.errorCode, error: friendly, diagId: did, nextAction: info.nextAction || '', recoveryAction: info.recoveryAction }).catch(() => {});
+            } else if (info.action === 'rebind') {
+              await rebindTaskAfterConversationLost(cur, { where: 'scheduler' }).catch(() => {});
+            } else if (info.action === 'suspend') {
+              await suspendTaskEv(cur.taskId, { reason: info.suspendReason || 'user-cancel', nextAction: info.nextAction || '', cancelSource: 'user', cancelEvidence: 'inferred', diagId: did }).catch(() => {});
             } else if (info.action === 'failed') {
-              const fin = await finalizeTask(cur.taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed' }).catch(() => null);
-              if (fin) await updateTask(cur.taskId, { error: friendly.slice(0, 500) }).catch(() => {});
+              const fin = await finalizeTask(cur.taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed', nextAction: info.nextAction || '' }).catch(() => null);
+              if (fin) await updateTask(cur.taskId, { error: friendly.slice(0, 500), ...(info.nextAction ? { nextAction: info.nextAction } : {}) }).catch(() => {});
             } else if (info.recoveryMode === 'resend-lost') {
               await markTaskRetry(cur.taskId, { reason: info.errorCode, errorCode: info.errorCode, error: friendly, recoveryAction: info.recoveryAction, diagId: did, resendLost: true, expectedAttempt: Number(cur.attempt || 0) }).catch(() => {});
             } else if (info.recoveryMode === 'collector') {
@@ -3210,7 +3440,7 @@ export async function callTool(name, args) {
           const currentTitle = String((side.sessions.find((s) => s.selected) || {}).title || '');
           rollbackTitle = currentTitle || buildSessionTitle(before.code, before.originalTitle || before.title || args.title || agentId);
           const doneTitle = buildDoneTitle(before.code, before.originalTitle || before.title || args.title || agentId);
-          const rr = await renameSession(ws, doneTitle, before.conversationId);
+          const rr = await renameWithRefreshVerify(ws, doneTitle, before.conversationId, { agentId, beforeTitle: currentTitle || '', allowConfirmRetry: true });
           if (rr && rr.ok) {
             auditLog({ agentId, action: 'mark-done', conversationId: before.conversationId, title: doneTitle, trigger: 'new_chat' });
           } else {
@@ -3689,6 +3919,213 @@ export function clearRecoverPendingAllocation(task) {
   try { return !!abortAgentSessionAllocation(aid, pa.txnId); } catch { return false; }
 }
 
+// 0.11.6：会话丢失自动重建续跑（rebind-and-resume，同 taskId、同 chainId；rebind 不递增 attempt）
+const REBIND_BREAKER = { fails: [], openUntil: 0 };
+function rebindBreakerState(now = Date.now()) {
+  if (REBIND_BREAKER.openUntil && now >= REBIND_BREAKER.openUntil) { REBIND_BREAKER.openUntil = 0; REBIND_BREAKER.fails = []; }
+  const open = REBIND_BREAKER.openUntil > now;
+  return { open, remainingMs: open ? REBIND_BREAKER.openUntil - now : 0 };
+}
+export function rebindBreakerSnapshot(now = Date.now()) { const s = rebindBreakerState(now); return { open: s.open, remainingMs: s.remainingMs, fails: REBIND_BREAKER.fails.slice(-5) }; }
+export function resetRebindBreaker() { REBIND_BREAKER.fails = []; REBIND_BREAKER.openUntil = 0; }
+// 0.11.6 T-10b：停止/取消来源矩阵（纯函数）
+export function decideStopSource({ hasStopMarker = false, hasAgentCancel = false, hasSelfAction = false, retryCount = 0, retryMax = 1 } = {}) {
+  if (hasAgentCancel) return { action: 'canceled', cancelSource: 'agent', cancelEvidence: 'confirmed' };
+  if (hasSelfAction) return { action: 'recover', cancelSource: '', cancelEvidence: '', note: '插件自身动作（selfActionLog）→重开继续不挂起' };
+  if (hasStopMarker) return { action: 'suspend', suspendReason: 'user-cancel', cancelSource: 'user', cancelEvidence: 'confirmed' };
+  if (Number(retryCount || 0) >= Number(retryMax || 1)) return { action: 'suspend', suspendReason: 'unknown-cancel', cancelSource: 'unknown', cancelEvidence: 'inferred' };
+  return { action: 'retry', cancelSource: 'unknown', cancelEvidence: 'inferred' };
+}
+// 0.11.6 T-10b：chainId 幂等收口——同 chainId 已有 done 任务（非自身）时返回该 winner
+export function chainCompletionWinner(tasks, task) {
+  const chain = String((task && (task.chainId || task.taskId)) || '');
+  const self = String((task && task.taskId) || '');
+  if (!chain) return null;
+  const done = Object.values(tasks || {}).filter((t) => t && String(t.taskId || '') !== self && String(t.chainId || t.taskId || '') === chain && normalizeTaskStatus(t.status) === 'done' && String(t.result || '').trim());
+  if (!done.length) return null;
+  done.sort((a, b) => String(a.finishedAt || '').localeCompare(String(b.finishedAt || '')));
+  return done[0];
+}
+// T-10b：停止来源判定（结合 selfActionLog 5min）——worker/collector 停止分支统一调用
+export function resolveStopDecision(task = {}, { now = Date.now(), hasStopMarker = true } = {}) {
+  const tgt = String((task && task.targetId) || '');
+  const selfHit = tgt ? hasRecentSelfAction({ tabId: tgt, now }) : false;
+  return { ...decideStopSource({ hasStopMarker, hasSelfAction: selfHit, retryCount: Number((task && task.retryAttempts) || 0), retryMax: 2 }), selfHit };
+}
+// B-01：完成带 chainId 幂等守卫——同 chainId 已有 done winner 时拒绝本次完成并记审计 duplicate_completion
+export async function completeTaskWithChainGuard(taskId, patch = {}) {
+  const t = getTask(taskId) || { taskId };
+  const winner = chainCompletionWinner(readTasks().tasks, t);
+  if (winner && String(winner.taskId) !== String(taskId)) {
+    auditLog({ action: 'duplicate_completion', taskId, winnerTaskId: winner.taskId, chainId: String(t.chainId || t.taskId || '') });
+    await updateTask(taskId, { status: 'canceled', phase: 'canceled', mergedInto: String(winner.taskId), reason: 'duplicate_completion', nextAction: '同 chainId 已有完成结果（幂等收口，丢弃本次结果）' }).catch(() => null);
+    return { task: getTask(taskId) || t, needsDone: false, duplicateCompletion: true, winnerTaskId: winner.taskId };
+  }
+  const out = await completeTask(taskId, patch);
+  if (out && out.task && normalizeTaskStatus(out.task.status) === 'done') { try { await releasePagesAfterTaskEvent(out.task.agentId, 'done'); } catch { /* ignore */ } }
+  return out;
+}
+// 0.11.6 T-10b：rebind 单写者锁 + 熔断半开回队
+const REBIND_LOCKS = new Map();
+let rebindTestHooks = null;
+export function configureRebindTest(hooks) { rebindTestHooks = hooks && typeof hooks === 'object' ? hooks : null; }
+// 0.11.6：挂起自动关联候选判定（同 agent+kind+requestHash；仅 reuse 且非 force 才自动恢复）
+export function pickSuspendedForRequest(tasks, { agentId = '', kind = '', requestHash = '', dupPolicyRaw = 'reuse', forceNew = false } = {}) {
+  if (forceNew || dupPolicyRaw !== 'reuse' || !requestHash) return null;
+  const sus = Object.values(tasks || {})
+    .filter((t) => t && !t.mergedInto && normalizeTaskStatus(t.status) === 'suspended' && t.requestHash === requestHash && String(t.agentId || '') === String(agentId || '') && String(t.kind || '') === String(kind || ''))
+    .sort((a, b) => String(b.suspendedAt || '').localeCompare(String(a.suspendedAt || '')));
+  return sus[0] || null;
+}
+let taskLaunchTestHook = null;
+export function configureTaskLaunchTest(fn) { taskLaunchTestHook = typeof fn === 'function' ? fn : null; }
+function launchTaskRecorded(t) { return (taskLaunchTestHook || launchRecordedTask)(t); }
+export async function rebindTaskAfterConversationLost(task, { where = 'unknown', oldCid = '', now = Date.now() } = {}) {
+  const H = rebindTestHooks || {};
+  const tid = String((task && task.taskId) || '');
+  const cur = getTask(tid) || task || {};
+  if (!tid) return { ok: false, skipped: 'no-task' };
+  if (TERMINAL_STATES.includes(normalizeTaskStatus(cur.status))) return { ok: false, skipped: 'terminal' };
+  if (Number(REBIND_LOCKS.get(tid) || 0) > now) return { ok: false, skipped: 'rebind-locked' };
+  REBIND_LOCKS.set(tid, now + 30000);
+  const aid = String(cur.agentId || '');
+  const cid = String(oldCid || cur.cid || cur.conversationId || '');
+  const rec = listAgentRecords()[aid] || {};
+  const rebindMax = Math.max(1, Number(readConfig().rebindMax) || 2);
+  const rc = Number(cur.rebindCount || 0);
+  if (rc >= rebindMax) {
+    await suspendTaskEv(tid, { reason: 'rebind-exhausted', now, nextAction: '原会话已删除，自动重建会话已达上限（' + rebindMax + ' 次）；任务已挂起，再次发起同任务或 glm_wait(resume:true) 可恢复，或重新提交任务' }).catch(() => {});
+    auditLog({ action: 'conversation-rebind-exhausted', taskId: tid, agentId: aid, oldCid: cid.slice(0, 16), rebindCount: rc, where });
+    return { ok: false, suspended: true, reason: 'rebind-exhausted' };
+  }
+  const bs = rebindBreakerState(now);
+  if (bs.open) {
+    await markTaskBlocked(tid, 'blocked_rebuild_breaker', { reason: 'rebuild_breaker_open', errorCode: 'rebuild_breaker_open', nextAction: '重建会话熔断中（剩余约 ' + Math.ceil(bs.remainingMs / 1000) + ' 秒）；仅影响需要重建的任务，新任务不受影响' }).catch(() => {});
+    auditLog({ action: 'conversation-rebind-breaker-open', taskId: tid, agentId: aid, remainingMs: bs.remainingMs, where });
+    return { ok: false, blocked: true, reason: 'rebuild_breaker_open' };
+  }
+  let txn = null;
+  let page = null;
+  try {
+    // T-10b：先收割后重建 + 软恢复（旧会话可重开且有完整答案→直接 done 写缓存；可重开无完整答案→软恢复留在原会话继续）
+    let hv = null;
+    try { hv = await (H.harvest || defaultHarvestOldSession)(aid, cid, cur); } catch { hv = null; }
+    if (hv && hv.ok && hv.mode === 'harvest') {
+      if (hv.pageId) { try { await (H.closeTab || closeManagedTabSafely)(hv.pageId, 'harvest-close'); } catch { /* ignore */ } }
+      const winnerH = chainCompletionWinner(readTasks().tasks, cur);
+      if (winnerH && String(winnerH.taskId) !== tid) {
+        auditLog({ action: 'duplicate_completion', taskId: tid, winnerTaskId: winnerH.taskId, chainId: String(cur.chainId || tid), where: 'harvest' });
+        await updateTask(tid, { status: 'canceled', phase: 'canceled', mergedInto: String(winnerH.taskId), reason: 'duplicate_completion', nextAction: '同 chainId 已有完成结果（幂等收口，丢弃本次收割）' }).catch(() => null);
+        return { ok: false, duplicateCompletion: true, winnerTaskId: winnerH.taskId };
+      }
+      const ct = await completeTaskWithChainGuard(tid, { result: String(hv.answer || '') }).catch(() => null);
+      auditLog({ action: 'conversation-harvested', taskId: tid, agentId: aid, oldCid: cid.slice(0, 16), where });
+      if (ct && ct.task) return { ok: true, harvested: true, taskId: tid };
+      return { ok: false, harvested: false, reason: 'harvest-complete-failed' };
+    }
+    if (hv && hv.ok && hv.mode === 'soft') {
+      if (hv.pageId && rec.targetId && hv.pageId !== rec.targetId) { try { await (H.closeTab || closeManagedTabSafely)(rec.targetId, 'soft-recover'); } catch { /* ignore */ } }
+      let softUpd = null;
+      try { softUpd = await updateTask(tid, { status: 'running', phase: 'recover-wait', reason: 'soft-recover', cid, conversationId: cid, lastRecoveryAction: 'soft-recover', nextAction: '原会话仍可打开（软恢复）：已在原会话继续' }, { recovery: true }); } catch { /* ignore */ }
+      if (softUpd) {
+        try { startRecoverCollector(getTask(tid) || cur, { force: true }); } catch { /* ignore */ }
+        auditLog({ action: 'conversation-soft-recovered', taskId: tid, agentId: aid, cid: cid.slice(0, 16), where });
+        return { ok: true, soft: true, taskId: tid, pageId: hv.pageId };
+      }
+    }
+    if (rec.targetId) { try { await (H.closeTab || closeManagedTabSafely)(rec.targetId, 'rebind'); } catch { /* ignore */ } }
+    txn = (H.beginAllocation || beginAgentSessionAllocation)(aid, { reason: 'rebind', version: String(cur.version || ''), batch: String(cur.batch || '') });
+    if (txn.wait) throw new Error('session-wait-timeout');
+    page = await (H.createPage || createManagedChatPage)({ agentId: aid, purpose: 'rebind', allowOverBudget: true });
+    const probe = await (H.waitProbe || waitPageProbe)(page.webSocketDebuggerUrl, { timeoutSec: 15 });
+    if (probe.loginRequired) throw new Error('login-required');
+    if (!probe.ok) throw new Error('session-not-ready');
+    const committed = (H.commitAllocation || commitAgentSessionAllocation)(aid, txn.txnId, page);
+    const newCid = String((committed && committed.conversationId) || '');
+    const cur2 = getTask(tid) || cur;
+    if (normalizeTaskStatus(cur2.status) === 'suspended') { try { await resumeTask(tid, { source: 'rebind', now }); } catch { /* ignore */ } }
+    const hist = Array.isArray(cur2.rebindHistory) ? cur2.rebindHistory.slice(-9) : [];
+    hist.push({ at: new Date(now).toISOString(), oldCid: cid, oldTargetId: String(rec.targetId || ''), newCid, newTargetId: String(page.id || ''), reason: 'conversation-deleted', where });
+    const upd = await updateTask(tid, {
+      status: 'queued', phase: 'rebind-requeue', reason: 'requeue',
+      rebindCount: rc + 1, rebindHistory: hist,
+      cid: newCid || cur2.cid || '', conversationId: newCid || cur2.conversationId || '',
+      userMsgBaseline: 0, assistantMsgBaseline: 0, latestBaseline: { userMsgBaseline: 0, assistantMsgBaseline: 0 },
+      sendSubmitAt: '', sendBinding: null, upload: null, monitor: null, recoverWaitSince: '', lease: null,
+      rebindExempt: true, rebindProbe: false,
+      progress: { ...(cur2.progress && typeof cur2.progress === 'object' ? cur2.progress : {}), stage: 'rebind-requeued', updatedAt: new Date(now).toISOString() },
+      errorCode: '', error: '', nextAction: '原会话已删除；已自动新建会话并改绑继续（同一任务）',
+      availableAt: new Date(now).toISOString(),
+    }, { recovery: true }).catch(() => null);
+    if (!upd) throw new Error('task-update-failed');
+    REBIND_BREAKER.fails = REBIND_BREAKER.fails.filter((x) => now - x < 600000);
+    // 熔断半开试探成功 / 熔断结束：放行其余 blocked_rebuild_breaker 任务
+    if (REBIND_BREAKER.probeTaskId === tid || REBIND_BREAKER.openUntil > 0) {
+      REBIND_BREAKER.openUntil = 0; REBIND_BREAKER.fails = []; REBIND_BREAKER.probeTaskId = '';
+      const blockedList = Object.values(readTasks().tasks || {})
+        .filter((t) => t && normalizeTaskStatus(t.status) === 'blocked' && String(t.phase || '') === 'blocked_rebuild_breaker')
+        .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      for (const bt of blockedList) {
+        await updateTask(bt.taskId, { status: 'queued', phase: 'rebind-requeue', reason: 'requeue', resumePhase: '', rebindExempt: true, rebindProbe: false, nextAction: '重建会话熔断已解除：回到队列继续重建' }, { recovery: true }).catch(() => null);
+      }
+    }
+    auditLog({ action: 'conversation-rebound', taskId: tid, agentId: aid, oldCid: cid.slice(0, 16), newCid: newCid.slice(0, 16), newTargetId: page.id, rebindCount: rc + 1, where });
+    try { (H.launch || launchRecordedTask)(getTask(tid)); } catch { /* ignore */ }
+    return { ok: true, rebound: true, taskId: tid, newCid, newTargetId: page.id, rebindCount: rc + 1 };
+  } catch (e) {
+    try { if (txn && txn.txnId) (H.abortAllocation || abortAgentSessionAllocation)(aid, txn.txnId); } catch { /* ignore */ }
+    if (page && page.id) { try { await (H.closeTab || closeManagedTabSafely)(page.id, 'rebind-rollback'); } catch { /* ignore */ } }
+    const errMsg = String((e && e.message) || e).slice(0, 200);
+    const curAfter = getTask(tid) || cur;
+    if (curAfter.rebindProbe === true) {
+      // 半开试探失败 → 重新熔断 30min，其余 blocked 任务保持阻塞
+      REBIND_BREAKER.openUntil = now + 1800000; REBIND_BREAKER.probeTaskId = ''; REBIND_BREAKER.fails = [];
+      try { await updateTask(tid, { rebindProbe: false }).catch(() => null); } catch { /* ignore */ }
+    } else {
+      REBIND_BREAKER.fails.push(now);
+      if (REBIND_BREAKER.fails.length >= 3) { REBIND_BREAKER.openUntil = now + 1800000; REBIND_BREAKER.fails = []; }
+    }
+    await suspendTaskEv(tid, { reason: 'session-create-failed', now, nextAction: '原会话已删除；自动新建会话失败（' + errMsg.slice(0, 100) + '）；任务已挂起，再次发起同任务或 glm_wait(resume:true) 可恢复' }).catch(() => {});
+    auditLog({ action: 'conversation-rebind-failed', taskId: tid, agentId: aid, error: errMsg, where });
+    return { ok: false, suspended: true, reason: 'session-create-failed', error: errMsg };
+  } finally {
+    REBIND_LOCKS.delete(tid);
+  }
+}
+// T-10b：熔断窗口到期 → 半开回队（被阻塞任务自动回 queued，最先入队 1 个作为试探，其余保持 blocked 直到试探成功）
+export async function rebindBreakerSweep({ now = Date.now() } = {}) {
+  if (!REBIND_BREAKER.openUntil) return { ok: true, released: 0, probe: '' };
+  if (now < REBIND_BREAKER.openUntil) return { ok: true, released: 0, probe: '', open: true, remainingMs: REBIND_BREAKER.openUntil - now };
+  const blocked = Object.values(readTasks().tasks || {})
+    .filter((t) => t && normalizeTaskStatus(t.status) === 'blocked' && String(t.phase || '') === 'blocked_rebuild_breaker')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  if (!blocked.length) { REBIND_BREAKER.openUntil = 0; REBIND_BREAKER.fails = []; return { ok: true, released: 0, probe: '' }; }
+  const probe = blocked[0];
+  REBIND_BREAKER.openUntil = 0; REBIND_BREAKER.probeTaskId = String(probe.taskId);
+  await updateTask(probe.taskId, { status: 'queued', phase: 'rebind-requeue', reason: 'requeue', resumePhase: '', rebindExempt: true, rebindProbe: true, nextAction: '重建会话熔断到期：作为半开试探回到队列重建；成功则放行其余，失败则重新熔断' }, { recovery: true }).catch(() => null);
+  auditLog({ action: 'conversation-rebind-breaker-half-open', probeTaskId: probe.taskId, remainingBlocked: blocked.length - 1 });
+  return { ok: true, released: 0, probe: String(probe.taskId), remaining: blocked.length - 1 };
+}
+// T-10b：先收割——尝试重开旧会话；有完整答案→harvest；会话可打开无完整答案→soft；否则返回 ok:false（进入重建）
+async function defaultHarvestOldSession(aid, cid, task) {
+  let pg = null;
+  try {
+    if (!cid) return { ok: false };
+    pg = await createManagedChatPage({ url: chatGeneralBase() + cid, agentId: aid, purpose: 'harvest', allowOverBudget: true });
+    const probe = await waitPageProbe(pg.webSocketDebuggerUrl, { timeoutSec: 8 }).catch(() => ({ ok: false }));
+    if (!probe || !probe.ok) { try { await closeManagedTabSafely(pg.id, 'harvest-not-ready'); } catch { /* ignore */ } return { ok: false }; }
+    // 0.11.6：会话已被删时 SPA 仍停留在旧 cid URL 但消息为空——空页不算“会话可打开”，返回 ok:false 走重建（防软恢复死等）
+    let counts = { u: 0, a: 0 };
+    try { const raw = await evaluate(pg.webSocketDebuggerUrl, "JSON.stringify({ u: document.querySelectorAll('.user-message-item').length, a: document.querySelectorAll('.assistant-message-item').length })", 8); counts = JSON.parse(raw || '{}') || counts; } catch { /* ignore */ }
+    if (Number(counts.u || 0) <= 0 && Number(counts.a || 0) <= 0) { try { await closeManagedTabSafely(pg.id, 'harvest-empty-deleted'); } catch { /* ignore */ } return { ok: false }; }
+    const st = await pageAnswerState(pg.webSocketDebuggerUrl).catch(() => null);
+    if (!st || !st.ok) { try { await closeManagedTabSafely(pg.id, 'harvest-probe-failed'); } catch { /* ignore */ } return { ok: false }; }
+    const ans = String(st.lastAnswer || st.answer || '').trim();
+    if (ans && !/^(正在思考|思考中|思考结束|正在生成|正在加载|请稍候)/.test(ans)) return { ok: true, mode: 'harvest', answer: ans, pageId: pg.id, ws: pg.webSocketDebuggerUrl };
+    return { ok: true, mode: 'soft', pageId: pg.id, ws: pg.webSocketDebuggerUrl };
+  } catch { if (pg && pg.id) { try { await closeManagedTabSafely(pg.id, 'harvest-error'); } catch { /* ignore */ } } return { ok: false }; }
+}
+
 export async function writeBackAnchors(task, page) {
   if (!task || !page) return false;
   const cur = getTask(task.taskId);
@@ -3858,6 +4295,12 @@ export async function recoverTaskPage(task, { reason = 'recover' } = {}) {
       }
       if (!latest || conversationIdFromUrl(latest.url) !== cid) {
         await closeManagedTabSafely(fresh.id, 'recover-failed');
+        if (latest && /chatglm\.cn/i.test(latest.url || '') && !conversationIdFromUrl(latest.url)) {
+          // 打开记录会话后回落到首页/空白页：原会话已不存在（用户手动删除）→ 变通：停止 recover-wait 死循环
+          const gone = new Error('conversation-deleted：原会话已被删除或不存在（打开后回落到首页/空白页）');
+          gone.code = 'conversation-deleted';
+          throw gone;
+        }
         throw new Error('recover-cid-mismatch');
       }
       const probed = await waitPageProbe(fresh.webSocketDebuggerUrl, { timeoutSec: 15 });
@@ -3882,6 +4325,11 @@ export async function recoverTaskPage(task, { reason = 'recover' } = {}) {
         const latest = getTask(task.taskId) || task;
         await updateTask(task.taskId, { monitor: { ...(latest.monitor || {}), lastRecoverError: msg, lastCheckAt: new Date().toISOString() } });
       } catch { /* ignore */ }
+      if (e && e.code === 'conversation-deleted') {
+        // 0.11.6：原会话已被删 → 自动新建会话并改绑继续（同一 taskId；失败/超限转 suspended，不 failed）
+        auditLog({ action: 'conversation-deleted-detected', taskId: task.taskId, agentId: aid, cid });
+        try { await rebindTaskAfterConversationLost(getTask(task.taskId) || task, { where: 'recoverTaskPage', oldCid: cid }); } catch { /* ignore */ }
+      }
       return null;
     } finally {
       RECOVERING_CIDS.delete(cid);
@@ -3897,7 +4345,7 @@ export async function processPendingTitleRepairs(opts = {}) {
   const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
   const findPage = typeof opts.findPage === 'function' ? opts.findPage : registeredPageForCid;
   const readTitle = typeof opts.readTitle === 'function' ? opts.readTitle : readSelectedTitleChecked;
-  const rename = typeof opts.rename === 'function' ? opts.rename : renameSession;
+  const rename = typeof opts.rename === 'function' ? opts.rename : ((w, t, c) => renameWithRefreshVerify(w, t, c, { beforeTitle: '', allowConfirmRetry: true }));
   const sync = typeof opts.sync === 'function' ? opts.sync : syncChecked;
   const audit = typeof opts.audit === 'function' ? opts.audit : auditLog;
   const stats = { checked: 0, repaired: 0, dropped: 0, failed: 0, deferred: 0 };
@@ -3965,6 +4413,22 @@ export async function processPendingTitleRepairs(opts = {}) {
         continue;
       }
       const r = await rename(pageWs, rp.title, rp.cid);
+      if (r && (r.deferred === true || r.unverified === true)) {
+        if (r.unverified === true) {
+          noteUnverified(rp.cid);
+          audit({ agentId, action: 'title-repair-unverified', cid: rp.cid, title: rp.title, error: String(r.error || 'unverified'), count: unverifiedCount(rp.cid) });
+        } else {
+          audit({ agentId, action: 'title-repair-deferred', cid: rp.cid, title: rp.title, reason: String(r.reason || 'deferred') });
+        }
+        if (isUnverifiedBackoff(rp.cid)) {
+          audit({ agentId, action: 'title-repair-backoff', cid: rp.cid, title: rp.title, count: unverifiedCount(rp.cid) });
+          stats.deferred++;
+          continue;
+        }
+        await syncRepair(agentId, { titleRepair: { ...rp, nextAt: new Date(now + 15000).toISOString(), lastError: String(r.error || r.reason || 'unverified').slice(0, 200) } }, rp.cid);
+        stats.deferred++;
+        continue;
+      }
       if (!r || !r.ok) throw new Error(String((r && r.error) || 'rename-failed'));
       await syncRepair(agentId, { title: r.title || rp.title, renamed: true, titleRepair: null }, rp.cid);
       disarmTitleRepairTab(pageId || rp.pageId);
@@ -3999,14 +4463,22 @@ export async function processPendingTitleRepairs(opts = {}) {
 // 30s 主动巡检：浏览器会话（running 页是否存活/已回复）+ 缓存交付状态 + 任务清单。
 // 仅对“无本地 worker”或“心跳陈旧（>30s）”的任务接管恢复/抓取；本地活跃 worker 正常等待时不抢跑。
 export async function patrolTasksAndSessions({ now = Date.now() } = {}) {
+  try { const cl = cleanupExpiredResults(now); if (cl && cl.removed) auditLog({ action: 'cache-cleanup', removed: cl.removed }); } catch { /* ignore */ }
+  try { } catch { /* ignore */ }
+  try { await rebindBreakerSweep({ now }); } catch { /* ignore */ }
+  try { const bs = await import('./blank-tab-sweep.mjs'); await bs.sweepBlankTabs({ now, graceSec: Number(readConfig().blankGraceSec) || 15, reason: 'patrol', dryRun: readConfig().blankSweepDryRun === true }); } catch { /* ignore */ }
   const tasks = readTasks().tasks || {};
-  const cacheTtlSec = Math.max(60, Number(readConfig().taskResultCacheSec) || 900);
+  const cacheTtlSec = Math.max(60, Number(readConfig().taskResultCacheSec) || 86400);
   const stats = {
     at: new Date(now).toISOString(), active: 0, queued: 0, sessionsChecked: 0, sessionsAlive: 0,
     sessionsMissing: 0, sessionsUnknown: 0, sessionsRecovered: 0, pageRecoverFailed: 0,
     replyReady: 0, grabbed: 0, cacheBackfilled: 0, cacheSynced: 0,
     titleRepairChecked: 0, titleRepairRepaired: 0, titleRepairDropped: 0, titleRepairFailed: 0,
   };
+  try {
+    const pv = await processPendingVerifications({ now });
+    stats.pendingVerification = pv;
+  } catch { /* ignore */ }
   try {
     const tr = await processPendingTitleRepairs({ now });
     stats.titleRepairChecked = tr.checked;
@@ -4281,7 +4753,7 @@ export async function reconcileTaskDelivery() {
       continue;
     }
     if (st === 'done' && String(t.result || '').trim()) {
-      const cacheTtl = Math.max(60, Number(readConfig().taskResultCacheSec) || 900);
+      const cacheTtl = Math.max(60, Number(readConfig().taskResultCacheSec) || 86400);
       const cached = getCachedTaskResult(t.taskId, { ttlSec: cacheTtl });
       if (!cached) {
         try { putCachedTaskResult(t); stats.cacheBackfilled++; } catch { /* ignore */ }
@@ -4416,6 +4888,14 @@ export function classifyTaskFailure(e, task = {}) {
   const codeIsChrome = !code || /^(chrome-|cdp-|ECONN)/.test(code);
   if (codeIsChrome && /cdp|chrome|ECONNREFUSED|ECONNRESET|WebSocket|Target closed|connect.*9024|浏览器/.test(msg) && !/page-budget|window-full/.test(msg)) {
     return { action: 'blocked', phase: 'blocked_runtime', errorCode: /ECONNREFUSED|connect|cdp/i.test(msg) ? 'cdp-timeout' : 'chrome-unavailable', recoveryAction: 'blocked-probe', nextAction: 'Chrome/CDP 不可用；恢复后自动继续，或检查 Chrome 实例' };
+  }
+  if (code === 'conversation-deleted' || /conversation-deleted|原会话已被(用户)?删除/.test(msg)) {
+    // 0.11.6：会话被删 → 自动新建会话改绑继续（rebind，同一 taskId；不再判 failed）
+    return { action: 'rebind', errorCode: 'conversation-deleted', recoveryAction: 'rebind', nextAction: '原会话已删除；自动新建会话并改绑继续（同一任务）' };
+  }
+  if (code === 'user-stopped' || code === 'answer-stopped-real' || code === 'answer-stopped' || /回复已停止|answer-stopped/.test(msg)) {
+    // 0.11.6：用户停止/取消回答（去抖确证）→ 挂起，不判 failed、不再自动无限重生成
+    return { action: 'suspend', suspendReason: 'user-cancel', errorCode: 'user-stopped', recoveryAction: 'suspend', nextAction: '用户已停止/取消回答，任务已挂起；再次发起同任务（同 agent+kind+requestHash）或 glm_wait({taskId, resume:true}) 继续' };
   }
   if (/conversation-drift|页面会话已漂移/.test(msg) && !/reply-timeout|等待回复超时|monitor-timeout|page-lost|page-recovery-required|recover-timeout/i.test(msg)) {
     return { action: 'blocked', phase: 'blocked_runtime', errorCode: 'conversation-drift', recoveryAction: 'manual', nextAction: '页面会话漂移且原会话不可恢复（不重发已发送任务）；请人工取回原会话或调用 glm_cancel 取消' };
@@ -4568,9 +5048,23 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
             await markTaskBlocked(taskId, info.phase || 'blocked_runtime', { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), diagId: did, nextAction: info.nextAction || '', recoveryAction: info.recoveryAction });
             return;
           }
+          if (info.action === 'rebind') {
+            await rebindTaskAfterConversationLost(getTask(taskId) || latest, { where: 'worker' }).catch(() => {});
+            return;
+          }
+          if (info.action === 'suspend') {
+            const csx = getTask(taskId) || latest || {};
+            const decW = resolveStopDecision(csx, { hasStopMarker: /回复已停止|answer-stopped/.test(String((e && e.message) || e)) || code === 'answer-stopped-real' || code === 'user-stopped' });
+            if (decW.action === 'recover') {
+              await markTaskRetry(taskId, { reason: 'self-action-recover', errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: 'retry', diagId: did }).catch(() => {});
+              return;
+            }
+            await suspendTaskEv(taskId, { reason: decW.suspendReason || 'user-cancel', nextAction: info.nextAction || '', cancelSource: decW.cancelSource || 'user', cancelEvidence: decW.cancelEvidence || 'inferred', diagId: did }).catch(() => {});
+            return;
+          }
           if (info.action === 'failed') {
-            const fin = await finalizeTask(taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed' }).catch(() => null);
-            if (fin) await updateTask(taskId, { error: String((e && e.message) || e).slice(0, 500) }).catch(() => {});
+            const fin = await finalizeTask(taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed', nextAction: info.nextAction || '' }).catch(() => null);
+            if (fin) await updateTask(taskId, { error: String((e && e.message) || e).slice(0, 500), ...(info.nextAction ? { nextAction: info.nextAction } : {}) }).catch(() => {});
             return;
           }
           if (info.recoveryMode === 'collector') {
@@ -4623,8 +5117,22 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
           await markTaskBlocked(taskId, info.phase || 'blocked_runtime', { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), diagId: did, nextAction: info.nextAction || '' }).catch(() => {});
           return;
         }
+        if (info.action === 'rebind') {
+          await rebindTaskAfterConversationLost(latest, { where: 'worker-outer' }).catch(() => {});
+          return;
+        }
+        if (info.action === 'suspend') {
+          const csx2 = getTask(taskId) || latest || {};
+          const decW2 = resolveStopDecision(csx2, { hasStopMarker: /回复已停止|answer-stopped/.test(String((e && e.message) || e)) || code === 'answer-stopped-real' || code === 'user-stopped' });
+          if (decW2.action === 'recover') {
+            await markTaskRetry(taskId, { reason: 'self-action-recover', errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: 'retry', diagId: did }).catch(() => {});
+            return;
+          }
+          await suspendTaskEv(taskId, { reason: decW2.suspendReason || 'user-cancel', nextAction: info.nextAction || '', cancelSource: decW2.cancelSource || 'user', cancelEvidence: decW2.cancelEvidence || 'inferred', diagId: did }).catch(() => {});
+          return;
+        }
         if (info.action === 'failed') {
-          await finalizeTask(taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed' }).catch(() => {});
+          await finalizeTask(taskId, 'failed', '', info.errorCode || 'failed', { errorCode: info.errorCode || 'failed', nextAction: info.nextAction || '' }).catch(() => {});
           return;
         }
         await markTaskRetry(taskId, { reason: info.errorCode, errorCode: info.errorCode, error: String((e && e.message) || e), recoveryAction: info.recoveryAction, diagId: did }).catch(() => {});
@@ -4808,6 +5316,48 @@ export async function runTool(agentId, name, args) {
   } catch (e) {
     return invalidToolResponse('invalid-files', { agentId, detail: String((e && e.message) || e).slice(0, 240), limits: limitInfo, repairs });
   }
+  // 0.11.6：缓存优先（24h 内同 agent+kind+requestHash 直接返回结果；命中时同 hash 挂起任务 superseded）
+  // 仅当 tasks 台账中没有同 hash 的非 suspended 任务（done/queued/running）且未指定 targetTaskId 时才走缓存直达；
+  // 记录仍存在时沿用既有去重/ask/target 流程（不改变既有行为；缓存仍由 store 的 done 复用路径命中）。
+  const forceNewPre = !!merged.force || dupDecisionRaw === 'new' || dupPolicyRaw === 'new';
+  const explicitTargetPre = String(merged.targetTaskId || '').trim();
+  if (!forceNewPre && requestHash && !explicitTargetPre) {
+    try {
+      const hasNonSuspendedSameHash = Object.values(readTasks().tasks || {}).some((t) => t && !t.mergedInto && t.requestHash === requestHash && String(t.kind || '') === kind && normalizeTaskStatus(t.status) !== 'suspended');
+      const hitC = hasNonSuspendedSameHash ? null : findResultByRequestHash(requestHash, { agentId, kind });
+      if (hitC) {
+        try { const mc = markCachedDelivered; mc(hitC.taskId); } catch { /* ignore */ }
+        let supersededTaskId = '';
+        try {
+          for (const [tid, tt] of Object.entries(readTasks().tasks || {})) {
+            if (tt && !tt.mergedInto && String(tt.status || '') === 'suspended' && tt.requestHash === requestHash && String(tt.agentId || '') === String(agentId || '') && String(tt.kind || '') === String(kind || '')) {
+              await updateTask(tid, { status: 'canceled', phase: 'canceled', reason: 'superseded-by-cached-result', mergedInto: String(hitC.taskId), errorCode: 'superseded-by-cached-result' }).catch(() => {});
+              supersededTaskId = tid;
+              try { auditLog({ action: 'suspended-superseded-by-cache', taskId: tid, cachedTaskId: hitC.taskId, agentId }); } catch { /* ignore */ }
+            }
+          }
+        } catch { /* ignore */ }
+        return { ok: true, accepted: true, pending: false, taskId: hitC.taskId, status: 'done', phase: 'completed', result: hitC.result, cached: true, cacheHit: true, cachedAt: hitC.cachedAt, ...(supersededTaskId ? { supersededTaskId } : {}) };
+      }
+    } catch { /* ignore */ }
+  }
+  // 0.11.6：无缓存命中时才查 suspended 自动关联恢复（同 agent+kind+requestHash；默认 reuse 策略）
+  if (!forceNewPre && requestHash && dupPolicyRaw === 'reuse') {
+    try {
+      const s0 = pickSuspendedForRequest(readTasks().tasks, { agentId, kind, requestHash, dupPolicyRaw, forceNew: forceNewPre });
+      if (s0) {
+        const rs = await resumeTask(s0.taskId, { source: 'same-request' });
+        if (rs && rs.ok) {
+          try { auditLog({ action: 'suspended-auto-resumed', taskId: s0.taskId, agentId, requestHash: String(requestHash).slice(0, 23), source: 'same-request' }); } catch { /* ignore */ }
+          const t2 = getTask(s0.taskId) || rs.task;
+          try { launchTaskRecorded(t2); } catch { /* ignore */ }
+          const extra = { resumed: true, linkedTo: s0.taskId, previousStatus: 'suspended' };
+          if (merged.async === true) return { ...taskWaitResponse(getTask(s0.taskId) || t2, { terminal: false, timedOut: true, waitedSec: 0 }), ...extra };
+          return await waitAndRespond(getTask(s0.taskId) || t2, timeoutSec, extra);
+        }
+      }
+    } catch { /* ignore */ }
+  }
   let candidatesAll = [];
   try {
     const allTasks = Object.values(readTasks().tasks || {}).filter((t) => t && !t.mergedInto && t.requestHash === requestHash && String(t.kind || '') === kind);
@@ -4883,7 +5433,7 @@ export async function runTool(agentId, name, args) {
     } catch { /* ignore */ }
   };
   const startNewAndRespond = async (task, extra = {}, { launch = true } = {}) => {
-    if (launch) launchRecordedTask(task);
+    if (launch) launchTaskRecorded(task);
     if (merged.async === true) {
       return { ...taskWaitResponse(task, { terminal: false, timedOut: true, waitedSec: 0 }), ...extra };
     }
@@ -5490,6 +6040,18 @@ export function startRecoverCollector(task, { force = false } = {}) {
             const stoppedLike = code === 'answer-stopped-real' || /回复已停止|answer-stopped/.test(msg)
               || (code === 'reply-timeout' && (e.phase === 'stopped' || !!(e.page && e.page.stopped)));
             if (stoppedLike) {
+              // 0.11.6：恢复后首遇停止态走重生成（B-01）；否则经来源矩阵（B-02 selfActionLog）判定：recover→重生成，suspend→挂起
+              const cs0 = getTask(tid) || cur;
+              const prevRegen0 = Math.max(0, Number(cs0.regenCount || 0));
+              const dec0 = resolveStopDecision(cs0);
+              if ((cs0.resumedFromSuspend === true && prevRegen0 < maxRegen) || dec0.action === 'recover') {
+                if (dec0.action === 'recover') { try { auditLog({ action: 'answer-stopped-self-action-recover', taskId: tid, agentId: cs0.agentId || '', selfHit: dec0.selfHit === true }); } catch { /* ignore */ } }
+                await updateTask(tid, { resumedFromSuspend: false }).catch(() => {});
+              } else {
+                await suspendTaskEv(tid, { reason: dec0.suspendReason || 'user-cancel', nextAction: '用户已停止/取消回答，任务已挂起；再次发起同任务（同 agent+kind+requestHash）或 glm_wait({taskId, resume:true}) 继续', cancelSource: dec0.cancelSource || 'user', cancelEvidence: dec0.cancelEvidence || 'inferred' }).catch(() => {});
+                try { auditLog({ action: 'answer-stopped-suspended', taskId: tid, agentId: cs0.agentId || '', errorCode: String(code || 'answer-stopped'), decision: dec0 }); } catch { /* ignore */ }
+                return;
+              }
               const curNow = getTask(tid) || cur;
               const prevRegen = Math.max(0, Number(curNow.regenCount || 0));
               if (prevRegen >= maxRegen) {
@@ -5516,6 +6078,10 @@ export function startRecoverCollector(task, { force = false } = {}) {
               }
               sleepMs = Math.min(8000, 1000 * Math.pow(2, Math.min(3, Math.max(0, nextRegen - 1))));
             } else {
+              if (code === 'conversation-deleted') {
+                try { await rebindTaskAfterConversationLost(getTask(tid) || cur, { where: 'collector' }); } catch { /* ignore */ }
+                return;
+              }
               // reply-timeout / 页面丢失 / 漂移 / CDP 抖动：按 cid 重开继续等待，不重发、不判死；轮次上限后延长退避。
               const prevRounds = Math.max(0, Number((getTask(tid) || cur).collectorRounds || 0));
               const rounds = prevRounds + 1;
@@ -5523,6 +6089,7 @@ export function startRecoverCollector(task, { force = false } = {}) {
                 const np = await recoverPageFn(getTask(tid) || cur, { reason: 'collector' });
                 if (np && np.webSocketDebuggerUrl) ws = np.webSocketDebuggerUrl;
               } catch { /* ignore */ }
+              { const curNow2 = getTask(tid) || cur; if (isTerminalTask(curNow2) || normalizeTaskStatus(curNow2.status) === 'blocked') return; }
               sleepMs = rounds <= 6
                 ? Math.min(15000, 1000 * Math.max(1, Math.min(5, rounds)))
                 : Math.min(120000, 15000 * Math.pow(2, Math.min(3, rounds - 6)));

@@ -13,6 +13,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const PS = 'powershell.exe';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-010-inst-'));
+// F6/A16：默认写宿主后，安装器测试必须把 HOME/USERPROFILE 指到沙箱，绝不触碰真实宿主 opencode.json/SKILL.md
+const HOME_SANDBOX = path.join(TMP, 'host-home');
+fs.mkdirSync(HOME_SANDBOX, { recursive: true });
 let pass = 0;
 let fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -39,9 +42,28 @@ const lastJsonLine = (stdout) => {
   }
   return null;
 };
-const runPs = (file, args = [], opts = {}) => spawnSync(PS, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, ...args], {
-  encoding: 'utf8', timeout: opts.timeout || 90000, maxBuffer: 24 * 1024 * 1024, input: opts.input, cwd: opts.cwd || path.dirname(file),
-});
+let wrapSeq = 0;
+const runPs = (file, args = [], opts = {}) => {
+  wrapSeq++;
+  const w = path.join(TMP, 'wrap-' + wrapSeq + '.ps1');
+  const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+  const argText = (a) => {
+    const t = String(a);
+    if (/^-[A-Za-z][A-Za-z0-9]*$/.test(t)) return t;
+    return /[\s"']/.test(t) ? q(t) : t;
+  };
+  const lines = [
+    "[Environment]::SetEnvironmentVariable('USERPROFILE', " + q(HOME_SANDBOX) + ", 'Process')",
+    "[Environment]::SetEnvironmentVariable('HOME', " + q(HOME_SANDBOX) + ", 'Process')",
+    "[Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME', " + q(path.join(HOME_SANDBOX, '.config')) + ", 'Process')",
+    '& ' + q(file) + (args.length ? ' ' + args.map(argText).join(' ') : ''),
+    'exit $LASTEXITCODE',
+  ];
+  fs.writeFileSync(w, lines.join('\r\n'), 'utf8');
+  return spawnSync(PS, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', w], {
+    encoding: 'utf8', timeout: opts.timeout || 90000, maxBuffer: 24 * 1024 * 1024, input: opts.input, cwd: opts.cwd || path.dirname(file),
+  });
+};
 
 function writeManifest(stage) {
   const files = walk(stage).filter((r) => r !== 'MANIFEST.sha256').sort();
@@ -376,7 +398,7 @@ try {
   ok('installer-menu-six-options', /Show-Menu/.test(instText) && /1\. 受管安装/.test(instText) && /2\. 独立安装/.test(instText) && /3\. 仅自检/.test(instText) && /4\. 预演/.test(instText) && /5\. 帮助/.test(instText) && /0\. 退出/.test(instText) && /非法输入超过 3 次/.test(instText));
   ok('install-bat-thin-wrapper-conditional-pause', /%~dp0install\.ps1" %\*/.test(batText) && /if "%~1"=="" goto noargs/.test(batText) && /pause/.test(batText) && /exit \/b %ERRORLEVEL%/.test(batText) && /:rc7/.test(batText), batText);
   ok('installer-chrome-profile-preserve-logic', /Get-ProfileSnapshot/.test(instText) && /chrome-profile-config-modified/.test(instText) && /config\.json-modified/.test(instText) && /kept byte-for-byte; Chrome profile reused/.test(instText) && /output\/profile\.json are preserved byte-for-byte/.test(instText));
-  ok('node-version-0.11.3', readJson(path.join(ROOT, 'package.json')).version === '0.11.4' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.11.4');
+  ok('node-version-0.11.3', readJson(path.join(ROOT, 'package.json')).version === '0.11.6' && readJson(path.join(ROOT, 'mcp-plugin.json')).version === '0.11.6');
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 }

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.11.4",
+  "version": "0.11.6",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",
@@ -36,6 +36,7 @@
     "scripts/lib/agent-sessions.mjs",
     "scripts/lib/alm-control.mjs",
     "scripts/lib/auto-recovery.mjs",
+    "scripts/lib/blank-tab-sweep.mjs",
     "scripts/lib/breaker.mjs",
     "scripts/lib/cdp-eval.ps1",
     "scripts/lib/cdp.mjs",
@@ -67,6 +68,7 @@
     "scripts/lib/request-dedup.mjs",
     "scripts/lib/scheduler-core.mjs",
     "scripts/lib/scheduler-resilience.mjs",
+    "scripts/lib/self-action-log.mjs",
     "scripts/lib/server-lock.mjs",
     "scripts/lib/server-log.mjs",
     "scripts/lib/server-tools.mjs",
@@ -114,6 +116,14 @@
     "scripts/test-0.11.4-model-degrade-flow.mjs",
     "scripts/test-0.11.4-model-fallback.mjs",
     "scripts/test-0.11.4-scheduler-hardening.mjs",
+    "scripts/test-0.11.5-alm-detect-adopt.mjs",
+    "scripts/test-0.11.5-install-resilience.mjs",
+    "scripts/test-0.11.5-rename-refresh-verify.mjs",
+    "scripts/test-0.11.5-scope-addendum.mjs",
+    "scripts/test-0.11.6-blank-tab-sweep.mjs",
+    "scripts/test-0.11.6-result-cache-24h.mjs",
+    "scripts/test-0.11.6-session-rebind.mjs",
+    "scripts/test-0.11.6-suspend-resume.mjs",
     "scripts/test-0.8.10-allocation.mjs",
     "scripts/test-0.8.10-autonomy.mjs",
     "scripts/test-0.8.10-fixtures.mjs",
@@ -135,6 +145,7 @@
     "scripts/test-0.8.9-adopt.mjs",
     "scripts/test-0.8.9-core.mjs",
     "scripts/test-0.8.9-dedup.mjs",
-    "scripts/test-0.9.0-collab.mjs"
+    "scripts/test-0.9.0-collab.mjs",
+    "scripts/tmp-cdp-list.mjs"
   ]
 }

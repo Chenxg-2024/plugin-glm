@@ -49,5 +49,10 @@
   "versionPolicy": "auto",
   "reviewReuse": "project",
   "tabReclaim": true,
-  "taskResultCacheSec": 900
+  "taskResultCacheSec": 86400,
+  "suspendMaxAgeSec": 86400,
+  "rebindMax": 2,
+  "blankGraceSec": 15,
+  "timeSensitiveTtlSec": 86400,
+  "blankSweepDryRun": false
 }

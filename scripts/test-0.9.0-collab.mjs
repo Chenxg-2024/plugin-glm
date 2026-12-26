@@ -102,7 +102,7 @@ try {
   fs.mkdirSync(path.join(d3, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(d3, 'bin', 'memory.cmd'), '@echo off\r\nif "%1"=="--version" (echo 1.5.12 & exit /b 0)\r\nexit /b 2\r\n', 'utf8');
   const r3 = runInstall(['-DryRun', '-NonInteractive', '-Yes', '-DataDir', d3]);
-  ok('install-old-alm-falls-back-preseed', r3.status === 0 && /version < 1\.5\.13/.test(r3.stdout || '') && /would preset target/.test(r3.stdout || ''), JSON.stringify({ status: r3.status, out: (r3.stdout || '').slice(-700), err: (r3.stderr || '').slice(-300) }));
+  ok('install-old-alm-falls-back-preseed', r3.status === 0 && /\[WARN\].*version < 1\.5\.13/.test(r3.stdout || '') && /would preset target/.test(r3.stdout || ''), JSON.stringify({ status: r3.status, out: (r3.stdout || '').slice(-700), err: (r3.stderr || '').slice(-300) }));
 
   const d4 = path.join(TMP, 'data-new-alm');
   fs.mkdirSync(path.join(d4, 'bin'), { recursive: true });

@@ -1,5 +1,9 @@
 ﻿param(
     [switch]$WriteMcp,
+    [switch]$NoWriteMcp,
+    [switch]$ForcePreseed,
+    [switch]$Uninstall,
+    [switch]$Force,
     [switch]$DryRun,
     [switch]$NonInteractive,
     [switch]$Yes,
@@ -102,6 +106,16 @@ function Resolve-NodeExe {
     $envNode = Get-ProcessEnv 'AGENT_MEMORY_NODE'
     if ($envNode) { $cands.Add($envNode) }
     $cands.Add((Join-Path $Root 'runtime\win32-x64\node.exe'))
+    # F1：ALM 自带 node 候选（旧 ALM 也带可用 node）；仅独立模式走到这里，托管模式不调用本函数
+    try {
+        $rtJson = Join-Path $DataDirFull 'runtime.json'
+        if (Test-Path -LiteralPath $rtJson -PathType Leaf) {
+            $rtObj = Get-Content -LiteralPath $rtJson -Raw -Encoding UTF8 | ConvertFrom-Json
+            $rtPath = [string]$rtObj.path
+            if ($rtPath) { $cands.Add((Join-Path (Full-Path $rtPath) 'runtime\win32-x64\node.exe')) }
+        }
+    } catch { }
+    if ($DataDirFull) { $cands.Add((Join-Path $DataDirFull 'runtime\win32-x64\node.exe')) }
     $cmd = Get-Command node -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) { $cands.Add([string]$cmd.Source) }
     foreach ($c in $cands) {
@@ -142,6 +156,27 @@ function Semver-Ge([string]$got, [int]$minMajor, [int]$minMinor, [int]$minPatch)
         if ($a[$i] -lt $b[$i]) { return $false }
     }
     return $true
+}
+# F4：版本比较（含预发布号：prerelease < 正式版）；返回 1(a>b) / -1(a<b) / 0(相等或不可解析)
+function Compare-Semver([string]$A, [string]$B) {
+    $ma = [regex]::Match([string]$A, '^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?')
+    $mb = [regex]::Match([string]$B, '^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?')
+    if (-not $ma.Success -or -not $mb.Success) { return 0 }
+    for ($i = 1; $i -le 3; $i++) {
+        $x = [int]$ma.Groups[$i].Value
+        $y = [int]$mb.Groups[$i].Value
+        if ($x -gt $y) { return 1 }
+        if ($x -lt $y) { return -1 }
+    }
+    $pa = [string]$ma.Groups[4].Value
+    $pb = [string]$mb.Groups[4].Value
+    if ($pa -and -not $pb) { return -1 }
+    if (-not $pa -and $pb) { return 1 }
+    if ($pa -and $pb) {
+        if ($pa -lt $pb) { return -1 }
+        if ($pa -gt $pb) { return 1 }
+    }
+    return 0
 }
 function Get-FileSha256([string]$Path) {
     try {
@@ -277,6 +312,8 @@ $ManagedExceptions = $IsManagedMode -or $UnderPlugins
 
 # 参数校验（先于菜单/自检的纯参数错误）
 if ($Rest.Count -gt 0) { ParamFail ('未知参数：' + ($Rest -join ' ')) }
+if ($WriteMcp -and $NoWriteMcp) { ParamFail '参数互斥：-WriteMcp 与 -NoWriteMcp 不能同时指定（-WriteMcp 已默认，仅兼容保留）' }
+if ($Uninstall -and ($ForcePreseed -or $NoWriteMcp -or $WriteMcp)) { ParamFail '参数互斥：-Uninstall 不能与 -ForcePreseed/-NoWriteMcp/-WriteMcp 同时使用' }
 if ($NonInteractive -and -not ($Managed -or $DryRun -or $Yes -or $SelfCheckOnly)) {
     ParamFail '非交互模式缺少模式参数或 -Yes'
 }
@@ -311,35 +348,57 @@ function Find-Alm {
     }
     return $false
 }
-function Invoke-Memory([string[]]$ArgList) {
-    $job = $null
+function Invoke-Memory([string[]]$ArgList, [int]$TimeoutSec = 120) {
+    $waitSec = [Math]::Max(1, [int]$TimeoutSec)
     try {
-        $argJson = ConvertTo-Json -InputObject @($ArgList) -Compress
-        $job = Start-Job -ScriptBlock {
-            param($memCmd, $memCli, $nodeExe, $json)
-            try {
-                $items = @()
-                if ($json) { $items = @(ConvertFrom-Json $json) }
-                if ($memCmd) { $out = & $memCmd @items 2>&1; $code = $LASTEXITCODE }
-                else { $out = & $nodeExe $memCli @items 2>&1; $code = $LASTEXITCODE }
-                return @{ Code = [int]$code; Text = (@($out) -join "`n") }
-            } catch { return @{ Code = 1; Text = ('memory invocation failed: ' + $_.Exception.Message) } }
-        } -ArgumentList $script:MemCmd, $script:MemCli, $NodeExeForAlm, $argJson
-        if (-not (Wait-Job -Job $job -Timeout 120)) {
-            Stop-Job -Job $job -ErrorAction SilentlyContinue
-            return @{ Code = 124; Text = 'memory command timed out after 120s' }
+        $quoted = @()
+        foreach ($a in $ArgList) {
+            $s = [string]$a
+            if ($s -match '[\s"]') { $quoted += ('"' + ($s -replace '"', '\"') + '"') } else { $quoted += $s }
         }
-        $r = @(Receive-Job -Job $job -ErrorAction SilentlyContinue) | Select-Object -Last 1
-        if ($r -and $null -ne $r.Code) { return @{ Code = [int]$r.Code; Text = [string]$r.Text } }
-        return @{ Code = 1; Text = 'memory command returned no result' }
+        $argLine = ($quoted -join ' ')
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        if ($script:MemCmd) {
+            $comspec = [Environment]::GetEnvironmentVariable('ComSpec', 'Process')
+            if (-not $comspec) { $comspec = 'cmd.exe' }
+            $psi.FileName = $comspec
+            $psi.Arguments = '/d /s /c ""' + $script:MemCmd + '" ' + $argLine + '"'
+        } else {
+            $psi.FileName = $NodeExeForAlm
+            $psi.Arguments = '"' + $script:MemCli + '" ' + $argLine
+        }
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        [void]$p.Start()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($waitSec * 1000)) {
+            # F2：调用超时 → 杀进程树并等待退出（防超时 ALM 进程仍在写 target 与后续 preseed 并发）
+            try { & taskkill /PID ([string]$p.Id) /T /F *> $null } catch { }
+            try { [void]$p.WaitForExit(5000) } catch { }
+            return @{ Code = 124; Text = ('memory command timed out after ' + $waitSec + 's (process tree killed)') }
+        }
+        $out = ''
+        $err = ''
+        try { $out = [string]$outTask.GetAwaiter().GetResult() } catch { }
+        try { $err = [string]$errTask.GetAwaiter().GetResult() } catch { }
+        $txt = $out
+        if ($err -and $err.Trim()) { $txt = ($txt + "`n" + $err.Trim()) }
+        return @{ Code = [int]$p.ExitCode; Text = $txt }
     } catch { return @{ Code = 1; Text = ('memory invocation failed: ' + $_.Exception.Message) } }
-    finally { if ($job) { try { Remove-Job -Job $job -ErrorAction SilentlyContinue } catch { } } }
 }
 function Test-AlmCapable {
     if (-not (Find-Alm)) { return $false }
     $ver = Invoke-Memory @('--version')
-    if ($ver.Code -ne 0) { return $false }
-    if (-not (Semver-Ge $ver.Text 1 5 13)) { Step ('ALM found but version < 1.5.13: ' + ($ver.Text.Trim())); return $false }
+    if ($ver.Code -ne 0) { Warn ('ALM --version 探测失败（exit ' + $ver.Code + '）；按未检出 ALM 处理，独立安装继续（不阻断）'); return $false }
+    if (-not (Semver-Ge $ver.Text 1 5 13)) {
+        Warn ('ALM 版本过旧（version < 1.5.13），不可托管委托；独立安装继续（不阻断）：' + ($ver.Text.Trim()) + '（托管检测/接管需 ALM>=1.5.13 支持 inspect/adopt）')
+        return $false
+    }
     $capRes = Invoke-Memory @('mcp', 'capabilities', '--json', '--data-dir', $DataDirFull)
     if ($capRes.Code -ne 0) { Step 'ALM lacks mcp capabilities; not delegating'; return $false }
     $cap = Try-ParseJson $capRes.Text
@@ -441,7 +500,9 @@ try {
     # ⑤ Node≥18：仅预置/独立实际写入路径生效；可用 ALM 且能力闸门通过时只告警并委托；-Managed 交给 start.bat/ALM。
     $AlmCapable = Test-AlmCapable
     $NodeExe = ''
-    if (-not $IsManagedMode) {
+    if ($Uninstall) {
+        Step 'uninstall mode: skip Node check'
+    } elseif (-not $IsManagedMode) {
         $NodeExe = Resolve-NodeExe
         if (-not $NodeExe) {
             if ($AlmCapable) { Warn 'Node.js 18+ 未找到；检测到可用 ALM，将委托 ALM（由 ALM 注入节点）' }
@@ -499,7 +560,7 @@ try {
             $sameInstance = $false
             if ($hj -and $hj.root -and ((Same-Path ([string]$hj.root) $Root) -or (Same-Path ([string]$hj.root) $TargetDir))) { $sameInstance = $true }
             if ($sameInstance) {
-                FailSelfCheck 'instance-running' 43 ('独立就地升级检测到旧实例仍在运行（root=' + [string]$hj.root + '）；请先停止再安装；零写入')
+                FailSelfCheck 'instance-running' 43 ('独立就地升级检测到旧实例仍在运行（root=' + [string]$hj.root + '）；请先运行 scripts\stop.bat，或 memory mcp stop plugin-glm，再重新安装；零写入')
             } else {
                 Warn ('port ' + $Port + ' is responding (other service); standalone/preseed install continues with warning')
             }
@@ -514,6 +575,421 @@ Step 'self-check passed (8 items, read-only)'
 if ($SelfCheckOnly) {
     $okObj = [ordered]@{ ok = $true; stage = 'self-check'; exitCode = 0; detail = 'all checks passed (read-only)' }
     Write-Host ($okObj | ConvertTo-Json -Compress -Depth 4)
+    exit 0
+}
+
+# -------- F6：宿主写入（Node 或 PowerShell 兜底，文本级插入保留其余字节） --------
+function Get-HostHomeDir {
+    $h = Get-ProcessEnv 'USERPROFILE'
+    if (-not $h) { $h = Get-ProcessEnv 'HOME' }
+    if (-not $h) { try { $h = [Environment]::GetFolderPath('UserProfile') } catch { } }
+    return $h
+}
+function Get-HostOpenCodeJsonPath {
+    $h = Get-HostHomeDir
+    if (-not $h) { return '' }
+    return (Join-Path (Join-Path (Join-Path $h '.config') 'opencode') 'opencode.json')
+}
+function Get-HostSkillMdPath {
+    $h = Get-HostHomeDir
+    if (-not $h) { return '' }
+    return (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $h '.config') 'opencode') 'skills') '工程工具') 'plugin-glm\SKILL.md')
+}
+function Write-TextAtomicUtf8([string]$Path, [string]$Text, [bool]$WithBom) {
+    $enc = New-Object System.Text.UTF8Encoding($WithBom)
+    $tmp = $Path + '.tmp-' + ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+    [System.IO.File]::WriteAllText($tmp, $Text, $enc)
+    if ([System.IO.File]::Exists($Path)) {
+        try { [System.IO.File]::Replace($tmp, $Path, $null) }
+        catch { Move-Item -LiteralPath $tmp -Destination $Path -Force }
+    } else { Move-Item -LiteralPath $tmp -Destination $Path -Force }
+}
+function Find-JsonContainerEnd([string]$s, [int]$openIdx) {
+    $o = $s[$openIdx]
+    $closer = [char]125
+    if ($o -eq [char]91) { $closer = [char]93 }
+    $depth = 0; $inStr = $false; $esc = $false
+    for ($i = $openIdx; $i -lt $s.Length; $i++) {
+        $ch = $s[$i]
+        if ($inStr) {
+            if ($esc) { $esc = $false; continue }
+            if ($ch -eq [char]92) { $esc = $true; continue }
+            if ($ch -eq [char]34) { $inStr = $false }
+            continue
+        }
+        if ($ch -eq [char]34) { $inStr = $true; continue }
+        if ($ch -eq $o) { $depth++ }
+        elseif ($ch -eq $closer) { $depth--; if ($depth -eq 0) { return $i } }
+    }
+    return -1
+}
+function Skip-JsonWs([string]$s, [int]$i) {
+    while ($i -lt $s.Length -and [char]::IsWhiteSpace($s[$i])) { $i++ }
+    return $i
+}
+# 扫描对象直接成员（字符串感知，跳过转义与嵌套），返回 @{ name; valueStart; valueEnd } 列表或 $null(结构非法)
+function Find-JsonMembers([string]$s, [int]$objOpen) {
+    $objClose = Find-JsonContainerEnd $s $objOpen
+    if ($objClose -lt 0) { return $null }
+    $out = New-Object System.Collections.Generic.List[object]
+    $i = $objOpen + 1
+    while ($true) {
+        $i = Skip-JsonWs $s $i
+        if ($i -ge $objClose) { break }
+        if ($s[$i] -eq [char]44) { $i++; continue }
+        if ($s[$i] -ne [char]34) { return $null }
+        $ks = $i
+        $j = $i + 1; $esc = $false
+        while ($j -lt $s.Length) {
+            $ch = $s[$j]
+            if ($esc) { $esc = $false; $j++; continue }
+            if ($ch -eq [char]92) { $esc = $true; $j++; continue }
+            if ($ch -eq [char]34) { break }
+            $j++
+        }
+        if ($j -ge $s.Length) { return $null }
+        $nm = $s.Substring($ks + 1, $j - $ks - 1)
+        $i = Skip-JsonWs $s ($j + 1)
+        if ($i -ge $s.Length -or $s[$i] -ne [char]58) { return $null }
+        $i = Skip-JsonWs $s ($i + 1)
+        if ($i -ge $s.Length) { return $null }
+        $vs = $i
+        $ch0 = $s[$i]
+        if ($ch0 -eq [char]123 -or $ch0 -eq [char]91) {
+            $e = Find-JsonContainerEnd $s $i
+            if ($e -lt 0) { return $null }
+            $ve = $e + 1
+        } elseif ($ch0 -eq [char]34) {
+            $j2 = $i + 1; $esc2 = $false
+            while ($j2 -lt $s.Length) {
+                $c2 = $s[$j2]
+                if ($esc2) { $esc2 = $false; $j2++; continue }
+                if ($c2 -eq [char]92) { $esc2 = $true; $j2++; continue }
+                if ($c2 -eq [char]34) { break }
+                $j2++
+            }
+            if ($j2 -ge $s.Length) { return $null }
+            $ve = $j2 + 1
+        } else {
+            $j3 = $i
+            while ($j3 -lt $objClose) {
+                $c3 = $s[$j3]
+                if ($c3 -eq [char]44 -or $c3 -eq [char]125) { break }
+                $j3++
+            }
+            $ve = $j3
+        }
+        $veTrim = $ve
+        while ($veTrim -gt $vs -and [char]::IsWhiteSpace($s[$veTrim - 1])) { $veTrim-- }
+        $out.Add(@{ name = $nm; start = $ks; valueStart = $vs; valueEnd = $veTrim })
+        $i = $ve
+    }
+    return $out
+}
+function Get-JsonMember([string]$s, [int]$objOpen, [string]$wantName) {
+    $ms = Find-JsonMembers $s $objOpen
+    if ($null -eq $ms) { return $null }
+    foreach ($m in $ms) { if ($m.name -eq $wantName) { return $m } }
+    return $null
+}
+# 文本级插入/原地替换：四种情形（mcp 不存在[顶层空/非空] / mcp={} / mcp 有其他条目 / plugin-glm 已存在）
+# 写前校验三项：ConvertFrom-Json 成功、mcp.plugin-glm 存在、其余片段逐字节相等；失败不写。
+function Merge-HostOpenCode([string]$orig, [string]$entryText, [string]$entryName) {
+    $i = 0
+    while ($i -lt $orig.Length -and [char]::IsWhiteSpace($orig[$i])) { $i++ }
+    if ($i -ge $orig.Length -or $orig[$i] -ne [char]123) { return @{ ok = $false; reason = 'root-not-object' } }
+    $rootOpen = $i
+    $rootClose = Find-JsonContainerEnd $orig $rootOpen
+    if ($rootClose -lt 0) { return @{ ok = $false; reason = 'root-unclosed' } }
+    $mcp = Get-JsonMember $orig $rootOpen 'mcp'
+    $mode = ''
+    $cand = $null
+    $insAt = -1; $insLen = 0
+    if ($null -eq $mcp) {
+        $inner = $orig.Substring($rootOpen + 1, $rootClose - $rootOpen - 1).Trim()
+        $insAt = $rootClose
+        $mcpText = '"mcp": {' + $entryText + '}'
+        if ($inner.Length -eq 0) { $cand = $orig.Substring(0, $insAt) + $mcpText + $orig.Substring($insAt); $mode = 'insert-mcp-empty-root' }
+        else { $cand = $orig.Substring(0, $insAt) + ', ' + $mcpText + $orig.Substring($insAt); $mode = 'insert-mcp-nonempty-root' }
+    } else {
+        if ($mcp.valueStart -ge $orig.Length -or $orig[$mcp.valueStart] -ne [char]123) { return @{ ok = $false; reason = 'mcp-not-object' } }
+        $mcpOpen = $mcp.valueStart
+        $mcpClose = Find-JsonContainerEnd $orig $mcpOpen
+        if ($mcpClose -lt 0) { return @{ ok = $false; reason = 'mcp-unclosed' } }
+        $pg = Get-JsonMember $orig $mcpOpen $entryName
+        if ($pg) {
+            $colon = $entryText.IndexOf(':')
+            $valText = $entryText.Substring($colon + 1).Trim()
+            $insAt = $pg.valueStart
+            $insLen = $pg.valueEnd - $pg.valueStart
+            $cand = $orig.Substring(0, $insAt) + $valText + $orig.Substring($pg.valueEnd)
+            $mode = 'replace-entry'
+        } else {
+            $inner2 = $orig.Substring($mcpOpen + 1, $mcpClose - $mcpOpen - 1).Trim()
+            $insAt = $mcpClose
+            if ($inner2.Length -eq 0) { $cand = $orig.Substring(0, $insAt) + $entryText + $orig.Substring($insAt); $mode = 'insert-entry-empty-mcp' }
+            else { $cand = $orig.Substring(0, $insAt) + ', ' + $entryText + $orig.Substring($insAt); $mode = 'insert-entry-nonempty-mcp' }
+        }
+    }
+    # ① ConvertFrom-Json 成功
+    try { $cj = $cand | ConvertFrom-Json } catch { return @{ ok = $false; reason = 'candidate-parse-failed' } }
+    # ② mcp.plugin-glm 存在
+    try {
+        if (-not $cj.mcp) { return @{ ok = $false; reason = 'candidate-no-mcp' } }
+        if (-not ($cj.mcp.PSObject.Properties.Name -contains $entryName)) { return @{ ok = $false; reason = 'candidate-entry-missing' } }
+    } catch { return @{ ok = $false; reason = 'candidate-entry-check-failed' } }
+    # ③ 除改动片段外其余字节相等
+    if ($insAt -ge 0) {
+        $headLen = $insAt
+        if ($headLen -gt 0 -and $cand.Substring(0, $headLen) -ne $orig.Substring(0, $headLen)) { return @{ ok = $false; reason = 'prefix-changed' } }
+        $tailOrig = $orig.Substring($insAt + $insLen)
+        if (-not $cand.EndsWith($tailOrig)) { return @{ ok = $false; reason = 'suffix-changed' } }
+    }
+    return @{ ok = $true; text = $cand; mode = $mode }
+}
+function Write-HostOpenCodeFallback([string]$stamp) {
+    $p = Get-HostOpenCodeJsonPath
+    if (-not $p) { return @{ ok = $false; reason = 'no-home' } }
+    $bind = Get-BindConfig
+    $h = [string]$bind.Host
+    if ($h -eq '::1') { $h = '[::1]' }
+    $url = 'http://' + $h + ':' + [int]$bind.Port + '/mcp'
+    $entryText = '"plugin-glm": {"type":"remote","url":"' + $url + '","enabled":true}'
+    $dir = Split-Path -Parent $p
+    if ($dir -and -not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+    if (-not [System.IO.File]::Exists($p)) {
+        $text = "{`n  `"mcp`": {`n    " + $entryText + "`n  }`n}`n"
+        try { $null = $text | ConvertFrom-Json } catch { return @{ ok = $false; reason = 'candidate-parse-new' } }
+        Write-TextAtomicUtf8 $p $text $false
+        return @{ ok = $true; mode = 'created' }
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($p)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $off = 0
+    if ($hasBom) { $off = 3 }
+    $origText = [System.Text.Encoding]::UTF8.GetString($bytes, $off, $bytes.Length - $off)
+    try { $null = $origText | ConvertFrom-Json } catch { return @{ ok = $false; reason = 'source-parse-failed(JSONC)' } }
+    $ready = Merge-HostOpenCode $origText $entryText 'plugin-glm'
+    if (-not $ready.ok) { return @{ ok = $false; reason = $ready.reason } }
+    $bak = $p + '.bak-' + $stamp
+    if (-not [System.IO.File]::Exists($bak)) { [System.IO.File]::Copy($p, $bak, $false) }
+    Write-TextAtomicUtf8 $p $ready.text $hasBom
+    return @{ ok = $true; mode = $ready.mode }
+}
+function Write-HostSkillFallback([string]$stamp) {
+    $src = Join-Path $TargetDir 'programfiles\skills\plugin-glm\SKILL.md'
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { $src = Join-Path $Root 'programfiles\skills\plugin-glm\SKILL.md' }
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { return @{ ok = $false; reason = 'skill-source-missing' } }
+    $dst = Get-HostSkillMdPath
+    if (-not $dst) { return @{ ok = $false; reason = 'no-home' } }
+    $dir = Split-Path -Parent $dst
+    if ($dir -and -not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+    if ([System.IO.File]::Exists($dst)) {
+        $bak = $dst + '.bak-' + $stamp
+        if (-not [System.IO.File]::Exists($bak)) { [System.IO.File]::Copy($dst, $bak, $false) }
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($src)
+    [System.IO.File]::WriteAllBytes($dst, $bytes)
+    return @{ ok = $true }
+}
+# F9：从 mcp 对象文本中移除指定条目（保留其余成员字节；正确处理前后逗号）
+function Remove-JsonMemberText([string]$s, [int]$objOpen, [string]$wantName) {
+    $m = Get-JsonMember $s $objOpen $wantName
+    if (-not $m) { return @{ ok = $true; text = $s; found = $false } }
+    $mStart = [int]$m.start
+    $mEnd = [int]$m.valueEnd
+    $i = $mEnd
+    while ($i -lt $s.Length -and [char]::IsWhiteSpace($s[$i])) { $i++ }
+    if ($i -lt $s.Length -and $s[$i] -eq [char]44) {
+        $j = $i + 1
+        while ($j -lt $s.Length -and [char]::IsWhiteSpace($s[$j])) { $j++ }
+        $newText = $s.Substring(0, $mStart) + $s.Substring($j)
+    } else {
+        $k = $mStart - 1
+        while ($k -ge 0 -and [char]::IsWhiteSpace($s[$k])) { $k-- }
+        if ($k -ge 0 -and $s[$k] -eq [char]44) {
+            $newText = $s.Substring(0, $k) + $s.Substring($mEnd)
+        } else {
+            $newText = $s.Substring(0, $mStart) + $s.Substring($mEnd)
+        }
+    }
+    return @{ ok = $true; text = $newText; found = $true }
+}
+# F9：从备份读取安装前 plugin-glm 条目的原始文本（"plugin-glm": <rawValue>）
+function Get-JsonMemberRawEntry([string]$s, [string]$wantName) {
+    $i = 0
+    while ($i -lt $s.Length -and [char]::IsWhiteSpace($s[$i])) { $i++ }
+    if ($i -ge $s.Length -or $s[$i] -ne [char]123) { return $null }
+    $rootOpen = $i
+    $mcp = Get-JsonMember $s $rootOpen 'mcp'
+    if (-not $mcp) { return $null }
+    if ($mcp.valueStart -ge $s.Length -or $s[$mcp.valueStart] -ne [char]123) { return $null }
+    $pg = Get-JsonMember $s $mcp.valueStart $wantName
+    if (-not $pg) { return $null }
+    $rawVal = $s.Substring($pg.valueStart, $pg.valueEnd - $pg.valueStart)
+    return ('"' + $wantName + '": ' + $rawVal)
+}
+function Remove-HostOpenCodeEntry([string]$bakPath) {
+    $p = Get-HostOpenCodeJsonPath
+    if (-not $p -or -not [System.IO.File]::Exists($p)) { return @{ ok = $true; reason = 'no-host-file' } }
+    $bytes = [System.IO.File]::ReadAllBytes($p)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $off = 0
+    if ($hasBom) { $off = 3 }
+    $text0 = [System.Text.Encoding]::UTF8.GetString($bytes, $off, $bytes.Length - $off)
+    try { $cj0 = $text0 | ConvertFrom-Json } catch { return @{ ok = $false; reason = 'host-json-unparsable' } }
+    $i = 0
+    while ($i -lt $text0.Length -and [char]::IsWhiteSpace($text0[$i])) { $i++ }
+    if ($i -ge $text0.Length -or $text0[$i] -ne [char]123) { return @{ ok = $false; reason = 'host-root-not-object' } }
+    $rootOpen = $i
+    $mcp = Get-JsonMember $text0 $rootOpen 'mcp'
+    if (-not $mcp) { return @{ ok = $true; reason = 'no-mcp' } }
+    $mcpOpen = $mcp.valueStart
+    $hadEntry = [bool](Get-JsonMember $text0 $mcpOpen 'plugin-glm')
+    if (-not $hadEntry) { return @{ ok = $true; reason = 'no-entry' } }
+    $rm = Remove-JsonMemberText $text0 $mcpOpen 'plugin-glm'
+    if (-not $rm.ok) { return @{ ok = $false; reason = 'remove-failed' } }
+    $cand = $rm.text
+    try { $cj1 = $cand | ConvertFrom-Json } catch { return @{ ok = $false; reason = 'candidate-parse-failed' } }
+    try { if ($cj1.mcp -and ($cj1.mcp.PSObject.Properties.Name -contains 'plugin-glm')) { return @{ ok = $false; reason = 'entry-still-present' } } } catch { }
+    # 条目级还原：仅当安装前备份确有该条目时按备份条目文本还原（不整文件还原）
+    if ($bakPath -and [System.IO.File]::Exists($bakPath)) {
+        try {
+            $bkBytes = [System.IO.File]::ReadAllBytes($bakPath)
+            $bkOff = 0
+            if ($bkBytes.Length -ge 3 -and $bkBytes[0] -eq 0xEF -and $bkBytes[1] -eq 0xBB -and $bkBytes[2] -eq 0xBF) { $bkOff = 3 }
+            $bkText = [System.Text.Encoding]::UTF8.GetString($bkBytes, $bkOff, $bkBytes.Length - $bkOff)
+            $rawEntry = Get-JsonMemberRawEntry $bkText 'plugin-glm'
+            if ($rawEntry) {
+                $mg = Merge-HostOpenCode $cand $rawEntry 'plugin-glm'
+                if ($mg.ok) { $cand = $mg.text } else { return @{ ok = $false; reason = ('restore-entry-failed:' + $mg.reason) } }
+            }
+        } catch { }
+    }
+    Write-TextAtomicUtf8 $p $cand $hasBom
+    return @{ ok = $true; reason = 'restored-or-removed' }
+}
+function Restore-HostSkill([string]$stamp) {
+    $dst = Get-HostSkillMdPath
+    if (-not $dst) { return @{ ok = $true; reason = 'no-home' } }
+    if (-not [System.IO.File]::Exists($dst)) { return @{ ok = $true; reason = 'no-skill' } }
+    $bak = $dst + '.bak-' + $stamp
+    if ($stamp -and [System.IO.File]::Exists($bak)) {
+        [System.IO.File]::Copy($bak, $dst, $true)
+        return @{ ok = $true; reason = 'restored-from-backup' }
+    }
+    try { [System.IO.File]::Delete($dst) } catch { return @{ ok = $false; reason = 'skill-delete-failed' } }
+    return @{ ok = $true; reason = 'deleted' }
+}
+
+# -------- F9：-Uninstall（三态受管判定 + 白名单清理 + 宿主条目级还原；-DryRun 零写入预览） --------
+if ($Uninstall) {
+    function FailUninstall([string]$code, [string]$detail, [int]$exitCode = 6, [string]$nextAction = '') {
+        $obj = [ordered]@{ ok = $false; stage = 'uninstall'; errorCode = $code; exitCode = $exitCode; detail = $detail; nextAction = $nextAction }
+        if ($detail) { Write-Host ('[ERROR] ' + $detail) -ForegroundColor Red }
+        Write-Host ($obj | ConvertTo-Json -Compress -Depth 4)
+        exit $exitCode
+    }
+    if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) { FailUninstall 'target-missing' ('未找到已安装目录：' + $TargetDir) 6 }
+    try {
+        $tdiU = New-Object System.IO.DirectoryInfo($TargetDir)
+        if (($tdiU.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { FailUninstall 'target-is-reparse' '目标是 junction/符号链接，拒绝卸载' 6 }
+    } catch { }
+    # ① 先判实例运行中（exit 43）
+    $bindU = Get-BindConfig
+    if (Test-TcpListening ([string]$bindU.Host) ([int]$bindU.Port)) {
+        $hjU = Get-HealthJson ([string]$bindU.Host) ([int]$bindU.Port)
+        if ($hjU -and [string]$hjU.plugin -eq 'plugin-glm' -and $hjU.root -and (Same-Path ([string]$hjU.root) $TargetDir)) {
+            FailUninstall 'instance-running' ('实例正在运行（pid=' + [string]$hjU.pid + '）；请先运行 scripts\stop.bat 或 memory mcp stop plugin-glm') 43 '停止实例后重试 -Uninstall'
+        }
+    }
+    # ② 三态受管判定
+    $markerPathU = Join-Path $TargetDir '.preseed.json'
+    $hasPreseedU = Test-Path -LiteralPath $markerPathU -PathType Leaf
+    if ($AlmCapable) {
+        $insU = Invoke-Memory @('mcp', 'inspect', '--json', '--data-dir', $DataDirFull) 15
+        if ($insU.Code -ne 0 -or -not $insU.Text) { FailUninstall 'inspect-failed' ('ALM inspect 失败/超时（exit ' + $insU.Code + '）；状态不明，拒绝卸载') 6 '修复 ALM 后重试；或 memory mcp uninstall plugin-glm' }
+        $ijU = Try-ParseJson $insU.Text
+        if (-not $ijU) { FailUninstall 'inspect-unparsable' 'ALM inspect 输出不可解析；状态不明，拒绝卸载' 6 'memory mcp uninstall plugin-glm' }
+        $regInstalledU = $false
+        try { if ($ijU.registry -and $ijU.registry.installed -eq $true) { $regInstalledU = $true } } catch { }
+        if ($regInstalledU) { FailUninstall 'managed-by-alm' '该 target 由 ALM 托管/已 adopt；拒绝直接卸载，请用 memory mcp uninstall plugin-glm' 6 'memory mcp uninstall plugin-glm' }
+        # 未 adopt 的预留/独立安装 → 允许清理
+    } else {
+        if (-not $hasPreseedU) {
+            $mfU = Join-Path $TargetDir 'mcp-plugin.json'
+            if (Test-Path -LiteralPath $mfU -PathType Leaf) { FailUninstall 'managed-or-unknown' '无 .preseed.json（疑似受管安装/状态不明）→ 默认拒绝；ALM 可用时请用 memory mcp uninstall plugin-glm' 6 'memory mcp uninstall plugin-glm' }
+            FailUninstall 'state-unknown' '无 .preseed.json 且 manifest 无效；默认拒绝（状态不明不删）' 6 ''
+        }
+    }
+    # ③ 读取 marker（hostWriteMode/backupStamp）并计算清理清单（白名单 + 不跟随链接 + 保留 config.json/output/profile）
+    $mkU = $null
+    if ($hasPreseedU) { try { $mkU = Get-Content -LiteralPath $markerPathU -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $mkU = $null } }
+    $hostModeU = ''
+    $stampU = ''
+    if ($mkU) {
+        if ($mkU.PSObject.Properties.Name -contains 'hostWriteMode') { $hostModeU = [string]$mkU.hostWriteMode }
+        if ($mkU.PSObject.Properties.Name -contains 'backupStamp') { $stampU = [string]$mkU.backupStamp }
+    }
+    $targetCanon = Full-Path $TargetDir
+    $delFilesU = New-Object System.Collections.Generic.List[string]
+    foreach ($fU in @('package.json', 'config.example.json', 'install.ps1', 'install.bat', 'README.md', 'mcp-plugin.json', '.preseed.json')) {
+        $fpU = Join-Path $TargetDir $fU
+        if (Test-Path -LiteralPath $fpU -PathType Leaf) { $delFilesU.Add((Full-Path $fpU)) }
+    }
+    function Add-DirFilesSafe([string]$dirAbs) {
+        if (-not (Test-Path -LiteralPath $dirAbs -PathType Container)) { return }
+        try {
+            $di = New-Object System.IO.DirectoryInfo($dirAbs)
+            if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+        } catch { return }
+        foreach ($it in @(Get-ChildItem -LiteralPath $dirAbs -Force -ErrorAction SilentlyContinue)) {
+            if ($it.PSIsContainer) { Add-DirFilesSafe $it.FullName }
+            else {
+                $fp2 = Full-Path $it.FullName
+                if ((Norm-Path $fp2).StartsWith((Norm-Path $targetCanon) + '\')) { $script:delFilesU.Add($fp2) }
+            }
+        }
+    }
+    foreach ($dU in @('scripts', 'programfiles')) { Add-DirFilesSafe (Join-Path $TargetDir $dU) }
+    $hostPlanU = 'none'
+    if ($hostModeU -eq 'node' -or $hostModeU -eq 'pwsh') { $hostPlanU = $hostModeU }
+    if ($DryRun) {
+        foreach ($df in $delFilesU) { Step ('would delete: ' + $df) }
+        if ($hostPlanU -ne 'none') { Step ('would clean host (item-level opencode.json + SKILL.md file-level), hostWriteMode=' + $hostPlanU + ' stamp=' + $stampU) } else { Step 'host cleanup skipped (hostWriteMode=none/missing)' }
+        Step 'kept: config.json, output/ (incl. profile.json, tasks.json), Chrome profile'
+        $prevObj = [ordered]@{ ok = $true; stage = 'uninstall'; dryRun = $true; wouldDeleteFiles = $delFilesU.Count; hostWriteMode = $hostPlanU }
+        Write-Host ($prevObj | ConvertTo-Json -Compress -Depth 4)
+        exit 0
+    }
+    $removedU = 0
+    $failedU = New-Object System.Collections.Generic.List[string]
+    foreach ($df in $delFilesU) {
+        try { [System.IO.File]::Delete($df); $removedU++ } catch { $failedU.Add($df) }
+    }
+    # 清理空目录（仅 scripts/programfiles 子树；保留 output/config.json）
+    foreach ($dU in @('scripts', 'programfiles')) {
+        $baseD = Join-Path $TargetDir $dU
+        if (Test-Path -LiteralPath $baseD -PathType Container) {
+            $allD = @(Get-ChildItem -LiteralPath $baseD -Recurse -Directory -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)
+            $allD += @(Get-Item -LiteralPath $baseD)
+            foreach ($dd in $allD) {
+                try { if (@(Get-ChildItem -LiteralPath $dd.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) { [System.IO.Directory]::Delete($dd.FullName, $false) } } catch { }
+            }
+        }
+    }
+    $hostResultU = 'skipped'
+    if ($hostPlanU -ne 'none') {
+        $ocBakU = ''
+        $ocPathU = Get-HostOpenCodeJsonPath
+        if ($ocPathU -and $stampU) { $ocBakU = $ocPathU + '.bak-' + $stampU }
+        $rOc = Remove-HostOpenCodeEntry $ocBakU
+        $rSk = Restore-HostSkill $stampU
+        $hostResultU = 'openCode=' + $(if ($rOc.ok) { $rOc.reason } else { 'FAIL:' + $rOc.reason }) + '; skill=' + $(if ($rSk.ok) { $rSk.reason } else { 'FAIL:' + $rSk.reason })
+    }
+    $outU = [ordered]@{ ok = ($failedU.Count -eq 0); stage = 'uninstall'; removedFiles = $removedU; failedFiles = $failedU.Count; hostWriteMode = $hostPlanU; hostResult = $hostResultU; kept = 'config.json,output/' }
+    Write-Host ($outU | ConvertTo-Json -Compress -Depth 4)
+    if ($failedU.Count -gt 0) { exit 1 }
     exit 0
 }
 
@@ -571,14 +1047,54 @@ if ($IsManagedMode) {
 }
 
 # -------- 独立/预置模式 --------
-$argList = @('mcp', 'install', '--data-dir', $DataDirFull, '--dir', $Root, '--agents', 'opencode', '--yes', '--force', '--json')
-if ($AlmCapable) {
+# F2：委托失败分类（ALM 1.5.14 cliExitCode 映射表：0 成功 / 3 网络瞬时 / 4 完整性 / 5 安装器 / 6 实例状态 / 7 确认 / 8 安全准入 / 9 健康 / 2 未知）
+function Get-LastStructuredJson([string]$text) {
+    if (-not $text) { return $null }
+    $lines = @($text -split "`r?`n" | Where-Object { $_.Trim() })
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        $ln = $lines[$i].Trim()
+        if (-not $ln.StartsWith('{')) { continue }
+        try { return ($ln | ConvertFrom-Json) } catch { }
+    }
+    return $null
+}
+if ($AlmCapable -and -not $ForcePreseed) {
     Step 'agent-local-memory 1.5.13+ detected with required capabilities; delegating managed install'
+    $argList = @('mcp', 'install', '--data-dir', $DataDirFull, '--dir', $Root, '--agents', 'opencode', '--yes', '--force', '--json')
     if ($DryRun) { $argList += '--dry-run' }
-    $res = Invoke-Memory $argList
-    if ($res.Text) { Line $res.Text }
-    if ($res.Code -ne 0) { exit $res.Code }
-    exit 0
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        $res = Invoke-Memory $argList
+        if ($res.Text) { Line $res.Text }
+        $code = [int]$res.Code
+        if ($code -eq 0) { exit 0 }
+        $json = Get-LastStructuredJson $res.Text
+        $hasJson = ($null -ne $json)
+        $isTimeout = ($code -eq 124) -or ($res.Text -match 'timed out')
+        # 瞬时白名单：exit 3（网络/超时/限流）、进程崩溃/命令不存在（非 0 且无结构化 JSON）、调用超时（杀任务）
+        $isTransient = ($code -eq 3) -or $isTimeout -or (-not $hasJson)
+        if ($isTransient) {
+            if ($attempt -eq 1) {
+                $why = ''
+                if ($isTimeout) { $why = '，超时' }
+                Warn ('ALM 委托瞬时失败（exit ' + $code + $why + '）；重试一次')
+                continue
+            }
+            if ($isTimeout) { Warn 'ALM 委托两次超时；已停止任务并回退独立预置（preseed）' }
+            else { Warn ('ALM 委托重试仍失败（exit ' + $code + '）；回退独立预置（preseed）完成安装') }
+            break
+        }
+        # 正当失败（exit 4-9）与未知码：不回退，传播错误并给 -ForcePreseed 逃生口
+        if ($code -ge 4 -and $code -le 9) {
+            Write-Host ('[ERROR] ALM 委托失败（exit ' + $code + '）；不回退。请停止实例/处理确认后重试，或使用 -ForcePreseed 强制独立安装') -ForegroundColor Red
+            exit $code
+        }
+        Write-Host ('[ERROR] ALM 委托返回未知码（exit ' + $code + '）；不回退。请检查 ALM 状态后重试，或使用 -ForcePreseed 强制独立安装') -ForegroundColor Red
+        exit $code
+    }
+} elseif ($ForcePreseed) {
+    Step 'ForcePreseed: 跳过 ALM 委托，直接进入独立预置（preseed）分支；其余闸门保留'
 }
 
 if ($DryRun) {
@@ -591,6 +1107,7 @@ if ($DryRun) {
     }
     Step 'would ensure target\config.json (from config.example.json, keep existing)'
     Step ('would write ' + (Join-Path $TargetDir '.preseed.json'))
+    if ($NoWriteMcp) { Step 'host writes skipped (-NoWriteMcp)' } else { Step 'would write host MCP config (opencode.json mcp.plugin-glm) + SKILL.md (Node; PowerShell text-insert fallback if Node missing)' }
     Step ('Node: ' + $NodeExe)
     Step ('Data dir: ' + $DataDirFull)
     Step ('Target:   ' + $TargetDir)
@@ -609,10 +1126,57 @@ function Test-TargetReadyForPreseed {
     $entries = @(Get-ChildItem -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue)
     if ($entries.Count -eq 0) { return $true }
     if (Test-Path -LiteralPath $preseedMarker -PathType Leaf) { return $true }
+    # F4：合法旧装（target\mcp-plugin.json 可解析且 id=plugin-glm）允许就地升级
+    $tmf = Join-Path $TargetDir 'mcp-plugin.json'
+    if (Test-Path -LiteralPath $tmf -PathType Leaf) {
+        try {
+            $tj = Get-Content -LiteralPath $tmf -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($tj -and [string]$tj.id -eq 'plugin-glm') { return $true }
+        } catch { }
+    }
     return $false
 }
 if (-not (Test-TargetReadyForPreseed)) {
     Fail ('target-exists-unmanaged: ' + $TargetDir + ' exists without .preseed.json; refusing to overwrite') 6
+}
+# F4：识别“manifest 就地升级”分支 + 版本比较防静默降级（-Force 仅解除降级拒绝，不越过实例/junction 等闸门）
+$targetMfUpgrade = $false
+$targetMfVersion = ''
+if ((Test-Path -LiteralPath $TargetDir) -and -not (Same-Path $Root $TargetDir)) {
+    $hasOldMarker = Test-Path -LiteralPath $preseedMarker -PathType Leaf
+    $tmfPath0 = Join-Path $TargetDir 'mcp-plugin.json'
+    if (-not $hasOldMarker -and (Test-Path -LiteralPath $tmfPath0 -PathType Leaf)) {
+        try {
+            $oldMf = Get-Content -LiteralPath $tmfPath0 -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($oldMf -and [string]$oldMf.id -eq 'plugin-glm') {
+                $targetMfUpgrade = $true
+                $targetMfVersion = [string]$oldMf.version
+            }
+        } catch { }
+    }
+}
+if ($targetMfUpgrade) {
+    $cmpVer = Compare-Semver $targetMfVersion $PkgVersion
+    if ($cmpVer -gt 0) {
+        if ($Force) {
+            Warn ('target 版本较新（' + $targetMfVersion + ' > ' + $PkgVersion + '）；-Force 只解除降级拒绝（其余闸门保留）')
+        } else {
+            Fail ('target-version-newer: target=' + $targetMfVersion + ' package=' + $PkgVersion + '；拒绝静默降级（确认可降级请传 -Force）') 6
+        }
+    } elseif ($cmpVer -lt 0) {
+        Step ('existing plugin-glm target detected (version ' + $targetMfVersion + ' -> ' + $PkgVersion + '); in-place upgrade allowed')
+    } else {
+        Step ('existing plugin-glm target detected (same version ' + $targetMfVersion + '); reinstall allowed')
+    }
+}
+# F4：realpath/reparse 防护（目标为 junction/符号链接 → 拒绝，不跟随）
+if (Test-Path -LiteralPath $TargetDir) {
+    try {
+        $tdi = New-Object System.IO.DirectoryInfo($TargetDir)
+        if (($tdi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Fail ('target-is-reparse: 目标是 junction/符号链接，拒绝写入：' + $TargetDir) 6
+        }
+    } catch { }
 }
 
 # 写入前快照：Chrome profile 参数必须原样复用（不得因升级清空）
@@ -706,30 +1270,80 @@ try {
     } else {
         Step 'target config.json exists (kept byte-for-byte; Chrome profile reused)'
     }
+    $markerMode = 'preseed'
+    if ($targetMfUpgrade) { $markerMode = 'standalone-upgrade' }
+    # 重装/升级重写 marker：保留既有 backupStamp 与 hostWriteMode（粘性字段，不丢）
+    $keepBackupStamp = ''
+    $keepHostMode = ''
+    if ($markerExistedBefore) {
+        try {
+            $oldMarkerObj = Get-Content -LiteralPath $preseedMarker -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($oldMarkerObj) {
+                if ($oldMarkerObj.PSObject.Properties.Name -contains 'backupStamp') { $keepBackupStamp = [string]$oldMarkerObj.backupStamp }
+                if ($oldMarkerObj.PSObject.Properties.Name -contains 'hostWriteMode') { $keepHostMode = [string]$oldMarkerObj.hostWriteMode }
+            }
+        } catch { }
+    }
     $marker = [ordered]@{
         schema = 1
         reservedFor = 'agent-local-memory'
         pluginId = 'plugin-glm'
+        mode = $markerMode
         version = $PkgVersion
         createdAt = (Get-Date).ToString('o')
         source = 'plugin-glm-installer'
         chromeProfileConfigPreserved = $true
     }
+    if ($keepBackupStamp) { $marker['backupStamp'] = $keepBackupStamp }
+    if ($keepHostMode) { $marker['hostWriteMode'] = $keepHostMode }
     $marker | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $preseedMarker -Encoding UTF8
     Step ('preseed marker written: ' + $preseedMarker)
 
-    # 独立模式仅在显式 -WriteMcp 时写宿主 MCP 配置/skill（默认零宿主写入）。
-    if ($WriteMcp) {
-        if ($NodeExe) {
-            try {
-                $skillOut = & $NodeExe (Join-Path $TargetDir 'scripts\install-skill.mjs') 2>&1
-                Step ('skill: ' + (@($skillOut) -join ';'))
-                $mcpOut = & $NodeExe (Join-Path $TargetDir 'scripts\install-mcp-config.mjs') 2>&1
-                Step ('MCP config: ' + (@($mcpOut) -join ';'))
-            } catch { Warn ('host config write failed: ' + $_.Exception.Message) }
-        } else { Warn 'Node unavailable; skipped -WriteMcp host config' }
+    # F6：独立安装默认写宿主 MCP 配置（opencode.json）+ 技能（SKILL.md）；-NoWriteMcp 显式退出；-WriteMcp 兼容 no-op。
+    $hostWriteMode = ''
+    if ($NoWriteMcp) {
+        Step 'host MCP config / skill skipped (-NoWriteMcp)'
     } else {
-        Step 'host MCP config / skill not written (use -WriteMcp explicitly if desired)'
+        $stampNow = $keepBackupStamp
+        if (-not $stampNow) { $stampNow = (Get-Date).ToString('yyyyMMdd-HHmmss') }
+        if ($NodeExe) {
+            $nodeHostOk = $true
+            try {
+                $skillOut = & $NodeExe (Join-Path $TargetDir 'scripts\install-skill.mjs') ('--stamp=' + $stampNow) 2>&1
+                Step ('skill: ' + (@($skillOut) -join ';'))
+                $mcpOut = & $NodeExe (Join-Path $TargetDir 'scripts\install-mcp-config.mjs') ('--stamp=' + $stampNow) 2>&1
+                Step ('MCP config: ' + (@($mcpOut) -join ';'))
+                if ($LASTEXITCODE -ne 0) { $nodeHostOk = $false }
+            } catch { $nodeHostOk = $false; Warn ('host config write failed via Node: ' + $_.Exception.Message) }
+            if ($nodeHostOk) { $hostWriteMode = 'node' }
+            else { Warn 'Node 宿主写入失败；保持既有 hostWriteMode（不降级）' }
+        } else {
+            # Node 不可用 → PowerShell 原生兜底（文本级插入 opencode.json；SKILL.md 复制带时间戳备份）
+            if ([string]$PSVersionTable.PSEdition -ne 'Desktop') {
+                Warn 'PowerShell 非 Desktop 版（pwsh）；跳过 PowerShell 兜底（不猜 PS7 语义）'
+            } else {
+                $ocRes = Write-HostOpenCodeFallback $stampNow
+                if ($ocRes.ok) { Step ('MCP config (PowerShell fallback): ' + $ocRes.mode) }
+                else { Warn ('PowerShell 兜底跳过 opencode.json（不写）：' + $ocRes.reason) }
+                $skRes = Write-HostSkillFallback $stampNow
+                if ($skRes.ok) { Step 'skill (PowerShell fallback): installed' }
+                else { Warn ('PowerShell 兜底跳过 SKILL.md（不写）：' + $skRes.reason) }
+                if ($ocRes.ok -or $skRes.ok) { $hostWriteMode = 'pwsh' }
+            }
+        }
+    }
+    # 仅在首次写宿主成功时落盘 backupStamp（已存在不覆盖）；hostWriteMode 粘性（仅 none/缺失 → node/pwsh，不下调）
+    if ($hostWriteMode) {
+        try {
+            $mkNow = Get-Content -LiteralPath $preseedMarker -Raw -Encoding UTF8 | ConvertFrom-Json
+            $mkObj = [ordered]@{}
+            foreach ($pp in $mkNow.PSObject.Properties) { $mkObj[$pp.Name] = $pp.Value }
+            if (-not $keepBackupStamp -and -not $mkObj.Contains('backupStamp')) { $mkObj['backupStamp'] = $stampNow }
+            $curMode = ''
+            if ($mkObj.Contains('hostWriteMode')) { $curMode = [string]$mkObj['hostWriteMode'] }
+            if (-not ($curMode -in @('node', 'pwsh'))) { $mkObj['hostWriteMode'] = $hostWriteMode }
+            $mkObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $preseedMarker -Encoding UTF8
+        } catch { Warn ('marker 回写 backupStamp/hostWriteMode 失败：' + $_.Exception.Message) }
     }
 } catch {
     $errMsg = [string]$_.Exception.Message
@@ -779,8 +1393,10 @@ try {
     $pkgT = Get-Content -LiteralPath (Join-Path $TargetDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([string]$mfT.version -ne [string]$pkgT.version -or [string]$pkgT.version -ne $PkgVersion -or [string]$mfT.id -ne 'plugin-glm') { $verifyErrors += 'version-or-id-mismatch' }
 } catch { $verifyErrors += 'version-read-failed' }
-if (-not $NodeExe) { $verifyErrors += 'node-missing' }
-else {
+if (-not $NodeExe) {
+    if ($AlmCapable -or $ForcePreseed) { Warn 'Node unavailable: skipped services syntax check (PowerShell host-write fallback path)' }
+    else { $verifyErrors += 'node-missing' }
+} else {
     & $NodeExe --check (Join-Path $TargetDir 'scripts\glm-mcp-server.mjs') *> $null
     if ($LASTEXITCODE -ne 0) { $verifyErrors += 'service-syntax-check-failed' }
 }
@@ -798,9 +1414,63 @@ if ($verifyErrors.Count -gt 0) {
     Write-Host ('[INFO] 下一步: 检查 Node 可用性与 ' + $TargetDir + ' 文件完整性；修复后重试安装（重复安装幂等），或手工移除该目录')
     exit 8
 }
+
+# -------- F7 + F8：ALM inspect（只读，≤15s，与合规自检合并一次调用）+ 静态合规自检（WARN 不阻断） --------
+# 独立安装不自动启动服务（无 -Start/自动启动分支；只写文件+宿主配置）。
+$inspectInfo = $null
+$inspectNote = ''
+if ($AlmCapable) {
+    $ins = Invoke-Memory @('mcp', 'inspect', '--json', '--data-dir', $DataDirFull) 15
+    if ($ins.Code -eq 0 -and $ins.Text) {
+        $ij = Try-ParseJson $ins.Text
+        if ($ij) { $inspectInfo = $ij; $inspectNote = 'inspect ok' }
+        else { $inspectNote = 'inspect 输出不可解析（视为 ALM 不支持检测）' }
+    } else {
+        $inspectNote = ('inspect 失败/超时（exit ' + $ins.Code + '；视为 ALM 不支持检测）')
+    }
+} else {
+    $inspectNote = 'ALM 过旧（<1.5.13）或缺失：跳过 inspect；给手动兜底'
+}
+
+$compliance = [ordered]@{ manifest = $false; marker = $false; host = 'not-applicable'; inspect = 'skipped' }
+try {
+    $cm = Get-Content -LiteralPath (Join-Path $TargetDir 'mcp-plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $compliance.manifest = ($cm -and [int]$cm.schema -eq 1 -and [string]$cm.id -eq 'plugin-glm' -and [string]$cm.version -eq $PkgVersion -and [string]$cm.pauseMode -and [string]$cm.pauseLevel)
+} catch { $compliance.manifest = $false }
+try {
+    $cmk = Get-Content -LiteralPath $preseedMarker -Raw -Encoding UTF8 | ConvertFrom-Json
+    $compliance.marker = ($cmk -and [int]$cmk.schema -eq 1 -and [string]$cmk.reservedFor -eq 'agent-local-memory' -and [string]$cmk.pluginId -eq 'plugin-glm')
+} catch { $compliance.marker = $false }
+if ($hostWriteMode -and -not $NoWriteMcp) {
+    try {
+        $hocPath = Get-HostOpenCodeJsonPath
+        $hoc = Get-Content -LiteralPath $hocPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $he = $null
+        if ($hoc -and $hoc.mcp) { $he = $hoc.mcp.PSObject.Properties['plugin-glm'].Value }
+        $compliance.host = if ($he -and [string]$he.type -eq 'remote' -and ([string]$he.url -match '/mcp$') -and $he.enabled -eq $true) { 'pass' } else { 'fail' }
+    } catch { $compliance.host = 'fail' }
+}
+if ($inspectInfo) { $compliance.inspect = if ($inspectInfo.adoptable -eq $true) { 'adoptable' } else { 'not-adoptable' } }
+$selfPass = ($compliance.manifest -eq $true -and $compliance.marker -eq $true -and $compliance.host -ne 'fail')
+$selfLabel = '合格'
+if (-not $selfPass) { $selfLabel = '不合格' }
+$selfResult = 'pass'
+if (-not $selfPass) { $selfResult = 'fail' }
+$selfObj = [ordered]@{ kind = 'compliance-selfcheck'; result = $selfResult; hostShape = $compliance.host; manifest = $compliance.manifest; marker = $compliance.marker; inspect = $compliance.inspect; note = $inspectNote }
+if ($selfPass) { Line ('标准自检：' + $selfLabel + '（宿主形状=' + $compliance.host + '）') } else { Warn ('标准自检：' + $selfLabel + '（不阻断安装；manifest=' + $compliance.manifest + ' marker=' + $compliance.marker + ' host=' + $compliance.host + '）') }
+Line ($selfObj | ConvertTo-Json -Compress -Depth 4)
+
 Line ''
 Line 'Done. Next:' -ForegroundColor Cyan
-Line ('  1. Run from preseed target: ' + (Join-Path $TargetDir 'scripts\start.bat') + ' -visible (first sign-in) or -mcp-bg (background).')
-Line ('  2. After agent-local-memory 1.5.13+ is available, adopt this reserved target via: memory mcp adopt --dir "' + $TargetDir + '" --agents opencode --yes')
-Line '  3. Existing Chrome profile config (config.json chromeProfileDir/profile.json) is preserved and reused.'
+if ($AlmCapable) {
+    Line '  1. ALM 可用 gui/cli 检测并托管启动：memory mcp inspect（预留目录检查）→ memory mcp adopt；或 ALM GUI 预留目录接管（立即托管启动）。'
+    if ($inspectNote -and -not $inspectInfo) { Line ('     [alarm] ' + $inspectNote) }
+    Line ('     若此前已手动启动实例（scripts\start.bat），adopt 前请先运行 ' + (Join-Path $TargetDir 'scripts\stop.bat') + '。')
+    Line ('     target: ' + $TargetDir)
+} else {
+    Line ('  1. 当前 ALM 不可用/过旧（<1.5.13，不支持自动检测）：手动兜底运行 ' + (Join-Path $TargetDir 'scripts\start.bat') + ' -mcp-bg（首次登录可 -visible）。')
+    Line '  2. 待 ALM 1.5.13+ 可用后：memory mcp inspect（预留目录检查）→ memory mcp adopt，或 ALM GUI 预留目录接管。'
+}
+Line '  3. 独立安装不自动启动服务；若已手动 start.bat，adopt 前请先 scripts\stop.bat。'
+Line '  4. Existing Chrome profile config (config.json chromeProfileDir/profile.json) is preserved and reused.'
 exit 0

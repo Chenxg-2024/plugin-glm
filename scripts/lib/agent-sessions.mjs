@@ -1296,6 +1296,14 @@ async function findReusableBlankPage(agentId) {
   return null;
 }
 
+// A21：会话已删除判定——仅当“导航落定后连续 3 次复核均同源空白、非登录/中间态（ready!=='loading'）”才判删除。
+// 任一采样落到会话页(hasCid)/登录页(loginVisible)/非 loading 中 → 不判删除（走瞬时/鉴权失败出口，防假失败）。
+export function isConfirmedConversationDeleted(samples) {
+  const arr = Array.isArray(samples) ? samples : [];
+  if (arr.length < 3) return false;
+  return arr.every((s) => s && s.sameHost === true && s.hasCid !== true && s.loginVisible !== true && s.ready !== 'loading');
+}
+
 export async function ensureAgentPage(agentId, options = {}) {
   const create = options.create !== false;
   const forceNew = !!options.forceNew;
@@ -1372,7 +1380,40 @@ export async function ensureAgentPage(agentId, options = {}) {
       }
       const latest = (await listTargets()).find((t) => t.id === page.id);
       if (!latest || !/chatglm\.cn/i.test(latest.url || '') || conversationIdFromUrl(latest.url) !== targetCid) {
+        // 记录 cid 打开后回落空白/首页：不凭单次 URL 快照判删除——有界复核（导航落定后再 3 次×700ms），
+        // 仍为空白且非登录/跳转中间态才判“原会话已删除”；登录页/中间态归既有瞬时/鉴权失败出口。
+        let deletedConfirmed = false;
+        if (latest && /chatglm\.cn/i.test(latest.url || '') && !conversationIdFromUrl(latest.url)) {
+          const samples = [];
+          let notDeleted = false;
+          for (let k = 0; k < 3; k++) {
+            await new Promise((r) => setTimeout(r, 700));
+            const lst = await listTargets();
+            const cur = lst.find((t) => t.id === page.id);
+            const u = String((cur && cur.url) || '');
+            if (!/chatglm\.cn/i.test(u) || /passport|signin|\/login/i.test(u)) { notDeleted = true; break; }
+            const hasCid = !!conversationIdFromUrl(u);
+            if (hasCid) { notDeleted = true; break; }
+            let loginVisible = false;
+            let ready = 'complete';
+            try {
+              const probeWs = (cur && cur.webSocketDebuggerUrl) || latest.webSocketDebuggerUrl;
+              const raw = await evaluate(probeWs, `JSON.stringify((() => { const loginVisible = [...document.querySelectorAll('.el-dialog, .el-overlay, [role="dialog"]')].some(el => (el.offsetWidth || el.offsetHeight) && /登录|注册|login|sign in/i.test((el.innerText || '').slice(0, 200))); return { loginVisible, ready: document.readyState }; })())`, 5);
+              const st = JSON.parse(raw || '{}');
+              loginVisible = st.loginVisible === true;
+              ready = String(st.ready || 'complete');
+            } catch { /* 探测失败按未知继续复核 */ }
+            if (loginVisible) { notDeleted = true; break; }
+            samples.push({ sameHost: true, hasCid: false, loginVisible: false, ready });
+          }
+          deletedConfirmed = !notDeleted && isConfirmedConversationDeleted(samples);
+        }
         try { await closeManagedTab(page.id); } catch { /* ignore */ }
+        if (deletedConfirmed) {
+          const gone = new Error('原会话已被删除或不存在（打开后回落到首页/空白页，复核 3 次仍空白）：' + String(targetCid || '').slice(0, 16));
+          gone.code = 'conversation-deleted';
+          throw gone;
+        }
         throw new Error('恢复会话失败：新页未落到记录会话，已拒绝写入');
       }
       const ready = await waitPageProbe(latest.webSocketDebuggerUrl, { timeoutSec: 15 });

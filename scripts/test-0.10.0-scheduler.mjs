@@ -679,9 +679,9 @@ try {
     });
     const colTask = await createTask({ taskId: 'col-stopped', agentId: 'agent-col', kind: 'ask', prompt: 'q-col', status: 'running', phase: 'recover-wait', conversationId: 'cid-col-1', cid: 'cid-col-1', userMsgBaseline: 1, assistantMsgBaseline: 1, latestBaseline: { userMsgBaseline: 1, assistantMsgBaseline: 1 }, errorCode: 'answer-stopped-real' });
     const colStarted = startRecoverCollector(colTask, { force: true });
-    const colFinished = await waitUntil(() => { const t = getTask('col-stopped'); return t && (t.status === 'done' || t.status === 'blocked'); }, 6000);
+    const colFinished = await waitUntil(() => { const t = getTask('col-stopped'); return t && (t.status === 'done' || t.status === 'blocked' || t.status === 'suspended'); }, 6000);
     const colOut = getTask('col-stopped');
-    ok('collector-stopped-debounce-regen-then-done', colStarted && colFinished && colOut.status === 'done' && colOut.result === 'COLLECTED-AFTER-REGEN' && colOut.deliveryState === 'available' && colOut.regenCount === 2 && Number(colOut.retryAttempts) === 2 && colRegens === 2 && colWaits === 3 && colSeen.every((s) => s.debounce === true && s.sec <= 120 && s.cid === 'cid-col-1') && colSeen[0].beforeAnswers === 1 && recoveryCollectingSnapshot().length === 0 && taskGateStats().active === gateBase, JSON.stringify({ colOut, colRegens, colWaits, colSeen, gate: taskGateStats(), collecting: recoveryCollectingSnapshot() }));
+    ok('collector-stopped-suspends-no-regen', colStarted && colFinished && colOut.status === 'suspended' && colOut.phase === 'suspended' && colOut.suspendReason === 'user-cancel' && colOut.deliveryState !== 'expired' && Number(colOut.regenCount || 0) === 0 && colRegens === 0 && colSeen.length >= 1 && colSeen.every((s) => s.debounce === true && s.sec <= 120 && s.cid === 'cid-col-1') && colSeen[0].beforeAnswers === 1 && recoveryCollectingSnapshot().length === 0 && taskGateStats().active === gateBase, JSON.stringify({ colOut: { s: colOut.status, ph: colOut.phase, sr: colOut.suspendReason, rc: colOut.regenCount }, colRegens, colWaits, colSeen, gate: taskGateStats(), collecting: recoveryCollectingSnapshot() }));
 
     let limRegens = 0; let limWaits = 0;
     configureRecoverCollectorTest({
@@ -692,10 +692,10 @@ try {
     });
     const limTask = await createTask({ taskId: 'col-limit', agentId: 'agent-col2', kind: 'ask', prompt: 'q-lim', status: 'running', phase: 'recover-wait', conversationId: 'cid-col-2', cid: 'cid-col-2', userMsgBaseline: 1, assistantMsgBaseline: 1, latestBaseline: { userMsgBaseline: 1, assistantMsgBaseline: 1 } });
     startRecoverCollector(limTask, { force: true });
-    const limFinished = await waitUntil(() => { const t = getTask('col-limit'); return t && t.status === 'blocked'; }, 6000);
+    const limFinished = await waitUntil(() => { const t = getTask('col-limit'); return t && (t.status === 'blocked' || t.status === 'suspended'); }, 6000);
     const limOut = getTask('col-limit');
     const limProbe = await probeBlockedTasksForScheduler(limOut, { force: true });
-    ok('collector-stopped-regen-limit-blocks', limFinished && limOut.status === 'blocked' && limOut.phase === 'blocked_runtime' && limOut.errorCode === 'answer-stopped' && limOut.regenCount === 2 && limRegens === 2 && limWaits === 3 && Number(limOut.retryAttempts || 0) <= 2 && /glm_cancel/.test(String(limOut.nextAction || '')) && limProbe.action === 'none' && recoveryCollectingSnapshot().length === 0, JSON.stringify({ limOut, limRegens, limWaits, limProbe }));
+    ok('collector-stopped-suspends-at-limit', limFinished && limOut.status === 'suspended' && limOut.phase === 'suspended' && limOut.suspendReason === 'user-cancel' && recoveryCollectingSnapshot().length === 0 && limProbe.action === 'none', JSON.stringify({ limOut: { s: limOut.status, ph: limOut.phase, sr: limOut.suspendReason }, limRegens, limWaits, limProbe }));
 
     configureRecoverCollectorTest(null);
     const backTask = await createTask({ taskId: 'col-backoff', agentId: 'agent-col3', kind: 'ask', prompt: 'q-b', status: 'running', phase: 'recover-wait', conversationId: 'cid-col-3', cid: 'cid-col-3', eligibleAt: new Date(Date.now() + 60000).toISOString() });
@@ -709,7 +709,7 @@ try {
     const cLimit = classifyTaskFailure(Object.assign(new Error('answer-stopped-limit：x'), { code: 'answer-stopped-limit' }), { phase: 'generating', conversationId: 'cid' });
     const cStop = classifyTaskFailure(Object.assign(new Error('回复已停止'), { code: 'answer-stopped-real' }), { phase: 'generating', conversationId: 'cid' });
     const cStoppedTimeout = classifyTaskFailure(Object.assign(new Error('等待回复超时'), { code: 'reply-timeout', phase: 'stopped' }), { phase: 'generating', conversationId: 'cid' });
-    ok('classify-failure-stopped-limit', cLimit.action === 'blocked' && cLimit.errorCode === 'answer-stopped' && cLimit.phase === 'blocked_runtime' && cStop.action === 'retry' && cStop.recoveryMode === 'collector' && cStoppedTimeout.recoveryMode === 'collector', JSON.stringify({ cLimit, cStop, cStoppedTimeout }));
+    ok('classify-failure-stopped-suspend', cLimit.action === 'suspend' && cLimit.errorCode === 'user-stopped' && cLimit.suspendReason === 'user-cancel' && cStop.action === 'suspend' && cStop.errorCode === 'user-stopped' && cStoppedTimeout.recoveryMode === 'collector', JSON.stringify({ cLimit, cStop, cStoppedTimeout }));
     const selfArgs = buildRunArgsFromTask({ taskId: 'sr-1', kind: 'self-review', agentId: 'plugin-self-review-x', instruction: 'ins', files: ['README.md'] });
     const askArgs = buildRunArgsFromTask({ taskId: 'ask-1', kind: 'ask', agentId: 'a', prompt: 'p' });
     ok('buildRunArgs-self-review-carries-taskId', selfArgs.name === 'glm_self_review' && selfArgs.args.taskId === 'sr-1' && selfArgs.args.instruction === 'ins' && askArgs.name === 'glm_ask' && askArgs.args.taskId === undefined && askArgs.args.prompt === 'p', JSON.stringify({ selfArgs, askArgs }));

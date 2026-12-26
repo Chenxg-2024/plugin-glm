@@ -14,6 +14,7 @@ import { readGuardState } from './lib/chrome-guard.mjs';
 import { adoptStartupPage } from './lib/tab-registry.mjs';
 import { recoverInterruptedTasks, readTasks, mutateTasks, healTaskStorageLockOnStartup, runLegacyBlockedMigration, taskCacheStats } from './lib/task-store.mjs';
 import { taskGateStats, resumeOrphanedTasks, resumeDoneApplies, reconcileTaskDelivery, patrolTasksAndSessions, localTaskIds, launchRecordedTask, probeBlockedTasksForScheduler, probeHealth } from './lib/server-tools.mjs';
+import { cleanupExpired as cleanupExpiredResults } from './lib/task-result-cache.mjs';
 import { startChromeKeepalive, chromeHealthLive, chromeKeepaliveTick } from './lib/chrome-lifecycle.mjs';
 import { dropPendingAllocations } from './lib/agent-sessions.mjs';
 import { startWatchdog, stopWatchdog } from './lib/idle-watchdog.mjs';
@@ -634,6 +635,7 @@ server.listen(PORT, HOST, async () => {
   // 0.11.1：暂停态启动不安排启动钩子，首次 resume 时再补启动（生产模式）。
   let backgroundHooksScheduled = false;
   const runBackgroundHooks = () => {
+    try { cleanupExpiredResults(); } catch { /* ignore */ }
     adoptRecordedTabs()
       .then(async () => {
         try {

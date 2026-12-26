@@ -286,6 +286,21 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       return (el && (el.offsetWidth || el.offsetHeight)) ? el : null;
     };
     const renameVisible = () => !!renameEl();
+    // A22（修订）：点击“重命名”前同步快照页面已有遮罩集合 preOwnedModals；点击后只给“新出现”的遮罩打 data-glm-owned
+    let preOwnedModals = null;
+    const markNewOwnedModals = () => {
+      let n = 0;
+      try {
+        const els = [...document.querySelectorAll('.el-overlay, .el-dialog, .el-dialog__wrapper, [role="dialog"]')];
+        for (const el of els) {
+          if (!el || (preOwnedModals && preOwnedModals.has(el))) continue;
+          try { if (el.getAttribute('data-glm-owned') !== '1') { el.setAttribute('data-glm-owned', '1'); n++; } } catch (e) { /* ignore */ }
+        }
+        if (n) window.__glmOwnedMarked = (Number(window.__glmOwnedMarked) || 0) + n;
+      } catch (e) { /* ignore */ }
+      return n;
+    };
+    const markOwnedRenameModal = () => markNewOwnedModals();
     const titleOfRow = (row) => row ? norm(row.getAttribute('aria-label') || row.innerText || '') : '';
     const allRows = () => [...document.querySelectorAll('.sidebar-recent__row')];
     const selectedRow = () => {
@@ -318,6 +333,33 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       }
       window.__glmRenameOwned = renameVisible();
       return !renameVisible();
+    };
+    // 灰屏救护：任何弹窗/遮罩仍在显示（rename 文本域没出现或关闭失败）都视为“卡死”，
+    // 先尝试 Esc/关闭/取消，仍不行就让页面 refresh（重载）——刷新即可清除残留遮罩（用户已知解法）。
+    const modalOverlayOpen = () => {
+      const els = [...document.querySelectorAll('.el-overlay, .el-dialog, .el-dialog__wrapper, .el-message-box, [role="dialog"]')];
+      return els.some((el) => {
+        if (!el || !(el.offsetWidth || el.offsetHeight)) return false;
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity === '' ? 1 : cs.opacity) === 0)) return false;
+        } catch (e) { /* ignore */ }
+        return true;
+      });
+    };
+    const closeAnyModal = async () => {
+      for (let round = 0; round < 3; round++) {
+        if (!modalOverlayOpen() && !renameVisible()) return true;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await sleep(150);
+        if (!modalOverlayOpen() && !renameVisible()) return true;
+        const closeBtn = document.querySelector('.el-dialog__headerbtn, .el-dialog__close, .conversation-rename__close, [aria-label="关闭"]');
+        if (closeBtn && (closeBtn.offsetWidth || closeBtn.offsetHeight)) { closeBtn.click(); await sleep(150); }
+        if (!modalOverlayOpen() && !renameVisible()) return true;
+        const cancelBtn = clickTextBtn(/^(取消|关闭)$/);
+        if (cancelBtn) { cancelBtn.click(); await sleep(150); }
+      }
+      return !modalOverlayOpen() && !renameVisible();
     };
     try {
       if (!expected && (!init.blank || document.querySelectorAll('.user-message-item').length > 0)) {
@@ -412,10 +454,14 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
         .find(el => /重命名/.test(el.innerText || ''));
       if (!item) return JSON.stringify({ ok: false, error: 'no-rename-item' });
       window.__glmRenameOwned = true;
+      window.__glmOwnedMarked = 0;
+      // A22：快照与点击同一同步块（中间无 await），只标记点击后新出现的遮罩
+      preOwnedModals = new Set([...document.querySelectorAll('.el-overlay, .el-dialog, .el-dialog__wrapper, [role="dialog"]')]);
       item.click();
-      await sleep(750);
-      const ta = renameEl();
-      if (!ta) return JSON.stringify({ ok: false, error: 'no-rename-input' });
+      let ta = null;
+      for (let i = 0; i < 24 && !ta; i++) { markNewOwnedModals(); await sleep(150); markNewOwnedModals(); ta = renameEl(); }
+      markNewOwnedModals();
+      if (!ta) return JSON.stringify({ ok: false, error: 'no-rename-input', ownedMarked: Number(window.__glmOwnedMarked) || 0 });
       const modalInitial = norm(ta.value || '');
       if (beforeTitle && modalInitial && modalInitial !== beforeTitle) {
         return JSON.stringify({ ok: false, error: 'rename-target-mismatch', currentTitle: modalInitial, expectedTitle: beforeTitle });
@@ -428,8 +474,28 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       if (expected && parseChatUrl(location.href).cid !== expected) {
         return JSON.stringify({ ok: false, error: 'selection-lost-before-confirm', url: location.href });
       }
+      const collectConfirmDiag = () => {
+        const out = { dialogText: '', disabledButtons: [] };
+        try {
+          const taD = renameEl();
+          const dlg = taD ? taD.closest('.el-dialog, .el-overlay, [role="dialog"], .conversation-rename')
+            : document.querySelector('.el-dialog, .el-overlay, [role="dialog"]');
+          if (dlg) out.dialogText = norm(dlg.innerText || '').slice(0, 300);
+          const btns = [...document.querySelectorAll('button, [role="button"]')]
+            .filter(b => norm(b.innerText || '') === '确定' && (b.offsetWidth || b.offsetHeight));
+          for (const b of btns.slice(0, 3)) {
+            out.disabledButtons.push({
+              disabled: !!b.disabled,
+              ariaDisabled: String(b.getAttribute('aria-disabled') || ''),
+              cls: String(b.className || '').slice(0, 80),
+            });
+          }
+        } catch (e) { /* ignore */ }
+        return out;
+      };
       let confirm = null;
-      for (let i = 0; i < 8; i++) {
+      // R4：确认按钮检测窗扩至≈3s（25×120ms）；仍灰 → confirm-unavailable（不改名、不进入回读）
+      for (let i = 0; i < 25; i++) {
         const btns = [...document.querySelectorAll('button, [role="button"]')];
         confirm = btns.find(b => norm(b.innerText || '') === '确定'
           && (b.offsetWidth || b.offsetHeight) && !b.disabled
@@ -449,7 +515,7 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
           await closeOwnedRenameModal();
           return JSON.stringify({ ok: true, sameTitle: true, before: beforeTitle, title: newTitle, cid: parseChatUrl(location.href).cid, url: location.href });
         }
-        return JSON.stringify({ ok: false, error: 'no-confirm', currentTitle: curSel || beforeTitle });
+        return JSON.stringify({ ok: false, error: 'confirm-unavailable', currentTitle: curSel || beforeTitle, diagnostics: collectConfirmDiag() });
       }
       confirm.click();
       let modalGone = false;
@@ -479,7 +545,15 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
         }
       }
       if (!applied) {
-        return JSON.stringify({ ok: false, error: 'save-failed', detail: 'title-not-applied', url: location.href, currentTitle: titleOfRow(selectedRow()) || beforeTitle });
+        // R1：弹窗已消失但 DOM 标题未应用（疑 SPA/异步 stale-DOM 假阴性）→ pending，交上层刷新后按 cid 回读
+        return JSON.stringify({
+          ok: false,
+          pending: 'refresh-verify',
+          cid: expected || parseChatUrl(location.href).cid || '',
+          newTitle,
+          beforeTitle: beforeTitle || '',
+          url: location.href,
+        });
       }
       const after = parseChatUrl(location.href);
       if (expected && after.cid !== expected) {
@@ -493,12 +567,117 @@ export async function renameSession(wsUrl, newTitle, expectedCid = '') {
       return JSON.stringify({ ok: false, error: String((e && e.message) || e || 'unknown') });
     } finally {
       try {
-        if (window.__glmRenameOwned === true && renameVisible()) await closeOwnedRenameModal();
+        if (window.__glmRenameOwned === true) {
+          // A22（修订）：清理条件=存在带 data-glm-owned="1" 的节点（不再以 renameVisible 为前提）；
+          // 只处理本次改名点击后新出现的自有遮罩，不触碰无标记用户弹窗；不自行 reload。
+          let ownedNow = [];
+          try { ownedNow = [...document.querySelectorAll('[data-glm-owned="1"]')]; } catch (e) { ownedNow = []; }
+          if (ownedNow.length > 0 || renameEl()) {
+            try { await closeOwnedRenameModal(); } catch (e) { /* 抛错不中断兜底 */ }
+            try {
+              const leftOwned = [...document.querySelectorAll('[data-glm-owned="1"]')];
+              const rmSet = new Set();
+              for (const el of leftOwned) {
+                rmSet.add(el);
+                try { const wrap = el.closest && el.closest('.el-overlay, .el-dialog__wrapper'); if (wrap) rmSet.add(wrap); } catch (e) { /* ignore */ }
+              }
+              const leftTa2 = renameEl();
+              if (leftTa2) { rmSet.add(leftTa2); try { const w2 = leftTa2.closest && leftTa2.closest('.el-overlay, .el-dialog__wrapper'); if (w2) rmSet.add(w2); } catch (e) { /* ignore */ } }
+              for (const el of rmSet) { try { el.remove(); } catch (e) { /* ignore */ } }
+            } catch (e) { /* ignore */ }
+          }
+        }
       } catch (e) { /* ignore */ }
       window.__glmRenameOwned = renameVisible();
     }
   })()`;
   return JSON.parse(await evaluate(wsUrl, expr, 45));
+}
+
+// R2：刷新后按 cid 定位侧栏行回读标题（不依赖选中态；行不存在归 unverified 证据）
+export async function readRenameTitleByCid(wsUrl, cid) {
+  const target = jsString(String(cid || ''));
+  const expr = `(() => {
+    ${URL_PARSE_SOURCE}
+    const cid = ${target};
+    const norm = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+    const cur = parseChatUrl(location.href);
+    if (cur.cid !== cid) return JSON.stringify({ ok: false, error: 'cid-mismatch-before-refresh', cid: cur.cid || '', url: location.href });
+    const rows = [...document.querySelectorAll('.sidebar-recent__row')];
+    let hit = rows.find((r) => r && r.classList && r.classList.contains('sidebar-recent__row--selected')) || null;
+    if (!hit) {
+      hit = rows.find((r) => { try { return String(r.outerHTML || '').includes(cid); } catch (e) { return false; } }) || null;
+    }
+    if (!hit) return JSON.stringify({ ok: true, found: false, url: location.href });
+    try { hit.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ }
+    const t = norm(hit.getAttribute('aria-label') || hit.innerText || '');
+    return JSON.stringify({ ok: true, found: true, title: t, url: location.href });
+  })()`;
+  try { return JSON.parse(await evaluate(wsUrl, expr, 10)); }
+  catch (e) { return { ok: false, error: 'readback-eval-failed', detail: String((e && e.message) || e) }; }
+}
+
+// R2：刷新后按 cid 回读判定改名结果（空闲前置 → cid 校验 → reload 预算 → 按 cid 回读 ≤15s → unverified 出口）
+export async function verifyRenameAfterRefresh(wsUrl, cid, newTitle, opts = {}) {
+  const c = String(cid || '').trim();
+  const wanted = String(newTitle || '').trim();
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const beforeTitle = String(o.beforeTitle || '');
+  const kind = String(o.kind || 'verify');
+  const pendingRecord = () => ({ kind, cid: c, newTitle: wanted, beforeTitle, at: new Date().toISOString() });
+  const sleepF = typeof o.sleep === 'function' ? o.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+  const readTitle = typeof o.readTitle === 'function' ? o.readTitle : (u, cc) => readRenameTitleByCid(u, cc);
+  const reloadFn = typeof o.reloadFn === 'function' ? o.reloadFn : async () => { try { await evaluate(wsUrl, 'location.reload(); "reloading"', 5); } catch (e) { /* reload 销毁上下文属预期 */ } };
+  if (!c || !wanted) return { ok: false, error: 'invalid-args', unverified: true };
+  try {
+    // 1) 空闲前置闸门（忙碌/生成中/上传中 → deferred 不 reload）
+    let busy = o.pageBusy === true;
+    if (!busy && typeof o.isBusy === 'function') { try { busy = !!(await o.isBusy()); } catch { busy = false; } }
+    if (busy) return { ok: false, deferred: true, reason: 'page-busy', pending: pendingRecord() };
+    // 2) reload 前校验当前 cid（漂移归 unverified）
+    const pre = await readTitle(wsUrl, c);
+    if (pre && pre.ok === false && pre.error === 'cid-mismatch-before-refresh') {
+      return { ok: false, error: 'cid-mismatch-before-refresh', unverified: true, cid: c, currentCid: String(pre.cid || '') };
+    }
+    // 3) reload 预算（每次验证 ≤1 reload；每次改名合计 ≤2 由调用方 budget 控制）
+    if (typeof o.consumeReload === 'function') {
+      let okReload = false;
+      try { okReload = !!(await o.consumeReload()); } catch { okReload = false; }
+      if (!okReload) return { ok: false, deferred: true, reason: 'reload-budget-exhausted', pending: pendingRecord() };
+    }
+    await reloadFn();
+    // 4) 等待渲染并回读（≤15s；最多重读 2 次）
+    const totalMs = Math.max(1000, Math.min(30000, Number(o.readbackTimeoutMs) || 15000));
+    const deadline = Date.now() + totalMs;
+    let sawMissing = false;
+    while (Date.now() < deadline) {
+      await sleepF(600);
+      const r = await readTitle(wsUrl, c);
+      if (r && r.ok === false) {
+        if (r.error === 'cid-mismatch-before-refresh') return { ok: false, error: 'cid-mismatch-before-refresh', unverified: true, cid: c, currentCid: String(r.cid || '') };
+        continue;
+      }
+      if (r && r.ok === true && r.found === true) {
+        let curT = String(r.title || '');
+        if (curT === wanted) return { ok: true, verifiedAfterRefresh: true, title: curT, url: String(r.url || '') };
+        for (let k = 0; k < 2; k++) {
+          if (Date.now() >= deadline) break;
+          await sleepF(500);
+          const r2 = await readTitle(wsUrl, c);
+          if (r2 && r2.ok === true && r2.found === true) {
+            curT = String(r2.title || '');
+            if (curT === wanted) return { ok: true, verifiedAfterRefresh: true, title: curT, url: String(r2.url || '') };
+          }
+        }
+        return { ok: false, error: 'rename-not-applied-after-refresh', currentTitle: curT };
+      }
+      if (r && r.ok === true && r.found === false) sawMissing = true;
+    }
+    if (sawMissing) return { ok: false, error: 'cid-row-missing-after-refresh', unverified: true };
+    return { ok: false, error: 'readback-timeout', unverified: true };
+  } catch (e) {
+    return { ok: false, error: 'readback-timeout', unverified: true, detail: String((e && e.message) || e) };
+  }
 }
 
 export async function deleteSessionByCid(wsUrl, cid) {
@@ -959,8 +1138,27 @@ export function buildWaitForReplyExpr(input = {}) {
     let duplicateSend = false;
     let adoptedCid = expectedCid;
     let cidDriftTicks = 0;
+    let cidEmptyTicks = 0;
+    let lastSeenCid = expectedCid || '';
+    let sawOwnUser = false;
+    let emptiedTicks = 0;
+    let neverSeenTicks = 0;
     while (Date.now() - started < ${timeoutMs}) {
       const st = __glmReadPage(beforeUsers, beforeAnswers);
+      // 0.11.6：曾观察到本任务用户消息后页面消息被清空（会话被删但 SPA 未离开 URL）持续 3 tick → 判漂移，交上层 recover→conversation-deleted→rebind
+      if (st && st.users >= beforeUsers + 1) { sawOwnUser = true; neverSeenTicks = 0; }
+      const ownEmptyAfterSeen = sawOwnUser && st && st.users < beforeUsers + 1 && Number(st.answersCount || 0) <= beforeAnswers;
+      const neverSeenEmpty = !sawOwnUser && beforeUsers === 0 && st && st.users === 0 && Number(st.answersCount || 0) === 0 && !st.generating;
+      if (ownEmptyAfterSeen) {
+        if (++emptiedTicks >= 4) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: '', adoptBinding: 'page-emptied-session-deleted' });
+      } else {
+        emptiedTicks = 0;
+      }
+      if (neverSeenEmpty) {
+        if (++neverSeenTicks >= 12) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: '', adoptBinding: 'own-user-message-missing' });
+      } else {
+        neverSeenTicks = 0;
+      }
       if (typeof parseChatUrl === 'function') {
         const cidNow = parseChatUrl(location.href).cid;
         // P1-1（B 批）：强指纹匹配 = 规范化文本 length + 前 64 字符 + WebCrypto SHA-256 前 16 字节（32 hex）。
@@ -991,6 +1189,13 @@ export function buildWaitForReplyExpr(input = {}) {
           } else {
             match = 'missing';
           }
+        }
+        // 0.11.6：等待中页面曾出现 cid（含新建会话首获的 cid）后 URL 变空（会话被删/回落首页）持续 3 tick → 判漂移，交上层 recover→conversation-deleted→rebind
+        if (cidNow) lastSeenCid = cidNow;
+        if (lastSeenCid && !cidNow) {
+          if (++cidEmptyTicks >= 3) return __glmError('conversation-drift-during-wait', { url: location.href, currentCid: '', expectedCid: lastSeenCid, adoptBinding: 'page-lost-empty-cid' });
+        } else {
+          cidEmptyTicks = 0;
         }
         const dec = cidAdoptStep({ expectedCid, adoptedCid, cidNow, allowCidAdopt, beforeUsers, beforeAnswers, users: st.users, answersCount: st.answersCount, match });
         if (dec.action === 'drift') {

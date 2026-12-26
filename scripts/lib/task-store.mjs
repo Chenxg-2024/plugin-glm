@@ -184,15 +184,16 @@ export function newTaskId() {
   return 'task-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
 }
 
-export const TASK_STATES = ['queued', 'running', 'blocked', 'done', 'failed', 'timeout', 'canceled', 'abandoned'];
+export const TASK_STATES = ['queued', 'running', 'suspended', 'blocked', 'done', 'failed', 'timeout', 'canceled', 'abandoned'];
 export const TERMINAL_STATES = ['done', 'failed', 'timeout', 'canceled', 'abandoned'];
 export const NON_SUCCESS_TERMINAL_STATES = ['failed', 'timeout', 'canceled', 'abandoned'];
 
 // §4.2 状态-允许阶段对应表（R3c）。非法组合拒绝写入并记 invalid-state-phase。
 export const PHASE_BY_STATUS = {
-  queued: ['received', 'queued', 'awaiting-duplicate-decision', 'page-wait'],
+  queued: ['received', 'queued', 'awaiting-duplicate-decision', 'page-wait', 'rebind-requeue'],
   running: ['claimed', 'preparing', 'uploading', 'sending', 'sent', 'generating', 'waiting_answer', 'retrying', 'recovering_page', 'recover-wait', 'answer_stopped', 'queue-wait', 'page-wait'],
-  blocked: ['blocked_login', 'blocked_model', 'blocked_runtime', 'blocked_page-interference'],
+  suspended: ['suspended'],
+  blocked: ['blocked_login', 'blocked_model', 'blocked_runtime', 'blocked_page-interference', 'blocked_rebuild_breaker'],
   done: ['completed'],
   timeout: ['timeout'],
   canceled: ['canceled'],
@@ -210,6 +211,7 @@ function defaultPhaseForStatus(status) {
   const st = normalizeTaskStatus(status);
   if (st === 'queued') return 'received';
   if (st === 'running') return 'claimed';
+  if (st === 'suspended') return 'suspended';
   if (st === 'blocked') return 'blocked_runtime';
   if (st === 'done') return 'completed';
   if (st === 'canceled') return 'canceled';
@@ -267,6 +269,9 @@ export function validateTaskTransition(from, to, reason = '', ctx = {}) {
   if (a === 'blocked' && ['running', 'queued', 'canceled', 'abandoned', 'failed', 'timeout', 'done'].includes(b)) return 'ok';
   if (['failed', 'timeout'].includes(a) && b === 'queued' && r === 'retry') return 'ok';
   if (a === 'failed' && b === 'abandoned') return 'ok';
+  if (['queued', 'running', 'blocked'].includes(a) && b === 'suspended') return 'ok';
+  if (a === 'suspended' && ['queued', 'canceled', 'timeout'].includes(b)) return 'ok';
+  if (a === 'suspended' && b === 'failed' && ['suspended-corrupt', 'invalid-state'].includes(r)) return 'ok';
   return 'illegal';
 }
 
@@ -407,6 +412,21 @@ function buildTask(patch = {}, taskIdArg = '') {
     recoveryHistory: Array.isArray(patch.recoveryHistory) ? patch.recoveryHistory.slice(-20) : [],
     recentEvents: Array.isArray(patch.recentEvents) ? patch.recentEvents.slice(-10) : [],
     sendBinding: patch.sendBinding && typeof patch.sendBinding === 'object' ? patch.sendBinding : null,
+    rebindCount: Number(patch.rebindCount || 0),
+    rebindHistory: Array.isArray(patch.rebindHistory) ? patch.rebindHistory.slice(-20) : [],
+    chainId: String(patch.chainId || taskId),
+    cancelSource: String(patch.cancelSource || ''),
+    cancelEvidence: String(patch.cancelEvidence || ''),
+    suspendReason: String(patch.suspendReason || ''),
+    suspendedAt: String(patch.suspendedAt || ''),
+    suspendExpiresAt: String(patch.suspendExpiresAt || ''),
+    resumeCount: Number(patch.resumeCount || 0),
+    resumeHistory: Array.isArray(patch.resumeHistory) ? patch.resumeHistory.slice(-20) : [],
+    draft: String(patch.draft || ''),
+    lastProgress: patch.lastProgress && typeof patch.lastProgress === 'object' ? patch.lastProgress : null,
+    resumedFromSuspend: !!patch.resumedFromSuspend,
+    rebindExempt: !!patch.rebindExempt,
+    rebindProbe: !!patch.rebindProbe,
   };
   if (String(patch.requestHash || '')) task.requestHash = String(patch.requestHash);
   if (TERMINAL_STATES.includes(status)) {
@@ -671,7 +691,7 @@ export async function finalizeTask(taskId, status, payload = '', reason = '', op
 }
 
 // 显式取消（glm_cancel）：非终态→canceled，清半截结果/租约；已终态幂等。
-export async function cancelTask(taskId, { reason = 'user-cancel', diagId = '' } = {}) {
+export async function cancelTask(taskId, { reason = 'agent-cancel', diagId = '' } = {}) {
   let out = null;
   const now = new Date().toISOString();
   await mutateTasks((d) => {
@@ -699,6 +719,74 @@ export async function cancelTask(taskId, { reason = 'user-cancel', diagId = '' }
     out = { task: { ...t }, canceled: true, alreadyTerminal: false };
   });
   logEvent({ taskId, action: 'cancel', from: out && out.task ? out.task.status : '', reason, diagId });
+  return out;
+}
+
+// 0.11.6：挂起（非终态，24h 到期由 expireStaleTasks 转 timeout(suspended-expired)）
+export async function suspendTask(taskId, options = {}) {
+  const { reason = 'user-cancel', draft = undefined, diagId = '', nextAction = '', now = Date.now(), maxAgeSec = 0 } = options || {};
+  let out = null;
+  const nowIso = new Date(now).toISOString();
+  let maxAge = Number(maxAgeSec) || 0;
+  if (!maxAge) {
+    try { const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, '')); maxAge = Number(c.suspendMaxAgeSec) || 86400; } catch { maxAge = 86400; }
+  }
+  await mutateTasks((d) => {
+    const t = d.tasks[taskId];
+    if (!t) { out = { ok: false, reason: 'not-found' }; return; }
+    if (TERMINAL_STATES.includes(normalizeTaskStatus(t.status))) { out = { ok: false, reason: 'terminal', task: { ...t } }; return; }
+    const prevReason = String(t.suspendReason || '');
+    const wasSuspended = normalizeTaskStatus(t.status) === 'suspended';
+    const baseMs = wasSuspended && t.suspendedAt ? (Date.parse(t.suspendedAt) || now) : now;
+    t.status = 'suspended';
+    t.phase = 'suspended';
+    t.reason = String(reason || 'user-cancel');
+    t.suspendReason = String(reason || 'user-cancel');
+    t.suspendedAt = t.suspendedAt || nowIso;
+    // 到期时间以首次 suspendedAt 为基准（重复挂起不续期，B-01）
+    t.suspendExpiresAt = new Date(baseMs + maxAge * 1000).toISOString();
+    if (options.cancelSource !== undefined) t.cancelSource = String(options.cancelSource || '');
+    if (options.cancelEvidence !== undefined) t.cancelEvidence = String(options.cancelEvidence || '');
+    t.lease = null;
+    t.resumeUncertain = false;
+    t.lastRecoveryAction = 'suspended:' + String(reason || 'user-cancel');
+    if (draft !== undefined) t.draft = String(draft || '').slice(0, 20000);
+    if (nextAction) t.nextAction = redactText(String(nextAction), 300);
+    if (diagId) t.diagnostics = { ...(t.diagnostics || {}), lastDiagId: diagId };
+    t.resumeHistory = Array.isArray(t.resumeHistory) ? t.resumeHistory.slice(-20) : [];
+    t.resumeHistory.push({ at: nowIso, action: 'suspended', reason: String(reason || ''), prevReason });
+    t.updatedAt = nowIso;
+    out = { ok: true, task: { ...t } };
+  });
+  if (out) logEvent({ taskId, action: 'suspend', reason, diagId, ok: out.ok });
+  return out;
+}
+
+// 0.11.6：恢复挂起任务（suspended → queued；仅此入口可把 suspended 送回队列）
+export async function resumeTask(taskId, { source = 'same-request', diagId = '', now = Date.now() } = {}) {
+  let out = null;
+  const nowIso = new Date(now).toISOString();
+  await mutateTasks((d) => {
+    const t = d.tasks[taskId];
+    if (!t) { out = { ok: false, reason: 'not-found' }; return; }
+    if (normalizeTaskStatus(t.status) !== 'suspended') { out = { ok: false, reason: 'not-suspended', task: { ...t } }; return; }
+    t.status = 'queued';
+    t.phase = 'queued';
+    t.reason = 'resume';
+    t.availableAt = nowIso;
+    t.lease = null;
+    t.resumeCount = Number(t.resumeCount || 0) + 1;
+    // 0.11.6 B-01：恢复后允许重生成（重置 regenCount）并在原会话重开时触发重发生成分支；rebind-exhausted 恢复重置 rebindCount
+    t.resumedFromSuspend = true;
+    t.regenCount = 0;
+    if (String(t.suspendReason || '') === 'rebind-exhausted') t.rebindCount = 0;
+    t.resumeHistory = Array.isArray(t.resumeHistory) ? t.resumeHistory.slice(-20) : [];
+    t.resumeHistory.push({ at: nowIso, action: 'resumed', source: String(source || ''), from: 'suspended' });
+    if (diagId) t.diagnostics = { ...(t.diagnostics || {}), lastDiagId: diagId };
+    t.updatedAt = nowIso;
+    out = { ok: true, task: { ...t } };
+  });
+  if (out) logEvent({ taskId, action: 'resume', source, diagId, ok: out.ok });
   return out;
 }
 
@@ -856,6 +944,7 @@ export async function markTaskRetry(taskId, { reason = '', errorCode = '', error
     const st = normalizeTaskStatus(t.status);
     const phase = normalizeLegacyPhase(st, t.phase);
     if (TERMINAL_STATES.includes(st)) { out = { ...t }; return; }
+    if (st === 'suspended') { out = { ...t }; return; } // 0.11.6：挂起任务不得被重试改回 running
     if (st === 'canceled') { out = { ...t }; return; }
     if (st === 'queued' && phase === 'awaiting-duplicate-decision') { out = { ...t }; return; }
     if (st === 'running' && (phase === 'recover-wait' || phase === 'answer_stopped' || /^recovering_page$/i.test(phase))) { out = { ...t }; return; }
@@ -1767,10 +1856,18 @@ export async function expireStaleTasks({ now = Date.now(), cfg = null } = {}) {
     const ageSec = (now - createdMs) / 1000;
     const phase = String(t.phase || '');
     const hard = Number(t.hardTimeoutSec) || 0;
-    if (hard > 0) continue; // 显式硬超时任务统一由调度器 hard-timeout 分支落终态（含 blocked），不参与通用过期
     let code = '';
+    if (st === 'suspended') {
+      // 0.11.6：挂起不参与通用 TTL；仅 suspendExpiresAt（24h）到期转 timeout(suspended-expired)
+      const expMs = Date.parse(t.suspendExpiresAt || '') || ((Date.parse(t.suspendedAt || '') || 0) ? ((Date.parse(t.suspendedAt || '') || 0) + (Number(c.suspendMaxAgeSec) || 86400) * 1000) : 0);
+      if (!(expMs && now >= expMs)) continue;
+      code = 'suspended-expired';
+    }
+    if (hard > 0 && !code) continue; // 显式硬超时任务统一由调度器 hard-timeout 分支落终态（含 blocked），不参与通用过期
     if (st === 'blocked') {
       if (ageSec > blockedSec) code = 'blocked-stale-expired';
+    } else if (st === 'suspended') {
+      // code 已在前面赋值（到期）
     } else if (st === 'running' && phase === 'recover-wait') {
       const sinceMs = Date.parse(t.recoverWaitSince || '') || createdMs;
       if ((now - sinceMs) / 1000 > recoverSec) code = 'recover-wait-expired';
@@ -1783,7 +1880,7 @@ export async function expireStaleTasks({ now = Date.now(), cfg = null } = {}) {
     if (!code) continue;
     const out = await finalizeTask(t.taskId, 'timeout', '', code, {
       errorCode: code,
-      nextAction: '任务超过生命周期上限已终止（不自动重发）；如需结果请在调用方重新提交',
+      nextAction: code === 'suspended-expired' ? '任务挂起超时（24h）已终止；如需继续请重新发起任务（将新建会话/重新生成）' : '任务超过生命周期上限已终止（不自动重发）；如需结果请在调用方重新提交',
     }).catch(() => null);
     if (out && out.ok) {
       try {

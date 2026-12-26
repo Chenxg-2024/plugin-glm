@@ -3,9 +3,15 @@ name: plugin-glm
 description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
 ---
 
-# plugin-glm（0.11.4）
+# plugin-glm（0.11.6）
 
+> 0.11.6（调度恢复 v2，2026-12-26）：① 会话丢失不再判 failed：复核确认 `conversation-deleted` → 自动新建任务会话、改绑 agent（同 taskId/chainId、不改 attempt、重置基线）、重发继续；先收割（旧会话有完整答案→done 写缓存）/软恢复；上限 `rebindMax=2` 超限 `suspended(rebind-exhausted)`；建页失败 `suspended(session-create-failed)`；退避+熔断（10min 失败≥3→30min `blocked(blocked_rebuild_breaker)` 半开回队/释放）；② 新增非终态 `suspended`（24h 到期 `timeout(suspended-expired)`）：agent 调 `glm_cancel`→canceled 终态；用户停止/取消→suspended(user-cancel)；调度暂停不派发状态不变（无 user-pause）；`glm_wait` 挂起摘要不干等、`glm_wait({resume:true})` 恢复；同 `agent+kind+requestHash` 再发起自动关联恢复（force/new 跳过；缓存优先并 supersede 挂起）；`selfActionLog`（5min 关页记录）+ `resolveStopDecision` 来源矩阵；③ 结果缓存 24h（`taskResultCacheSec=86400`、完成即写、`findResultByRequestHash` 命中 cached:true、同结果回填不续期、`cleanupExpired` 三触发、损坏改名重建、不设 LRU）；④ 空白页消灭（`blank-tab-sweep.mjs`：启动/事件 0s/15s 周期/源头；keepAtLeastOneTab、保护占用/登录/有消息/外部页、ghost 注销、同 cid 去重）；⑤ A22 改名清理修订（点击前快照、点后新遮罩 data-glm-owned、清理=存在带标记节点、抛错兜底、不碰用户弹窗、不自 reload）。测试：test-0.11.6-* 四文件 67 断言 + scope-addendum 23 断言；此前 0.11.5 的“conversation-deleted 失败不重发”口径已被 0.11.6 取代。
+
+> 0.11.5：安装容错 F1–F9（ALM 自带 node 候选/委托失败分类回退/旧装就地升级防降级/默认写宿主 opencode.json+技能+PowerShell 文本兜底/合规自检/`-Uninstall`）+ 改名刷新验证 R1–R4（pending refresh-verify、verifyRenameAfterRefresh、灰色按钮有界重试、pending-verification 落盘、unverified 退避）+ 删除会话应变（conversation-deleted）+ 灰屏自动刷新。
+>
 > 0.11.4：调度漂移/浏览器状态/上传总时限/交付闭环硬化；默认不抢前台，仅数据可见；uploadTimeoutSec 默认600s；旧任务 TTL 清理；activeTaskPages 增漂移/心跳/会话链接；模型忙降级与既有上传热修保留。
+>
+> 0.11.4 补丁（2026-12-26）：① **用户手动删除会话**：等待中页面回落到空白/首页且重开原会话仍落空白 → 判定原会话已被删除 → 任务按 `conversation-deleted` 确定失败（停止 `recover-wait`，**不重发**，不再要求人工取回原会话）；需要结果时重新提交任务（将新建会话）。② **整页灰屏**：改名弹窗/遮罩卡住（如 `no-rename-input` 后残留）→ 先尝试 Esc/关闭/取消，清不掉则自动刷新页面清除；人工刷新页面同样可解。③ 判定/停手由调度器完成，调用方**不要**自行操作 Chrome/页面或拆 probe 调试。
 
 > 0.11.3-fixed-r1：上传卡/SVG 图片卡 + 模型自动降级热修。`upload-pipeline.mjs`/`glm-page.mjs` 用 `markBaseline/readFreshCards` 隔离残留旧卡、`clearAll` 逐轮等待，图片卡（`is-image-card`、`innerText` 空）取 `img[alt]` 合成卡片文本；`agent-sessions.mjs` 同 agent 残留写预约 30 秒陈旧可接管。模型档位 `GLM-5.4 深度 → GLM-5.3 极致 → GLM-5.3-Flash 极致`：每档连续忙/错≥3 次自动降档，第三档再≥3 次 → `blocked_model/model-paused` 暂停 5 分钟并通知委托方；错误气泡 `.assistant-message-item__error` 识别 `model-busy` 走 resendLost 重发；修复 `ensureTaskModelReady` 误清 `modelFailStreak`；`/health.activeTaskPages` 输出任务/页面/档位/暂停状态。upload 17/17、model-fallback 10/10、model-degrade-flow 9/9 PASS；受管实例已同步并 `version:"0.11.3-fixed-r1"`。
 
@@ -158,6 +164,8 @@ MCP 配置为 remote：`http://127.0.0.1:9030/mcp`（`install.bat` 会写入）�
 | `session-busy-generating` | 页面仍在生成；先 `glm_new_chat` 或 `glm_bind_session(reason:"reopen")`，再重试 |
 | `generating-unknown` | 无法确认页面空闲（探测失败/按钮缺失），已拒绝发送；先 `glm_status` 或 `glm_new_chat` |
 | `answer-stopped` | 回复被停止，不交付半截；用户本人确认会话，或 agent 通过 MCP 用 `force:true` 重新提交 |
+| `conversation-deleted`（原会话已被用户删除） | 用户手动删了会话，等待中页面回落到首页/空白且原会话不可恢复：任务按 `conversation-deleted` 确定失败（不重发、不再 recover-wait）；重新提交任务即可（自动新建会话），**不要**自行操作页面/Chrome 或拆 probe |
+| 页面整页灰屏/改名弹窗卡住 | 插件会自动关弹窗并刷新页面清除（`rename-failed`/`title-repair-*` 属后台自动修复）；人工刷新页面同样可解；调用方无需介入，不要手动点页面 |
 | `retry-ttl-insufficient` / `task-budget-insufficient` | 任务剩余 TTL 不足，只能新建任务 |
 | `version-mismatch` | 仅在配置 `versionPolicy=reject` 时因版本切换被拒绝；默认自动归档旧会话 |
 

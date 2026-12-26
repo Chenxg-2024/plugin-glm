@@ -1,6 +1,6 @@
 // 0.8.6 手动标记 Done：改名 + 记录 done；默认随后尝试回收该页。
 import { ensureAgentPage, listAgentRecords, syncAgentSession, reclaimTabs } from './lib/agent-sessions.mjs';
-import { renameSession, buildDoneTitle, parseSessionTitle } from './lib/glm-page.mjs';
+import { renameSession, verifyRenameAfterRefresh, buildDoneTitle, parseSessionTitle } from './lib/glm-page.mjs';
 
 const hardStop = setTimeout(() => { console.error('mark-done timeout 90s'); process.exit(1); }, 90000);
 hardStop.unref();
@@ -31,7 +31,13 @@ if (!page) {
     try {
       const r = await renameSession(page.webSocketDebuggerUrl, doneTitle, rec.conversationId);
       console.log('rename=' + JSON.stringify(r));
-      renamed = !!(r && r.ok);
+      if (r && !r.ok && r.pending === 'refresh-verify') {
+        const v = await verifyRenameAfterRefresh(page.webSocketDebuggerUrl, r.cid || rec.conversationId, doneTitle, { beforeTitle: r.beforeTitle || '' });
+        console.log('rename-verify=' + JSON.stringify(v));
+        renamed = !!(v && v.ok);
+      } else {
+        renamed = !!(r && r.ok);
+      }
     } catch (e) {
       console.log('rename-error=' + String((e && e.message) || e));
     }

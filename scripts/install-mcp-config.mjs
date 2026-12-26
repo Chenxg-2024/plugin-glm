@@ -8,6 +8,8 @@ const cfgPath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
 const mcpScript = path.join(root, 'scripts', 'glm-mcp.mjs');
 
 const useStdio = process.argv.includes('--stdio');
+const stampArg = process.argv.find((a) => a.startsWith('--stamp='));
+const wantStamp = stampArg ? String(stampArg.slice('--stamp='.length)).replace(/[^0-9A-Za-z._-]/g, '').slice(0, 64) : '';
 let mcpHost = '127.0.0.1';
 let mcpPort = 9030;
 for (const f of ['config.json', 'config.example.json']) {
@@ -57,7 +59,8 @@ try {
 
 cfg.mcp = cfg.mcp || {};
 cfg.mcp['plugin-glm'] = entry;
-const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-fs.copyFileSync(cfgPath, cfgPath + '.bak-' + stamp);
+const stamp = wantStamp || new Date().toISOString().replace(/[:.]/g, '-');
+const bakPath = cfgPath + '.bak-' + stamp;
+if (!fs.existsSync(bakPath)) fs.copyFileSync(cfgPath, bakPath);
 fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 console.log('INSTALLED ' + mode + ' backup=opencode.json.bak-' + stamp);

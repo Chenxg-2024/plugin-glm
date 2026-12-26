@@ -352,7 +352,11 @@ export function startWatchdog({ localTasks } = {}) {
   const c = cfg();
   const interval = Math.max(5, Number(c.watchdogIntervalSec) || 15) * 1000;
   timer = setInterval(() => {
-    const run = () => tick();
+    const run = async () => {
+      // 0.11.6：每 15s tick 空白页清扫（graceSec=blankGraceSec 默认15；事件路径另为同步关闭）
+      try { const bs = await import('./blank-tab-sweep.mjs'); await bs.sweepBlankTabs({ graceSec: Number(c.blankGraceSec) || 15, reason: 'watchdog', dryRun: c.blankSweepDryRun === true }); } catch { /* ignore */ }
+      return tick();
+    };
     const p = chain.then(run, run);
     chain = p.catch(() => {});
   }, interval);

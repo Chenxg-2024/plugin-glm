@@ -2,8 +2,10 @@
 
 A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.11.4` · [中文](README.md)
+Current version: `0.11.6` · [中文](README.md)
 
+> 0.11.6: Install resilience (F1–F9: bundled ALM node candidate, delegation exit-code classification & preseed fallback, in-place upgrade with downgrade guard, default host opencode.json + skill write with PowerShell text-insert fallback, compliance self-check, `-Uninstall`) + rename refresh-verify (R1–R4); user-deleted session handling (`conversation-deleted`).
+>
 > 0.11.4: Scheduler drift/browser-state/upload-deadline/delivery-loop hardening; task-page activation off by default (data visibility via activeTaskPages/glm_status); uploadTimeoutSec default 600s; stale-task TTL cleanup; pageDrift/Chrome flapping/idempotent delivery.
 
 > 0.11.3-fixed-r1: Upload-card / SVG image-card and model auto-degradation hotfix — isolate residual stale cards via baseline (`markBaseline`/`readFreshCards`), wait for DOM convergence in `clearAll`, and use `img[alt]` for image cards; stale same-agent write reservation (`self-held`) is taken over after 30s; model tiers GLM-5.4 Deep → GLM-5.3 Extreme → GLM-5.3-Flash Extreme degrade after 3 consecutive busy/error responses per tier, and the third tier pauses 5 minutes (`blocked_model/model-paused`) with a delegator notice; `/health.activeTaskPages` exposes task/page/tier/pause state; upload 17/17, model-fallback 10/10, model-degrade-flow 9/9 pass; 11 tools, v0.5 protocol, `schemaVersion:2`, ALM v1.4 manifest unchanged.
@@ -81,7 +83,7 @@ MCP endpoint: `http://127.0.0.1:9030/mcp`
 - If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
 - MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
 
-## Delegated tasks and page state (0.11.4)
+## Delegated tasks and page state (0.11.6)
 
 - Agents only call MCP tools to submit/query/wait; the plugin launches Chrome, creates/recovers/activates pages, monitors and delivers. Agents must not run `ensure-page.mjs` / `start.bat` or manipulate Chrome.
 - After idle reclaim, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` without creating a page; submit `glm_ask` / `glm_review` directly.

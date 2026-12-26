@@ -48,6 +48,14 @@ const CASES = [
   { name: 'test-0.11.4-model-fallback.mjs' },
   { name: 'test-0.11.4-model-degrade-flow.mjs' },
   { name: 'test-0.11.4-scheduler-hardening.mjs' },
+  { name: 'test-0.11.5-install-resilience.mjs' },
+  { name: 'test-0.11.5-rename-refresh-verify.mjs' },
+  { name: 'test-0.11.5-alm-detect-adopt.mjs' },
+  { name: 'test-0.11.5-scope-addendum.mjs' },
+  { name: 'test-0.11.6-session-rebind.mjs' },
+  { name: 'test-0.11.6-suspend-resume.mjs' },
+  { name: 'test-0.11.6-result-cache-24h.mjs' },
+  { name: 'test-0.11.6-blank-tab-sweep.mjs' },
 ];
 const SKIP_TOP = new Set(['.git', 'output', 'config.json', 'node_modules', 'history', 'trash', 'docs']);
 const COPY_DIRS = ['scripts', 'programfiles', 'dev'];

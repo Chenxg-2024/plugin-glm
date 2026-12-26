@@ -118,6 +118,7 @@ export function ensureChromeForWork(reason = 'work') {
           const g = readGuardState();
           const gen = Number((g && g.generation) || (r && r.generation)) || 0;
           await rearmChromeBlockedForNewGeneration(gen || (state.lastGeneration + 1), true);
+          try { const bs = await import('./blank-tab-sweep.mjs'); await bs.sweepBlankTabs({ graceSec: 0, reason: 'chrome-start', keepAtLeastOneTab: true }); } catch { /* ignore */ }
           return { ok: true, reused: false, started: true, generation: gen, pid: Number(g && (g.chromePid || g.pid)) || 0 };
         }
         if (Date.now() - startedAt > 15000) break;

@@ -44,7 +44,7 @@ ok('p2-5-test-entry', !/test-mcp\.mjs/.test(JSON.stringify(pkg.scripts)) && (/te
 ok('p2-6-status-borrow', /page = list\.find\(\(t\) => t\.type === 'page'/.test(srv), 'borrow page');
 ok('p2-7-fileExists', /fs\.statSync\(abs\)\.isFile\(\)/.test(srv) && /ok = !!fileExists\(p\)/.test(repairSrc), 'ROOT fileExists');
 ok('p2-8-cache', /normalizeTaskStatus\(out\.status\) === 'done'[\s\S]{0,80}putResult\(out\)/.test(store), 'cache hook done-only');
-ok('p2-10-self-complete', /completeTask\(selfTask\.taskId/.test(srv) && /deliveryState = 'expired'/.test(store), 'self/recover delivery');
+ok('p2-10-self-complete', /completeTaskWithChainGuard\(selfTask\.taskId/.test(srv) && /deliveryState = 'expired'/.test(store), 'self/recover delivery');
 ok('p2-11-sessions-fields', /targetAlive:/.test(srv) && /managedTabs:/.test(srv), 'sessions fields');
 
 // S2/C2 回归守卫

@@ -1,6 +1,6 @@
 {
   "name": "plugin-glm",
-  "version": "0.11.4",
+  "version": "0.11.6",
   "type": "module",
   "description": "Single MCP service for chatglm.cn GLM-5.4 deep-thinking review and adjudication with per-agent sessions",
   "engines": {
