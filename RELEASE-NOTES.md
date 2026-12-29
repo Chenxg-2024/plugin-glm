@@ -1,8 +1,45 @@
-# plugin-glm 0.11.6-fixed-r1 升级发布说明
+# plugin-glm 0.11.6-fixed-r2 升级发布说明
 
-> 作者：Ansel · Chen · 发布日期：2026-12-26 · 适用：Windows 上使用 OpenCode / Codex / WorkBuddy / Claude 等 MCP 客户端调用 chatglm.cn 网页版的用户
+> 作者：Ansel · Chen · 发布日期：2026-12-29 · 适用：Windows 上使用 OpenCode / Codex / WorkBuddy / Claude 等 MCP 客户端调用 chatglm.cn 网页版的用户
 
-## 一句话总结
+## 0.11.6-fixed-r2 更新（2026-12-29）
+
+### 一句话总结
+
+**安装器不再闪退，安装结束一定会停下来告诉你结果。** 双击 `install.bat` 选择安装后，成功会显示 `[OK] 安装成功...`，失败会显示 `[ERROR] ...`，并停在 `Press any key to close`，按任意键才关闭。管理员/提权 PowerShell 也不再拒绝独立安装。
+
+### 这次更新了什么
+
+1. **安装结束窗口不再闪退**
+   - 以前：双击 `install.bat` → 选“独立安装”，窗口很快关闭，看不到装好没有。
+   - 现在：安装成功停在 `[OK] 安装成功...`；失败停在 `[ERROR] ...`，都显示 `Press any key to close`，按任意键才关闭。
+2. **失败的时候也能看到原因**
+   - 参数错误、自检失败、安装后验证失败、卸载失败、异常错误都会先显示错误并停住。
+3. **提权 PowerShell 也能正常安装**
+   - 以前：在管理员 PowerShell 里选“独立安装”会被拒绝（`refusing standalone install from an elevated session`，退出码 5）。
+   - 现在：不再拒绝、不再弹提权警告；普通和提权会话都安装到同一目标路径（`%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm` 或 `-DataDir` 指定目录），使用同一安装流程和同一权限继承。
+4. **自动化脚本行为不变**
+   - 加 `-NoPause` 或 `-NonInteractive` 的脚本调用仍然直接结束，不会卡住。
+
+### 怎么升级
+
+1. 使用 `plugin-glm-0.11.6-fixed-r2` 安装包（或公开源码目录）。
+2. 双击 `install.bat`，选“2. 独立安装”（或直接在 PowerShell 运行 `install.ps1` 选 2）。
+3. 看到 `[OK] 安装成功...` 就是成功；看到 `[ERROR] ...` 按提示处理后重试。
+4. 重启你的 MCP 客户端（如 OpenCode）。
+
+### 验证情况
+
+- 安装脚本测试：21/21 通过
+- 安装器回归：40/40 通过
+- 全量回归：41/41 通过
+- 沙盘模拟：普通安装、提权模拟安装、失败停留、自动化不等待全部通过
+
+---
+
+## 0.11.6-fixed-r1 已包含功能（r2 继续保留）
+
+### 一句话总结
 
 这一版让插件遇到问题时**能自己接着干、不乱重试、不白等、不留空白页**。同时把 0.11.5 原定的安装器与改名可靠性修复一起交付。
 
@@ -62,9 +99,9 @@
 
 ## 怎么升级
 
-1. 下载并解压 `plugin-glm-0.11.6-fixed-r1` 安装包（或直接使用上方公开源码目录）。
+1. 下载并解压 `plugin-glm-0.11.6-fixed-r2` 安装包（或直接使用上方公开源码目录）。
 2. 运行 `install.bat` / `install.ps1`（已安装过可直接覆盖升级，原 `config.json` 和浏览器配置会保留）。
-3. 重启你的 MCP 宿主（如 OpenCode），确认插件版本为 `0.11.6-fixed-r1`；受管方式可使用 ALM 的升级/重启命令。
+3. 重启你的 MCP 宿主（如 OpenCode），确认插件版本为 `0.11.6-fixed-r2`；受管方式可使用 ALM 的升级/重启命令。
 
 ## 可能还遗留的缺口与注意事项
 
@@ -78,7 +115,7 @@
 
 - 全量自动化回归：41 个测试文件全部通过（含 0.11.6 调度恢复等 4 个新增测试文件 20 / 26 / 15 / 19 项断言，范围补充测试 23 项断言，以及本轮安装/接管新增 `test-0.11.6-fixed-r1-install.mjs` 12 项、`test-0.11.6-fixed-r1-flow.mjs` 36 项断言）。
 - 安装器/改名相关：安装容错 36 项、改名刷新 16 项、ALM 探测 13 项全部通过；新增安装/接管流程动态 36 项（服务可拉起性测试、运行中进程 keep/kill、ALM 成功/失败回退/0 宿主跳过、宿主注册非阻断、10 秒接管默认保留与显式接管）。
-- 受管实例：`/health` 返回 `version:"0.11.6-fixed-r1"`、`ready:true`、`scheduler:true`；源文件与受管目录关键文件 SHA-256 一致。
+- 受管实例：`/health` 返回 `version:"0.11.6-fixed-r2"`、`ready:true`、`scheduler:true`；源文件与受管目录关键文件 SHA-256 一致。
 - 评审：按“双批方案 + GLM 复核”流程验收，阻断级问题为 0。
 
 ## 注意事项

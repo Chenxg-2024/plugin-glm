@@ -1,8 +1,45 @@
-# plugin-glm 0.11.6-fixed-r1 Release Notes
+# plugin-glm 0.11.6-fixed-r2 Release Notes
 
-> Author: Ansel · Chen · Released: 2026-12-26 · For Windows users calling chatglm.cn through MCP clients such as OpenCode, Codex, WorkBuddy and Claude
+> Author: Ansel · Chen · Released: 2026-12-29 · For Windows users calling chatglm.cn through MCP clients such as OpenCode, Codex, WorkBuddy and Claude
 
-## In one sentence
+## 0.11.6-fixed-r2 update (2026-12-29)
+
+### In one sentence
+
+**The installer no longer closes immediately, and it always stops to show you the result.** After double-clicking `install.bat` and choosing install, success shows `[OK] 安装成功...`, failure shows `[ERROR] ...`, and the window waits at `Press any key to close` until you press a key. An elevated PowerShell session no longer refuses standalone install either.
+
+### What changed in this update
+
+1. **The installer window stays open after installation**
+   - Before: double-click `install.bat` → choose standalone install; the window closed quickly and you could not tell whether it worked.
+   - Now: success stops at `[OK] 安装成功...`; failure stops at `[ERROR] ...`; both show `Press any key to close` and close only after a key press.
+2. **Failures show the reason too**
+   - Invalid arguments, failed self-check, post-install verification failure, uninstall failure and unexpected errors all show the error and wait before closing.
+3. **Elevated PowerShell can install normally**
+   - Before: choosing standalone install in an administrator PowerShell was refused (`refusing standalone install from an elevated session`, exit code 5).
+   - Now: no refusal and no elevation warning; normal and elevated sessions use the same target path (`%USERPROFILE%\.agent-memory\mcp-plugins\plugin-glm` or the `-DataDir` path), the same installer flow and the same inherited permissions.
+4. **Automation is unchanged**
+   - Calls with `-NoPause` or `-NonInteractive` still exit immediately and do not hang.
+
+### How to upgrade
+
+1. Use the `plugin-glm-0.11.6-fixed-r2` package (or the public source tree).
+2. Double-click `install.bat` and choose `2. Standalone install` (or run `install.ps1` in PowerShell and choose 2).
+3. Seeing `[OK] 安装成功...` means success; if you see `[ERROR] ...`, follow the message and retry.
+4. Restart your MCP client (for example, OpenCode).
+
+### Verification
+
+- Installer script tests: 21/21 passed
+- Installer regression tests: 40/40 passed
+- Full regression: 41/41 passed
+- Sandbox simulation: normal install, elevated-session simulation, failure pause and automation no-wait all passed
+
+---
+
+## 0.11.6-fixed-r1 features (still included in r2)
+
+### In one sentence
 
 This release makes the plugin **keep working when things go wrong, stop looping, stop waiting forever, and stop leaving blank tabs behind**. It also ships the 0.11.5 installer and rename-reliability work.
 
@@ -62,9 +99,9 @@ This release makes the plugin **keep working when things go wrong, stop looping,
 
 ## How to upgrade
 
-1. Download and extract the `plugin-glm-0.11.6-fixed-r1` package (or use the public source tree).
+1. Download and extract the `plugin-glm-0.11.6-fixed-r2` package (or use the public source tree).
 2. Run `install.bat` / `install.ps1` (running it over an existing install keeps `config.json` and browser settings).
-3. Restart your MCP host (e.g. OpenCode) and confirm the plugin version is `0.11.6-fixed-r1`; managed installs can use ALM upgrade/restart commands.
+3. Restart your MCP host (e.g. OpenCode) and confirm the plugin version is `0.11.6-fixed-r2`; managed installs can use ALM upgrade/restart commands.
 
 ## Known limits and notes
 
@@ -78,7 +115,7 @@ This release makes the plugin **keep working when things go wrong, stop looping,
 
 - Full automated regression: all 41 test files pass (including 4 new scheduling/recovery files with 20 / 26 / 15 / 19 assertions, 23 scope-addendum assertions, and the new installer/takeover files `test-0.11.6-fixed-r1-install.mjs` 12 and `test-0.11.6-fixed-r1-flow.mjs` 36).
 - Installer/rename suites: install resilience 36, rename refresh-verify 16, ALM detect/adopt 13 — all pass; new installer/takeover flow suite 36 (service start test, running-process keep/kill, ALM success/fallback/zero-host skip, non-blocking host registration, 10-second takeover default keep and explicit takeover).
-- Managed instance: `/health` returns `version:"0.11.6-fixed-r1"`, `ready:true`, `scheduler:true`; SHA-256 of key source and managed files match.
+- Managed instance: `/health` returns `version:"0.11.6-fixed-r2"`, `ready:true`, `scheduler:true`; SHA-256 of key source and managed files match.
 - Review: two-batch plan plus GLM cross-review acceptance; zero blocking findings.
 
 ## Notes

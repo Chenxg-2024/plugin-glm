@@ -1,8 +1,8 @@
 # Usage
 
-Applies to `plugin-glm 0.11.6-fixed-r1`. Chinese: [USAGE.md](USAGE.md).
+Applies to `plugin-glm 0.11.6-fixed-r2`. Chinese: [USAGE.md](USAGE.md).
 
-> 0.11.6-fixed-r1: deleted sessions are rebuilt and the same task is re-bound (bounded recheck first, at most 2 rebuilds); a user stop is saved as suspended for 24 hours (no auto-regenerating); identical requests hit a 24-hour result cache; blank tabs are swept automatically; rename modals only clean plugin-owned overlays. Also includes 0.11.5 installer F1–F9 and rename refresh-verify R1–R4; `-Uninstall` removes the plugin and restores host entries; see README and `RELEASE-NOTES.en.md`.
+> 0.11.6-fixed-r2: installer now pauses after menu completion, shows `[OK]`/`[ERROR]`, and no longer refuses standalone install in an elevated session; normal and elevated sessions share the same target path and install behaviour. Keeps the 0.11.6-fixed-r1 deleted-session rebuild-and-resume, 24h suspend/resume, 24h result cache, blank-tab sweep, rename-modal cleanup, plus 0.11.5 installer F1–F9 and rename refresh-verify R1–R4; `-Uninstall` removes the plugin and restores host entries; see README and `RELEASE-NOTES.en.md`.
 >
 > 0.11.4: Scheduler drift auditing / browser state visibility / upload total deadline / stale-task TTL & delivery hardening (no focus steal by default; uploadTimeoutSec=600s configurable 30–1800).
 

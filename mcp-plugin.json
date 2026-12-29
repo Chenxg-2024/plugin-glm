@@ -4,7 +4,7 @@
   "name": "plugin-glm",
   "displayName": "Plugin GLM",
   "description": "GLM MCP plugin with alm-mcp-v1 v1.4 native/B pause-resume and loopback-only runtime.",
-  "version": "0.11.6-fixed-r1",
+  "version": "0.11.6-fixed-r2",
   "transport": "remote",
   "url": "http://127.0.0.1:9030/mcp",
   "port": 9030,

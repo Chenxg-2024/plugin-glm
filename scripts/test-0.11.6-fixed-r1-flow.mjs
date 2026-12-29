@@ -1,5 +1,5 @@
 // Author: Ansel · Chen
-// 0.11.6-fixed-r1 动态验收：服务可拉起性测试、运行中进程策略、宿主注册非阻断、ALM 回退/0宿主跳过、DryRun、启动 10 秒接管默认保留/显式接管
+// 0.11.6-fixed-r2 动态验收：服务可拉起性测试、运行中进程策略、宿主注册非阻断、ALM 回退/0宿主跳过、DryRun、启动 10 秒接管默认保留/显式接管
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -177,14 +177,14 @@ try {
     const data = path.join(TMP, 'data1');
     const r = runPs(path.join(stage, 'install.ps1'), ['-NonInteractive', '-Yes', '-DataDir', data], { home });
     const target = path.join(data, 'mcp-plugins', 'plugin-glm');
-    ok('t1-exit0-and-first-line-ok', r.status === 0 && /^\[OK\] 安装成功：plugin-glm 0\.11\.6-fixed-r1 已安装到 ALM 规定位置；服务可拉起性测试通过（已停止）；宿主注册 \d+\/\d+ 成功/m.test(r.stdout), JSON.stringify({ status: r.status, out: r.stdout.slice(-900), err: r.stderr.slice(-300) }));
+    ok('t1-exit0-and-first-line-ok', r.status === 0 && /^\[OK\] 安装成功：plugin-glm 0\.11\.6-fixed-r2 已安装到 ALM 规定位置；服务可拉起性测试通过（已停止）；宿主注册 \d+\/\d+ 成功/m.test(r.stdout), JSON.stringify({ status: r.status, out: r.stdout.slice(-900), err: r.stderr.slice(-300) }));
     ok('t1-service-test-passed-and-stopped', /服务可拉起性测试通过（已停止）/.test(r.stdout) && /服务状态：服务可拉起性测试通过（已按标准停止，当前未运行）/.test(r.stdout) && (await getJson(P1)) === null, JSON.stringify({ out: r.stdout.slice(-700) }));
     ok('t1-host-register-opencode-codex', new RegExp('\\[OK\\] opencode  ').test(r.stdout) && new RegExp('\\[OK\\] codex  ').test(r.stdout) && /2\/2 成功|宿主注册：[2-9]\/[2-9] 成功/.test(r.stdout), JSON.stringify({ out: r.stdout.slice(-900) }));
     const oc = readJson(path.join(home, '.config', 'opencode', 'opencode.json'));
     const toml = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
     ok('t1-host-files-written-preserve', oc.theme === 'sandbox' && oc.mcp.other && oc.mcp['plugin-glm'].url === 'http://127.0.0.1:' + P1 + '/mcp' && /model = "keep"/.test(toml) && toml.includes('[mcp_servers.plugin-glm]') && fs.existsSync(path.join(target, '.preseed.json')) && fs.existsSync(path.join(target, 'scripts', 'glm-mcp-server.mjs')), JSON.stringify({ oc, toml: toml.slice(0, 200) }));
     ok('t1-clean-success-no-install-log', listInstallLogs(target).length === 0 && !/日志：/.test(r.stdout), JSON.stringify({ logs: listInstallLogs(target), out: r.stdout.slice(-500) }));
-    ok('t1-config-preserve-and-marker', /配置结果：config\.json 已保留（Chrome profile 复用）；\.preseed\.json 已写入/.test(r.stdout) && fs.existsSync(path.join(target, 'config.json')) && readJson(path.join(target, '.preseed.json')).version === '0.11.6-fixed-r1', JSON.stringify({ out: r.stdout.slice(-500), marker: fs.existsSync(path.join(target, '.preseed.json')) ? fs.readFileSync(path.join(target, '.preseed.json'), 'utf8') : 'missing' }));
+    ok('t1-config-preserve-and-marker', /配置结果：config\.json 已保留（Chrome profile 复用）；\.preseed\.json 已写入/.test(r.stdout) && fs.existsSync(path.join(target, 'config.json')) && readJson(path.join(target, '.preseed.json')).version === '0.11.6-fixed-r2', JSON.stringify({ out: r.stdout.slice(-500), marker: fs.existsSync(path.join(target, '.preseed.json')) ? fs.readFileSync(path.join(target, '.preseed.json'), 'utf8') : 'missing' }));
 
     // 卸载：多宿主清理（codex 等）+ 旧 opencode 还原路径
     const ru = runPs(path.join(stage, 'install.ps1'), ['-Uninstall', '-NonInteractive', '-Yes', '-DataDir', data], { home });
@@ -281,12 +281,12 @@ try {
         fs.writeFileSync(path.join(t, 'mcp-plugin.json'), JSON.stringify({ schema: 1, id: 'plugin-glm', version: ver }, null, 2) + '\n', 'utf8');
         return { d, t };
       };
-      const up = mkLegacy('data3f-newer', '0.11.6-fixed-r2');
+      const up = mkLegacy('data3f-newer', '0.11.6-fixed-r3');
       const rNewer = runPs(path.join(stage, 'install.ps1'), ['-ForcePreseed', '-NonInteractive', '-Yes', '-NoWriteMcp', '-SkipServiceTest', '-DataDir', up.d], { home: home4 });
-      ok('t3-semver-fixed-r2-newer-refused', rNewer.status === 6 && /target-version-newer/.test(rNewer.stdout) && /target=0\.11\.6-fixed-r2/.test(rNewer.stdout), JSON.stringify({ status: rNewer.status, out: rNewer.stdout.slice(-500) }));
+      ok('t3-semver-fixed-r3-newer-refused', rNewer.status === 6 && /target-version-newer/.test(rNewer.stdout) && /target=0\.11\.6-fixed-r3/.test(rNewer.stdout), JSON.stringify({ status: rNewer.status, out: rNewer.stdout.slice(-500) }));
       const dn = mkLegacy('data3f-older', '0.11.6');
       const rOlder = runPs(path.join(stage, 'install.ps1'), ['-NonInteractive', '-Yes', '-NoWriteMcp', '-SkipServiceTest', '-DataDir', dn.d], { home: home4 });
-      ok('t3-semver-fixed-r1-newer-than-release', rOlder.status === 0 && /existing plugin-glm target detected \(version 0\.11\.6 -> 0\.11\.6-fixed-r1\)/.test(rOlder.stdout) && /\[OK\] 安装成功/.test(rOlder.stdout), JSON.stringify({ status: rOlder.status, out: rOlder.stdout.slice(-600) }));
+      ok('t3-semver-fixed-r1-newer-than-release', rOlder.status === 0 && /existing plugin-glm target detected \(version 0\.11\.6 -> 0\.11\.6-fixed-r2\)/.test(rOlder.stdout) && /\[OK\] 安装成功/.test(rOlder.stdout), JSON.stringify({ status: rOlder.status, out: rOlder.stdout.slice(-600) }));
     }
   }
 
@@ -373,7 +373,7 @@ try {
       const r = runPs(path.join(stage, 'install.ps1'), ['-NonInteractive', '-Yes', '-DataDir', data], { home });
       const target = path.join(data, 'mcp-plugins', 'plugin-glm');
       const callTxt = fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '';
-      ok('t6-alm-success-exit0-and-output', r.status === 0 && /^\[OK\] 安装成功：plugin-glm 0\.11\.6-fixed-r1 已安装到 ALM 规定位置；宿主注册 \d+\/\d+ 成功/m.test(r.stdout) && /托管方式：ALM 托管（memory mcp install）/.test(r.stdout) && !/回退原因/.test(r.stdout), JSON.stringify({ status: r.status, out: r.stdout.slice(-900), err: r.stderr.slice(-300) }));
+      ok('t6-alm-success-exit0-and-output', r.status === 0 && /^\[OK\] 安装成功：plugin-glm 0\.11\.6-fixed-r2 已安装到 ALM 规定位置；宿主注册 \d+\/\d+ 成功/m.test(r.stdout) && /托管方式：ALM 托管（memory mcp install）/.test(r.stdout) && !/回退原因/.test(r.stdout), JSON.stringify({ status: r.status, out: r.stdout.slice(-900), err: r.stderr.slice(-300) }));
       ok('t6-alm-success-args-and-verify', /mcp install .*--data-dir .*--agents opencode,codex .*--yes --force --json/.test(callTxt) && /\[OK\] opencode  /.test(r.stdout) && /\[OK\] codex  /.test(r.stdout) && fs.existsSync(path.join(target, 'scripts', 'glm-mcp-server.mjs')) && fs.existsSync(path.join(home, '.codex', 'config.toml')), JSON.stringify({ callTxt, out: r.stdout.slice(-800) }));
       ok('t6-alm-success-clean-no-log', listInstallLogs(target).length === 0 && !/日志：/.test(r.stdout), JSON.stringify({ logs: listInstallLogs(target) }));
     }

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.11.6-fixed-r1",
+  "version": "0.11.6-fixed-r2",
   "managed": [
     ".gitignore",
     "CHANGELOG.md",

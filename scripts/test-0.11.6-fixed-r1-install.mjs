@@ -1,5 +1,5 @@
 // Author: Ansel · Chen
-// 0.11.6-fixed-r1：host registry 注册/校验/卸载沙盘 + 安装器/启动接管静态契约 + 版本同步
+// 0.11.6-fixed-r2：host registry 注册/校验/卸载沙盘 + 安装器/启动接管静态契约 + 版本同步
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/,
 try {
   const pkg = readJson(path.join(ROOT, 'package.json'));
   const mf = readJson(path.join(ROOT, 'mcp-plugin.json'));
-  ok('fixed-r1-version-sync', pkg.version === '0.11.6-fixed-r1' && mf.version === '0.11.6-fixed-r1', JSON.stringify({ pkg: pkg.version, mf: mf.version }));
+  ok('fixed-r1-version-sync', pkg.version === '0.11.6-fixed-r2' && mf.version === '0.11.6-fixed-r2', JSON.stringify({ pkg: pkg.version, mf: mf.version }));
 
   const home = path.join(TMP, 'home');
   const w = (rel, txt) => { const p = path.join(home, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, txt, 'utf8'); };
@@ -64,6 +64,12 @@ try {
   ok('wait-pause-contract', /if \(\$NonInteractive -and -not \$PauseAtEnd\) \{ return \}/.test(inst) && /function Exit-Install/.test(inst) && /^trap \{/m.test(inst));
   const rOkPause = runInstPause(['-NonInteractive', '-Yes', '-NoWriteMcp', '-SkipServiceTest', '-PauseAtEnd', '-DataDir', path.join(TMP, 'pause-data')]);
   ok('pause-success-visible', rOkPause.status === 0 && /\[OK\]/.test(rOkPause.stdout) && /Press any key to close/.test(rOkPause.stdout), JSON.stringify({ status: rOkPause.status, tail: String(rOkPause.stdout || '').slice(-400), err: String(rOkPause.stderr || '').slice(-200) }));
+  const dataReal = path.join(TMP, 'pause-data-real');
+  const rOkPauseReal = runInstPause(['-Yes', '-NoWriteMcp', '-SkipServiceTest', '-PauseAtEnd', '-DataDir', dataReal]);
+  ok('pause-menu-option2-real-args', rOkPauseReal.status === 0 && /\[OK\]/.test(rOkPauseReal.stdout) && /Press any key to close/.test(rOkPauseReal.stdout) && !/refusing standalone install/.test(rOkPauseReal.stdout) && !/elevated session detected/.test(rOkPauseReal.stdout) && fs.existsSync(path.join(dataReal, 'mcp-plugins', 'plugin-glm', 'package.json')), JSON.stringify({ status: rOkPauseReal.status, tail: String(rOkPauseReal.stdout || '').slice(-400) }));
+  const rNonTtyNoFlag = runInstPause(['-SelfCheckOnly']);
+  ok('non-tty-no-pause-without-flag', rNonTtyNoFlag.status === 0 && !/Press any key to close/.test(rNonTtyNoFlag.stdout), JSON.stringify({ status: rNonTtyNoFlag.status, tail: String(rNonTtyNoFlag.stdout || '').slice(-240) }));
+  ok('managed-excluded-from-elevated-block', /if \(-not \$IsManagedMode -and \(Is-Elevated\)\)/.test(inst));
   const rParamPause = runInstPause(['-NonInteractive', '-PauseAtEnd', '-BogusOption']);
   ok('pause-paramfail-visible', rParamPause.status === 2 && /\[ERROR\]/.test(rParamPause.stdout) && /Press any key to close/.test(rParamPause.stdout), JSON.stringify({ status: rParamPause.status, tail: String(rParamPause.stdout || '').slice(-300) }));
   const rSelfPause = runInstPause(['-SelfCheckOnly', '-PauseAtEnd']);

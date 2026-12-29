@@ -77,7 +77,7 @@ function Show-Help {
     Line '  install.ps1 -NonInteractive -Yes -RunningProcess keep|kill        已有运行中 plugin-glm 时的进程策略（keep=保留稍后安装 exit44 / kill=停止并立即安装）'
     Line '  install.ps1 -NonInteractive -Yes -NoPause                         结束不等待按键（自动化调用；交互默认 Press any key）'
     Line '  install.ps1 -PauseAtEnd                                          即使带 -NonInteractive 也在结束时停留（菜单子进程使用）'
-    Line '退出码：0 成功，1 写入失败回滚，2 参数错误，5 提权拒绝，6 目标非法，7 自检失败（零写入），8 安装后验证/服务可拉起性失败，43 端口/实例冲突，44 保留现有进程暂缓安装'
+    Line '退出码：0 成功，1 写入失败回滚，2 参数错误，6 目标非法，7 自检失败（零写入），8 安装后验证/服务可拉起性失败，43 端口/实例冲突，44 保留现有进程暂缓安装'
 }
 function Show-Menu {
     $self = $PSCommandPath
@@ -573,10 +573,10 @@ try {
         Exit-Install 6
     }
 
-    # ⑦ 独立安装未提权（DryRun/SelfCheckOnly 只告警）
+    # ⑦ 安装位置与行为一致性：提权会话与普通会话使用同一 USERPROFILE 目标路径与同一权限继承；
+    #    提权不再拒绝、不再告警，独立安装继续使用同一 TargetDir 与同一套安装逻辑。
     if (-not $IsManagedMode -and (Is-Elevated)) {
-        if ($DryRun -or $SelfCheckOnly) { Warn 'elevated session: self-check/dry-run only; real standalone install is refused (run as normal user)' }
-        else { Fail 'refusing standalone install from an elevated session; run install.ps1 as the normal user (or install through agent-local-memory).' 5 }
+        $script:ElevatedSameTarget = $true
     }
 
     # ⑧ 端口占用（主机/端口取 target config.json，缺失取 config.example.json；不写死 9030）
