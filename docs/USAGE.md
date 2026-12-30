@@ -1,8 +1,10 @@
 # 使用说明
 
-本文档适用于 `plugin-glm 0.11.6-fixed-r2`。English: [USAGE.en.md](USAGE.en.md)。
+本文档适用于 `plugin-glm 0.12.0`。English: [USAGE.en.md](USAGE.en.md)。
 
-> 0.11.6-fixed-r2：安装器结束后停留显示结论且不再因提权拒绝独立安装；普通/提权会话统一目标路径与安装行为。同时包含 0.11.6-fixed-r1 的会话重建续跑、停止挂起 24h、结果缓存 24h、空白页自动清理、改名弹窗清理，以及 0.11.5 安装器 F1–F9 与改名刷新验证 R1–R4；`-Uninstall` 可卸载并恢复宿主项；详情见 README 与 `RELEASE-NOTES.md`。
+> 0.12.0：Provider 解耦与千问 Qwen 接入。GLM 优先级 1、Qwen 优先级 2，Provider 内模型链降级，全部失败/阻塞才切下一 Provider；图+文服务器阻塞默认先切 Provider，全部阻塞返回 SVG 委托（`RENDER_SVG_REDELEGATE`）；`memoryPolicy` 新默认 `fresh`（旧任务 `sticky`）；MCP 工具新增可选 `provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy` 参数；Qwen 支持 `qwen-3.8-flash`/`qwen-快速`、思考研究、对话/千问go（实测 Qwen3.8-Flash 不支持思考研究，默认 thinking=off）；详见 README 与 `RELEASE-NOTES.md`。
+>
+> 0.11.6-fixed-r2（历史）：安装器结束后停留显示结论且不再因提权拒绝独立安装；普通/提权会话统一目标路径与安装行为。同时包含 0.11.6-fixed-r1 的会话重建续跑、停止挂起 24h、结果缓存 24h、空白页自动清理、改名弹窗清理，以及 0.11.5 安装器 F1–F9 与改名刷新验证 R1–R4；`-Uninstall` 可卸载并恢复宿主项；详情见 README 与 `RELEASE-NOTES.md`。
 >
 > 0.11.4：调度器漂移审计/浏览器状态可见性/上传总时限/旧任务 TTL 与交付闭环硬化（默认不抢前台；uploadTimeoutSec=600s 可配 30–1800）。
 

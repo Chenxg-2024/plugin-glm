@@ -1,6 +1,32 @@
-# plugin-glm 0.11.6-fixed-r2 升级发布说明
+# plugin-glm 0.12.0 升级发布说明
 
 > 作者：Ansel · Chen · 发布日期：2026-12-29 · 适用：Windows 上使用 OpenCode / Codex / WorkBuddy / Claude 等 MCP 客户端调用 chatglm.cn 网页版的用户
+
+## 0.12.0 更新（2026-12-30）
+
+### 一句话总结
+
+**同一个插件现在同时对接智谱 GLM 和千问 Qwen 两个网页版模型：先按优先级用 GLM，GLM 模型链都失败/阻塞才自动切到千问；图片+文字被服务器阻塞时会切 Provider，全部阻塞就挂起并告诉你把图片转成 SVG 再委托。**
+
+### 这一版更新了什么
+
+- **双 Provider 调度**：GLM（`chatglm.cn`，优先级 1）与千问 Qwen（`www.qianwen.com`，优先级 2）；Provider 内模型链降级（GLM：`GLM-5.4 → GLM-5.3 → GLM-5.3-flash`；Qwen：`qwen-3.8-flash → qwen-快速`），全失败/阻塞才切下一 Provider；认证失效直接切 Provider 不耗预算。
+- **千问 Qwen 接入**：登录态检测（已登录直接可用）、模型切换、思考研究开关、对话/千问go 工作模式、新对话、发送与回复采集；真实页面验证：登录 in、模型/思考/模式切换、发问并收到真实回复全部通过。
+- **Qwen 真实能力修正**：实测 `Qwen3.8-Flash` 不支持思考研究（页面提示），默认 `thinking=off`；`qwen-快速` 支持思考研究开/关；不支持的组合会被拦截，不会误发。
+- **图+文阻塞处理**：默认 `switch_then_svg`（先切支持图片的 Provider；全部阻塞后任务挂起并返回 `RENDER_SVG_REDELEGATE`，要求委托方用 SVG 重新委托；SVG 轮重置冷却并从优先级 1 重新探测）。
+- **记忆与缓存**：新任务默认 `fresh`（新会话不继承摘要），旧任务/旧配置保持 `sticky`；缓存结果按「请求指纹 + 执行画像（Provider/模型/思考/模式/记忆）」隔离，并兼容旧版 r2 缓存。
+- **可选参数（向后兼容）**：`glm_ask`、`glm_review`、`glm_self_review` 新增 `provider`、`model`、`thinking`、`workMode`、`memoryPolicy`、`imageBlockPolicy` 可选参数；不传则按保存配置/默认值执行，旧调用方式不变。
+- **资源**：默认不预热、一 Provider 一页池（`pagePolicy.poolSize=1`）。
+
+### 验证
+
+- 新增 6 个 0.12.0 测试文件（93 项断言）全部通过；全量回归 47 个测试文件 ALL PASS。
+- 真实 Qwen 页面验证留档：`docs/reviews/v0.12.0/qwen-live-verify-20261230.md`。
+
+### 升级注意
+
+- 旧配置自动迁移：没有 `providerConfig` 的配置会生成默认双 Provider 配置并保留原 Chrome profile/端口等设置；旧任务默认仍走 GLM，`memoryPolicy=sticky`。
+- 如果你的网络/账号无法访问 `www.qianwen.com`，GLM 仍为优先级 1，日常调用不受影响。
 
 ## 0.11.6-fixed-r2 更新（2026-12-29）
 
@@ -99,9 +125,9 @@
 
 ## 怎么升级
 
-1. 下载并解压 `plugin-glm-0.11.6-fixed-r2` 安装包（或直接使用上方公开源码目录）。
+1. 下载并解压 `plugin-glm-0.12.0` 安装包（或直接使用上方公开源码目录）。
 2. 运行 `install.bat` / `install.ps1`（已安装过可直接覆盖升级，原 `config.json` 和浏览器配置会保留）。
-3. 重启你的 MCP 宿主（如 OpenCode），确认插件版本为 `0.11.6-fixed-r2`；受管方式可使用 ALM 的升级/重启命令。
+3. 重启你的 MCP 宿主（如 OpenCode），确认插件版本为 `0.12.0`；受管方式可使用 ALM 的升级/重启命令。
 
 ## 可能还遗留的缺口与注意事项
 
@@ -115,7 +141,7 @@
 
 - 全量自动化回归：41 个测试文件全部通过（含 0.11.6 调度恢复等 4 个新增测试文件 20 / 26 / 15 / 19 项断言，范围补充测试 23 项断言，以及本轮安装/接管新增 `test-0.11.6-fixed-r1-install.mjs` 12 项、`test-0.11.6-fixed-r1-flow.mjs` 36 项断言）。
 - 安装器/改名相关：安装容错 36 项、改名刷新 16 项、ALM 探测 13 项全部通过；新增安装/接管流程动态 36 项（服务可拉起性测试、运行中进程 keep/kill、ALM 成功/失败回退/0 宿主跳过、宿主注册非阻断、10 秒接管默认保留与显式接管）。
-- 受管实例：`/health` 返回 `version:"0.11.6-fixed-r2"`、`ready:true`、`scheduler:true`；源文件与受管目录关键文件 SHA-256 一致。
+- 受管实例：`/health` 返回 `version:"0.12.0"`、`ready:true`、`scheduler:true`；源文件与受管目录关键文件 SHA-256 一致。
 - 评审：按“双批方案 + GLM 复核”流程验收，阻断级问题为 0。
 
 ## 注意事项

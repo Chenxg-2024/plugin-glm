@@ -75,6 +75,10 @@ import { waitWithPageRecovery } from './wait-recovery.mjs';
 import { writeDiagnostic, sanitizePage, textFingerprint } from './task-diagnostics.mjs';
 import { sortDuplicateCandidates, chooseReuseCandidate, makeInvalidTargetError, readSchedulerConfig, registerBlockedProbe, registerTaskRunner } from './task-scheduler.mjs';
 import { regenerateLastAnswer, probePageReply, pageSnapshot, promptFingerprint } from './glm-page.mjs';
+import { effectiveProviderConfig, resolveExecutionPlan } from './provider-runtime.mjs';
+import { cacheProfileKey } from './provider-plan.mjs';
+import { applyTaskProviderOutcome, applySvgRedelegation } from './provider-task-state.mjs';
+import { ensureQwenPage as qwenEnsurePage, qwenLoginStatus, qwenApplySelection, qwenNewChat, qwenSendPrompt, qwenWaitReply, QWEN_URL as QWEN_PAGE_URL } from './qwen-page.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
@@ -651,13 +655,16 @@ function readServerVersion() {
   catch { return 'unknown'; }
 }
 function readConfig() {
-  try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '')); }
-  catch (e) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    // 0.12.0：配置读取时自动补齐/迁移 providerConfig（不写回磁盘；旧配置 memoryPolicy=sticky）
+    try { return effectiveProviderConfig(raw).config; } catch { return raw; }
+  } catch (e) {
     if (!configWarned) {
       configWarned = true;
       try { console.error('[WARN] config.json 缺失或不可解析，使用默认值: ' + String((e && e.message) || e)); } catch { /* ignore */ }
     }
-    return {};
+    try { return effectiveProviderConfig({}).config; } catch { return {}; }
   }
 }
 
@@ -1682,6 +1689,12 @@ export const TOOLS = [
         targetTaskId: { type: 'string', description: 'duplicateDecision:reuse 时指定的可复用 exact 候选任务 ID' },
         priority: { type: 'integer', minimum: 0, maximum: 9, description: '任务优先级 0–9（默认 0，越大越先；含 aging 与饥饿保护）' },
         hardTimeoutSec: { type: 'number', description: '显式硬超时秒数（默认 0 永不自动触发；>0 到期进入 timeout 终态 hard-timeout）' },
+        provider: { type: 'string', description: '0.12.0 Provider：glm|qwen（默认按保存配置优先级）' },
+        model: { type: 'string', description: '0.12.0 模型（需在 Provider Manifest/modelChain 内）' },
+        thinking: { type: 'string', description: '0.12.0 思考模式（Provider 枚举，如 快速/深度/极致 或 on/off）' },
+        workMode: { type: 'string', description: '0.12.0 工作模式（glm: chat/task；qwen: chat/task=千问go）' },
+        memoryPolicy: { type: 'string', enum: ['fresh', 'sticky'], description: '0.12.0 记忆策略：fresh 新会话不继承；sticky 持续会话/跨 Provider 注入上下文' },
+        imageBlockPolicy: { type: 'string', enum: ['switch_then_svg', 'svg_then_switch', 'switch_only', 'svg_only'], description: '0.12.0 图+文服务器阻塞策略（默认 switch_then_svg）' },
       },
     },
   },
@@ -1710,6 +1723,12 @@ export const TOOLS = [
         targetTaskId: { type: 'string', description: 'duplicateDecision:reuse 时指定的可复用 exact 候选任务 ID' },
         priority: { type: 'integer', minimum: 0, maximum: 9, description: '任务优先级 0–9（默认 0，越大越先；含 aging 与饥饿保护）' },
         hardTimeoutSec: { type: 'number', description: '显式硬超时秒数（默认 0 永不自动触发；>0 到期进入 timeout 终态 hard-timeout）' },
+        provider: { type: 'string', description: '0.12.0 Provider：glm|qwen（默认按保存配置优先级）' },
+        model: { type: 'string', description: '0.12.0 模型（需在 Provider Manifest/modelChain 内）' },
+        thinking: { type: 'string', description: '0.12.0 思考模式（Provider 枚举，如 快速/深度/极致 或 on/off）' },
+        workMode: { type: 'string', description: '0.12.0 工作模式（glm: chat/task；qwen: chat/task=千问go）' },
+        memoryPolicy: { type: 'string', enum: ['fresh', 'sticky'], description: '0.12.0 记忆策略：fresh 新会话不继承；sticky 持续会话/跨 Provider 注入上下文' },
+        imageBlockPolicy: { type: 'string', enum: ['switch_then_svg', 'svg_then_switch', 'switch_only', 'svg_only'], description: '0.12.0 图+文服务器阻塞策略（默认 switch_then_svg）' },
       },
     },
   },
@@ -1785,6 +1804,12 @@ export const TOOLS = [
         targetTaskId: { type: 'string', description: '可复用 exact 候选任务 ID' },
         priority: { type: 'integer', minimum: 0, maximum: 9, description: '任务优先级 0–9' },
         hardTimeoutSec: { type: 'number', description: '显式硬超时秒数（默认 0 永不自动触发）' },
+        provider: { type: 'string', description: '0.12.0 Provider：glm|qwen（默认按保存配置优先级）' },
+        model: { type: 'string', description: '0.12.0 模型（需在 Provider Manifest/modelChain 内）' },
+        thinking: { type: 'string', description: '0.12.0 思考模式（Provider 枚举）' },
+        workMode: { type: 'string', description: '0.12.0 工作模式（chat/task）' },
+        memoryPolicy: { type: 'string', enum: ['fresh', 'sticky'], description: '0.12.0 记忆策略' },
+        imageBlockPolicy: { type: 'string', enum: ['switch_then_svg', 'svg_then_switch', 'switch_only', 'svg_only'], description: '0.12.0 图+文服务器阻塞策略' },
       },
     },
   },
@@ -4940,6 +4965,66 @@ export function classifyTaskFailure(e, task = {}) {
 }
 
 // 统一任务执行 worker：认领租约、资源排队、调用页面执行、分类重试/阻塞/恢复；不因 answer-stopped/timeout 判死。
+// 0.12.0：Qwen 任务执行分支（真实 Qwen 页面，登录检测/模式切换/发送/等待；独立于 GLM 页面链）
+async function runQwenTaskWorkerLoop(taskId, name, taskIn, mergedIn) {
+  const cfg = readSchedulerConfig();
+  let stopHeartbeat = () => {};
+  try {
+    let cur = getTask(taskId) || taskIn;
+    if (!cur || isTerminalTask(cur) || normalizeTaskStatus(cur.status) === 'blocked') return;
+    if (!(normalizeTaskStatus(cur.status) === 'running' && cur.lease && Number(cur.lease.ownerPid) === process.pid)) {
+      const c = await claimTask(taskId, { ownerPid: process.pid, ttlMs: cfg.leaseTtlMs });
+      if (!c) return;
+      cur = c;
+    }
+    stopHeartbeat = startTaskHeartbeat(taskId);
+    const page = await qwenEnsurePage();
+    const login = await qwenLoginStatus(page);
+    if (login.loginState !== 'in') {
+      const err = new Error('qwen 登录态不可用：' + login.loginState); err.code = 'login-required'; err.errorCode = 'login-required'; throw err;
+    }
+    if (String(cur.memoryPolicy || 'fresh') === 'fresh') { try { await qwenNewChat(page); } catch { /* ignore */ } }
+    const selRes = await qwenApplySelection(page, { model: cur.providerModel || 'qwen-3.8-flash', thinking: cur.providerThinking || 'on', workMode: cur.providerWorkMode || 'chat' });
+    if (!selRes.ok) { const err = new Error(selRes.error || 'qwen selection failed'); err.code = 'provider-blocked'; err.errorCode = 'provider-blocked'; throw err; }
+    const promptText = String(cur.prompt || cur.instruction || mergedIn.prompt || mergedIn.instruction || '');
+    await qwenSendPrompt(page, promptText);
+    const wr = await qwenWaitReply(page, { timeoutSec: Math.max(1, Number(cur.timeoutSec) || 600), pollMs: 1000 });
+    if (!wr.ok) { const err = new Error(wr.timeout ? 'qwen wait timeout' : (wr.errorText || 'qwen wait failed')); err.code = wr.timeout ? 'timeout' : 'provider-blocked'; err.errorCode = err.code; throw err; }
+    const result = { text: String(wr.text || ''), conversationId: '', url: (page && page.url) || QWEN_PAGE_URL, model: cur.providerModel || 'qwen-3.8-flash', providerId: 'qwen', attemptId: cur.attemptId || '', epoch: Number(cur.epoch || 1) || 1, userMsgCount: 0 };
+    await finishTask(cur, result);
+    return;
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    const outcome = /login|未登录|登录态|auth/i.test(msg) ? 'auth_expired' : 'blocked';
+    const pr = await applyProviderOutcomeToTask(taskId, { outcome, errorCode: String(e && (e.errorCode || e.code) || ''), payload: {}, result: { epoch: cur.epoch, attemptId: cur.attemptId } }).catch(() => ({ ok: false }));
+    if (pr && pr.ok) {
+      if (['switch_provider', 'next_model', 'retry_page_lost', 'remove_model', 'image_block_switch_provider'].includes(pr.action)) return;
+      if (['return_svg', 'dead_letter', 'cancelled', 'suspended'].includes(pr.action)) return;
+    }
+    const latest = getTask(taskId) || taskIn || {};
+    if (!isTerminalTask(latest)) await finalizeTask(taskId, 'failed', '', (e && (e.errorCode || e.code)) || 'provider-error', { errorCode: (e && (e.errorCode || e.code)) || 'provider-error', nextAction: msg.slice(0, 200) }).catch(() => null);
+    return;
+  } finally {
+    try { stopHeartbeat(); } catch { /* ignore */ }
+  }
+}
+
+// 0.12.0：错误 → Provider outcome 分类（供 worker catch 接入 orchestrator；旧任务无 providerPlan 时不走此路径）
+export function providerOutcomeFromError(e, latest = {}) {
+  const msg = String((e && e.message) || e || '');
+  const code = String((e && (e.errorCode || e.code)) || '');
+  const text = msg + ' ' + code;
+  const hasImages = (Array.isArray(latest.files) && latest.files.length > 0) || (Array.isArray(latest.requestFiles) && latest.requestFiles.length > 0);
+  if (hasImages && /服务器阻塞|服务端阻塞|图片.{0,8}阻塞|图\+文.{0,12}阻塞|image[_-]?blocked/i.test(text)) {
+    return { outcome: 'IMAGE_BLOCKED', errorCode: 'IMAGE_BLOCKED', payload: { hasImages: true, hasText: true, textPathHealthy: true } };
+  }
+  if (/login|登录|auth|未登录|登录态|session.?expired/i.test(text)) return { outcome: 'auth_expired', errorCode: code || 'auth-required' };
+  if (/page.?lost|target closed|页面关闭|页面丢失|未找到 .*页面|no target/i.test(text)) return { outcome: 'page_lost', errorCode: code || 'page-lost' };
+  if (/model.?unavailable|模型.*(不可用|不存在|下线)|model not found/i.test(text)) return { outcome: 'model_unavailable', errorCode: code || 'model-unavailable' };
+  if (/timeout|超时|stall|卡顿/i.test(text)) return { outcome: 'stall', errorCode: code || 'stall' };
+  return { outcome: 'blocked', errorCode: code || 'provider-blocked' };
+}
+
 async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
   const cfg = readSchedulerConfig();
   let stopHeartbeat = () => {};
@@ -4975,6 +5060,12 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
         }
       }
       const runAgent = String(cur.agentId || agentIdIn || mergedIn.agentId || 'default');
+      if (String(cur.providerId || 'glm') === 'qwen') {
+        await runQwenTaskWorkerLoop(taskId, name, cur, { ...mergedIn, agentId: runAgent, taskId });
+        const afterQ = getTask(taskId);
+        if (afterQ && !isTerminalTask(afterQ) && normalizeTaskStatus(afterQ.status) === 'queued') continue;
+        return;
+      }
       const merged = { ...mergedIn, agentId: runAgent, taskId };
       let gateHeld = false;
       let advanced = false;
@@ -5034,6 +5125,18 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
           }
           if (e && e.taskClassified) return; // callTool 直接路径（如 self-review）已完成分类/落盘/重启安排
           if (isTerminalTask(latest)) return;
+          // 0.12.0：所有 Provider 失败类型 → orchestrator 决策（模型链降级/切 Provider/认证/页丢失/图+文阻塞/SVG 挂起/终态）
+          try {
+            if (latest.providerPlan) {
+              const ocX = providerOutcomeFromError(e, latest);
+              const prX = await applyProviderOutcomeToTask(taskId, { outcome: ocX.outcome, errorCode: ocX.errorCode, payload: ocX.payload || {}, result: { epoch: claimed.epoch !== undefined ? claimed.epoch : latest.epoch, attemptId: claimed.attemptId !== undefined ? claimed.attemptId : latest.attemptId } });
+              if (prX && prX.ok) {
+                auditLog({ agentId: latest.agentId || runAgent, action: 'provider-outcome', taskId, outcome: ocX.outcome, providerAction: prX.action, providerId: (prX.task && prX.task.providerId) || '', model: (prX.task && prX.task.providerModel) || '' });
+                if (['switch_provider', 'next_model', 'retry_page_lost', 'remove_model', 'image_block_switch_provider'].includes(prX.action)) { advanced = true; continue; }
+                if (['return_svg', 'dead_letter', 'cancelled', 'suspended'].includes(prX.action)) return;
+              }
+            }
+          } catch { /* ignore provider-hook error and fall back to existing classification */ }
           const info = classifyTaskFailure(e, { ...claimed, ...latest });
           const diagPage = (e && e.page) ? e.page : { baseline: latest.latestBaseline || { userMsgBaseline: latest.userMsgBaseline, assistantMsgBaseline: latest.assistantMsgBaseline } };
           const diagRes = await writeDiagnostic({
@@ -5164,6 +5267,32 @@ async function runTaskWorkerLoop(taskId, name, agentIdIn, mergedIn) {
   }
 }
 
+// 0.12.0：Provider 调度结果 → 任务落盘（供 worker/重试/SVG 重新委托调用）
+export async function applyProviderOutcomeToTask(taskId, { outcome = '', errorCode = '', now = Date.now(), payload = {}, result = null } = {}) {
+  const cur = getTask(String(taskId || ''));
+  if (!cur) return { ok: false, reason: 'task-not-found' };
+  if (isTerminalTask(cur)) return { ok: false, reason: 'task-terminal' };
+  const res = applyTaskProviderOutcome(cur, { outcome, errorCode, now, payload, result });
+  if (!res.ok) {
+    if (res.reason === 'stale_attempt' || res.reason === 'state-not-running') {
+      auditLog({ agentId: cur.agentId || 'default', action: 'provider-outcome-dropped', taskId: String(taskId), outcome, reason: res.reason, expected: res.expected || null, got: res.got || null });
+    }
+    return res;
+  }
+  const updated = await updateTask(String(taskId), res.patch, { recovery: true }).catch(() => null);
+  return { ...res, task: updated || getTask(String(taskId)) || cur };
+}
+
+export async function redelegateSvgTask(taskId, { now = Date.now() } = {}) {
+  const cur = getTask(String(taskId || ''));
+  if (!cur) return { ok: false, reason: 'task-not-found' };
+  if (isTerminalTask(cur)) return { ok: false, reason: 'task-terminal' };
+  const res = applySvgRedelegation(cur, { now });
+  if (!res.ok) return res;
+  const updated = await updateTask(String(taskId), res.patch, { recovery: true }).catch(() => null);
+  return { ...res, task: updated || getTask(String(taskId)) || cur };
+}
+
 export function launchRecordedTask(task) {
   if (!task || !task.taskId) return false;
   const id = String(task.taskId);
@@ -5265,6 +5394,38 @@ export async function runTool(agentId, name, args) {
   const dupDecisionRaw = (merged.duplicateDecision === undefined || merged.duplicateDecision === null || merged.duplicateDecision === '') ? '' : String(merged.duplicateDecision).trim();
   if (dupDecisionRaw && !['reuse', 'new'].includes(dupDecisionRaw)) return invalidToolResponse('invalid-duplicate-decision', { agentId, detail: 'duplicateDecision 只允许 reuse/new' });
   const timeoutSec = Math.max(1, Number(merged.timeoutSec) || (name === 'glm_ask' ? 600 : 900));
+  // 0.12.0：可选执行参数（provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy）→ 保存配置 + 任务级覆盖解析
+  const providerOverrides = {};
+  if (merged.provider !== undefined && merged.provider !== null && merged.provider !== '') providerOverrides.providerId = String(merged.provider).trim() || undefined;
+  if (merged.providerId !== undefined && merged.providerId !== null && merged.providerId !== '' && !providerOverrides.providerId) providerOverrides.providerId = String(merged.providerId).trim() || undefined;
+  if (merged.model !== undefined && merged.model !== null && merged.model !== '') providerOverrides.model = String(merged.model).trim() || undefined;
+  if (merged.thinking !== undefined && merged.thinking !== null && merged.thinking !== '') providerOverrides.thinking = String(merged.thinking).trim() || undefined;
+  if (merged.workMode !== undefined && merged.workMode !== null && merged.workMode !== '') providerOverrides.workMode = String(merged.workMode).trim() || undefined;
+  if (merged.memoryPolicy !== undefined && merged.memoryPolicy !== null && merged.memoryPolicy !== '') providerOverrides.memoryPolicy = String(merged.memoryPolicy).trim() || undefined;
+  let providerPlan = null;
+  let providerProfile = null;
+  let providerConfigSnapshot = null;
+  try {
+    const preFiles = Array.isArray(merged.files) ? merged.files : [];
+    const planRes = resolveExecutionPlan(readConfig(), { taskOverrides: providerOverrides, hasImages: preFiles.length > 0 });
+    if (!planRes.ok) return invalidToolResponse('invalid-provider-selection', { agentId, detail: (planRes.errors || []).join('; ') || 'Provider 参数校验失败', errors: planRes.errors || [] });
+    providerPlan = planRes.plan;
+    providerProfile = planRes.profile;
+    providerConfigSnapshot = planRes.providerConfig;
+    if (merged.imageBlockPolicy !== undefined && merged.imageBlockPolicy !== null && merged.imageBlockPolicy !== '') {
+      const ib = String(merged.imageBlockPolicy).trim();
+      if (!['switch_then_svg', 'svg_then_switch', 'switch_only', 'svg_only'].includes(ib)) return invalidToolResponse('invalid-provider-selection', { agentId, detail: 'imageBlockPolicy 只允许 switch_then_svg/svg_then_switch/switch_only/svg_only' });
+      providerPlan.imageBlockPolicy = { ...(providerPlan.imageBlockPolicy || {}), onImageBlock: ib };
+      const byProv = providerPlan.imageBlockPolicyByProvider || {};
+      for (const k of Object.keys(byProv)) byProv[k] = { ...byProv[k], onImageBlock: ib };
+      providerPlan.imageBlockPolicyByProvider = byProv;
+    }
+  } catch (e) {
+    return invalidToolResponse('invalid-provider-selection', { agentId, detail: String((e && e.message) || e).slice(0, 240) });
+  }
+  const hasExplicitProviderOverride = Object.keys(providerOverrides).length > 0;
+  const legacyGlmDefault = !hasExplicitProviderOverride && providerProfile.providerId === 'glm' && providerProfile.model === 'GLM-5.4' && providerProfile.thinking === '深度' && providerProfile.workMode === 'chat';
+  const executionProfileKey = legacyGlmDefault ? '' : cacheProfileKey(providerProfile);
   const cfgLimits = readConfig();
   const maxUploadFiles = Math.min(32, Math.max(1, Math.floor(Number(cfgLimits.maxUploadFiles) || MAX_UPLOAD_FILES)));
   const maxUploadTotalBytes = Math.max(1024, Number(cfgLimits.maxUploadTotalBytes) || MAX_UPLOAD_TOTAL_BYTES);
@@ -5324,6 +5485,7 @@ export async function runTool(agentId, name, args) {
       prompt: String(merged.prompt || ''), instruction: String(merged.instruction || ''),
       files: rawFiles, fileDigests: filesMeta, done: !!merged.done,
       model: String(readConfig().model || ''), allowExternal: !!merged.allowExternal,
+      executionProfile: executionProfileKey,
     });
   } catch (e) {
     return invalidToolResponse('invalid-files', { agentId, detail: String((e && e.message) || e).slice(0, 240), limits: limitInfo, repairs });
@@ -5428,6 +5590,16 @@ export async function runTool(agentId, name, args) {
       doneRequested: !!merged.done,
       status: 'queued', phase: pendingDecision ? 'awaiting-duplicate-decision' : 'received',
       promptId, attempt: Number(merged.attempt || 1), reason: '',
+      providerId: providerProfile.providerId,
+      providerModel: providerProfile.model,
+      providerThinking: providerProfile.thinking,
+      providerWorkMode: providerProfile.workMode,
+      memoryPolicy: providerProfile.memoryPolicy,
+      providerPlan,
+      providerConfigSnapshot,
+      attemptId: 'att-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+      epoch: 1,
+      imageBlockPolicy: providerPlan ? providerPlan.imageBlockPolicy : null,
     });
     const diag = await writeTaskDiagnostic(task, 'duplicate-detected', {
       decision: pendingDecision ? 'duplicate-ask' : (duplicateOf ? 'duplicate-new' : 'no-duplicate'),

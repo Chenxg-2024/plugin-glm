@@ -1,6 +1,32 @@
-# plugin-glm 0.11.6-fixed-r2 Release Notes
+# plugin-glm 0.12.0 Release Notes
 
 > Author: Ansel · Chen · Released: 2026-12-29 · For Windows users calling chatglm.cn through MCP clients such as OpenCode, Codex, WorkBuddy and Claude
+
+## 0.12.0 update (2026-12-30)
+
+### In one sentence
+
+**The same plugin now works with both Zhipu GLM and Qwen web apps: it uses GLM first by priority, falls back to Qwen only when the whole GLM model chain fails/blocks, switches provider on image+text server blocking, and when every provider blocks it suspends and asks you to re-delegate with SVG images.**
+
+### What changed
+
+- **Dual-provider dispatch**: GLM (`chatglm.cn`, priority 1) and Qwen (`www.qianwen.com`, priority 2); degrade within a provider model chain (GLM: `GLM-5.4 → GLM-5.3 → GLM-5.3-flash`; Qwen: `qwen-3.8-flash → qwen-快速`), switch provider only when all candidates fail/block; auth expiry switches provider without consuming the retry budget.
+- **Qwen integration**: login detection (works with an already logged-in profile), model selection, 思考研究 toggle, 对话/千问go work modes, new chat, send and reply collection; verified on the real page (login in, model/thinking/work-mode switches, real question and reply).
+- **Real-capability correction**: `Qwen3.8-Flash` does not support 思考研究 (page toast); default thinking is `off`; `qwen-快速` supports on/off; unsupported combinations are blocked instead of mis-sent.
+- **Image+text blocking**: default `switch_then_svg` (switch to a provider that supports images first; if all block, suspend the task with `RENDER_SVG_REDELEGATE` asking the delegator for SVG; the SVG round resets cooldowns and restarts from priority 1).
+- **Memory and cache**: new tasks default to `fresh` (no inherited summary); legacy tasks/configs stay `sticky`; result cache keys include the execution profile (provider/model/thinking/workMode/memoryPolicy) and remain compatible with r2 cached results.
+- **Optional parameters (backward compatible)**: `glm_ask`, `glm_review`, `glm_self_review` accept optional `provider`, `model`, `thinking`, `workMode`, `memoryPolicy`, `imageBlockPolicy`; omitting them keeps the saved/default behaviour and existing calls keep working.
+- **Resources**: no prewarm by default, one page pool per provider (`pagePolicy.poolSize=1`).
+
+### Verification
+
+- Six new 0.12.0 test files (93 assertions) pass; full regression 47 test files ALL PASS.
+- Real Qwen page verification archive: `docs/reviews/v0.12.0/qwen-live-verify-20261230.md`.
+
+### Upgrade notes
+
+- Legacy configs migrate automatically: configs without `providerConfig` get the default dual-provider config while keeping the existing Chrome profile/ports; legacy tasks stay on GLM with `memoryPolicy=sticky`.
+- If your network/account cannot reach `www.qianwen.com`, GLM remains priority 1 and normal calls are unaffected.
 
 ## 0.11.6-fixed-r2 update (2026-12-29)
 
@@ -99,9 +125,9 @@ This release makes the plugin **keep working when things go wrong, stop looping,
 
 ## How to upgrade
 
-1. Download and extract the `plugin-glm-0.11.6-fixed-r2` package (or use the public source tree).
+1. Download and extract the `plugin-glm-0.12.0` package (or use the public source tree).
 2. Run `install.bat` / `install.ps1` (running it over an existing install keeps `config.json` and browser settings).
-3. Restart your MCP host (e.g. OpenCode) and confirm the plugin version is `0.11.6-fixed-r2`; managed installs can use ALM upgrade/restart commands.
+3. Restart your MCP host (e.g. OpenCode) and confirm the plugin version is `0.12.0`; managed installs can use ALM upgrade/restart commands.
 
 ## Known limits and notes
 
@@ -115,7 +141,7 @@ This release makes the plugin **keep working when things go wrong, stop looping,
 
 - Full automated regression: all 41 test files pass (including 4 new scheduling/recovery files with 20 / 26 / 15 / 19 assertions, 23 scope-addendum assertions, and the new installer/takeover files `test-0.11.6-fixed-r1-install.mjs` 12 and `test-0.11.6-fixed-r1-flow.mjs` 36).
 - Installer/rename suites: install resilience 36, rename refresh-verify 16, ALM detect/adopt 13 — all pass; new installer/takeover flow suite 36 (service start test, running-process keep/kill, ALM success/fallback/zero-host skip, non-blocking host registration, 10-second takeover default keep and explicit takeover).
-- Managed instance: `/health` returns `version:"0.11.6-fixed-r2"`, `ready:true`, `scheduler:true`; SHA-256 of key source and managed files match.
+- Managed instance: `/health` returns `version:"0.12.0"`, `ready:true`, `scheduler:true`; SHA-256 of key source and managed files match.
 - Review: two-batch plan plus GLM cross-review acceptance; zero blocking findings.
 
 ## Notes

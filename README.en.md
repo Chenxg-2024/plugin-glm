@@ -1,10 +1,12 @@
 # plugin-glm
 
-A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** on chatglm.cn into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
+A local MCP server that turns the web version of **GLM-5.4 Deep Thinking** (chatglm.cn) and **Qwen** (qianwen.com) into a review and second-opinion assistant for MCP clients such as OpenCode, Codex, WorkBuddy and Claude.
 
-Current version: `0.11.6-fixed-r2` · [中文](README.md)
+Current version: `0.12.0` · [中文](README.md)
 
-> **0.11.6-fixed-r2 (highlights)**: this plugin automates GLM web chat for you. This release fixes installer window-close and elevated-session refusal issues, unifies install path/behaviour, and keeps the 0.11.6 scheduling recovery, suspend/resume, 24h cache, blank-tab sweep and installer/takeover improvements:
+> **0.12.0 (highlights)**: provider decoupling + Qwen integration + unique provider priority with model-chain fallback. GLM priority 1, Qwen priority 2; degrade within a provider along its model chain, switch provider only after all candidates fail/block; image+text server blocking switches provider first and then asks the delegator for SVG; `memoryPolicy` defaults to `fresh` for new tasks/configs (legacy tasks/configs migrate to `sticky`); cache keys include the execution profile while keeping r2 compatibility; no prewarm by default and one page pool per provider; `glm_ask/glm_review/glm_self_review` accept optional `provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy` parameters; real-page testing showed Qwen3.8-Flash does not support 思考研究 (default thinking=off; qwen-快速 supports on/off).
+>
+> **0.11.6-fixed-r2 (history)**: this plugin automates GLM web chat for you. This release fixes installer window-close and elevated-session refusal issues, unifies install path/behaviour, and keeps the 0.11.6 scheduling recovery, suspend/resume, 24h cache, blank-tab sweep and installer/takeover improvements:
 > - **Install success + service start test**: self-check + deployment + file/version/config-preservation verification + start test (temp start → `/health` → standard stop → port released, nothing kept running); failure prints `[ERROR] 安装失败` and exits 8. Results lead with `[OK]` / `[ERROR]` / `[DEFERRED]` / `[DRY-RUN]`, failures include the log path, clean success keeps no install log, and interactive runs end with `Press any key` (`-NoPause` / `-NonInteractive` skip it).
 > - **Running-process policy**: when a plugin-glm instance is running, install offers `[1] keep it and install later` (default, exit 44) / `[2] stop it and install now`; CLI `-RunningProcess keep|kill`; non-interactive without a policy exits 2; a non-plugin port conflict exits 43 and never kills other processes.
 > - **Six host registrations**: OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes are detected and registered where present; failures or zero hosts never block installation, and `r/h`, failure reasons and warning log paths are listed. `-Uninstall` cleans up per host.
@@ -96,7 +98,7 @@ MCP endpoint: `http://127.0.0.1:9030/mcp`
 - If a host already exists, further launches are blocked; use explicit `-takeover` to replace it. `install.bat` refuses to run while active (stop first).
 - MCP client entries `scripts/start-mcp.bat` / `scripts/glm-mcp.mjs` bypass the guard and are not interrupted.
 
-## Delegated tasks and page state (0.11.6-fixed-r2)
+## Delegated tasks and page state (0.12.0)
 
 - Agents only call MCP tools to submit/query/wait; the plugin launches Chrome, creates/recovers/activates pages, monitors and delivers. Agents must not run `ensure-page.mjs` / `start.bat` or manipulate Chrome.
 - After idle reclaim, `glm_status` returns `pageReady:false`, `pageState:idle-reclaimed|no-page`, `loginState:no-page`, `nextAction:submit-task` without creating a page; submit `glm_ask` / `glm_review` directly.

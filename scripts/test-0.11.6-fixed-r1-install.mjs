@@ -1,5 +1,5 @@
 // Author: Ansel · Chen
-// 0.11.6-fixed-r2：host registry 注册/校验/卸载沙盘 + 安装器/启动接管静态契约 + 版本同步
+// 0.12.0：host registry 注册/校验/卸载沙盘 + 安装器/启动接管静态契约 + 版本同步
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/,
 try {
   const pkg = readJson(path.join(ROOT, 'package.json'));
   const mf = readJson(path.join(ROOT, 'mcp-plugin.json'));
-  ok('fixed-r1-version-sync', pkg.version === '0.11.6-fixed-r2' && mf.version === '0.11.6-fixed-r2', JSON.stringify({ pkg: pkg.version, mf: mf.version }));
+  ok('fixed-r1-version-sync', pkg.version === '0.12.0' && mf.version === '0.12.0', JSON.stringify({ pkg: pkg.version, mf: mf.version }));
 
   const home = path.join(TMP, 'home');
   const w = (rel, txt) => { const p = path.join(home, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, txt, 'utf8'); };

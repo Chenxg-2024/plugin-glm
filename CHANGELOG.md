@@ -2,6 +2,17 @@
 
 > Public repository artifact. The public package is generated from the development tree with internal docs/configs removed; its contents differ from the internal release archive even when the version string is the same.
 
+## 0.12.0 (2026-12-30)
+
+- Provider decoupling (hybrid C): scheduler owns policy (priority, model-chain fallback, failure classification, budget, switch-back, epoch/attemptId fencing, single commit); providers declare capabilities and execute selection/send/collect/AttemptResult.
+- Qwen provider adapter for `https://www.qianwen.com/`: login detection (logged-in state), `qwen-3.8-flash` / `qwen-快速`, 思考研究 on/off, 对话/千问go work modes, new chat, CDP native `Input.insertText` sending (Slate editor), reply collection.
+- Real-page finding: `Qwen3.8-Flash` does not support 思考研究 (page toast); manifest models now declare per-model thinking capability (`qwen-3.8-flash: ['off']`, `qwen-快速: ['on','off']`), Qwen default thinking is `off`, unsupported combos are blocked and execution plans clamp thinking with `thinkingClamped`.
+- Priority fallback: GLM (priority 1) then Qwen (priority 2); within a provider degrade along model chain; only switch provider after all candidates fail/block; provider-aware worker failure hook maps errors to orchestrator outcomes.
+- Image block policy: `IMAGE_BLOCKED` only for image+text server blocking (text-only health not affected); default `switch_then_svg`, policy modes `switch_only`/`svg_then_switch`/`svg_only`; per `(providerId, modality)` cooldown; `maxSvgRounds=1`; suspend with `RENDER_SVG_REDELEGATE`; SVG round resets cooldown and restarts from priority 1.
+- Memory/cache/resources: `memoryPolicy fresh|sticky` (legacy migrate `sticky`, new default `fresh`); result cache key adds execution profile while keeping r2 GLM default compatibility; default no prewarm, one page pool per provider.
+- MCP tools: `glm_ask/glm_review/glm_self_review` accept optional `provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy`; config `providerConfig` added to `config.example.json`.
+- Tests: six new `test-0.12.0-*` files (93 assertions); full `run-tests.mjs --fresh` 47 files ALL PASS; real Qwen page verification archived in `docs/reviews/v0.12.0/qwen-live-verify-20261230.md`.
+
 ## 0.11.6-fixed-r2 (2026-12-29)
 
 - Installer fix: menu option 2 window no longer closes immediately; menu child processes pass `-PauseAtEnd`, all exit paths (param error, self-check fail, self-check only, managed/uninstall/post-verify, top-level trap) pause and show result via `Exit-Install`; interactive `Press any key to close`, automation `-NoPause`/`-NonInteractive` still exits without waiting.
@@ -90,7 +101,7 @@
 - Fast checks: `scripts/run-tests.mjs` runs the 25-file regression suite in parallel sandboxes with content-addressed cache (`--fresh/--full/--serial/--concurrency=N`); `scripts/consistency-fast.mjs` runs version/skill/ledger/package/public + child/parent governance in parallel (≤1.5s budget, `--equiv` serial-equivalence, logs to `docs/reviews/v0.10.1/consistency*.log`).
 - Observability/health: `/health` adds `chrome`, `probe`, `cache`, `tasks{queued,running,retrying,blocked,exhausted}`, `blockedTasks`; tasks add `progress/upload/autoRecovery/recoveryHistory/recentEvents/sendBinding`; legacy error codes normalized on read/migration; legacy duplicate blocked tasks merged once (`legacyMergeDone`) with `glm_wait/glm_status` following the kept task; ALM managed-directory install + lifecycle verification.
 
-## 0.11.6-fixed-r2 (2026-12-19)
+## 0.12.0 (2026-12-19)
 
 - Scheduler/task-lifecycle P0 (0.10.0, collaboration protocol v0.5): recoverable states (`running+retrying`, `blocked_login/model/runtime/page-interference`, `running+recover-wait`), `glm_cancel`, `glm_decide_duplicate`, `ok/pending/result` response semantics, duplicate key with realpath+size+sha256 and same-key done reuse/attach, priority aging/starvation guard, lease CAS/heartbeat takeover, `hardTimeoutSec` timeout, redacted diagnostics (`output/diagnostics`, lock + capacity), `/health.scheduler` metrics and `logBytes.diagnostics`, stop exports `output/rollback-pending-tasks.json` summaries. Chrome profile P0: upgrades/install preserve existing `config.json` Chrome profile parameters and `output/profile.json` byte-for-byte, never clear them; legacy aliases and launcher-state fallback supported.
 - Installer (0.10.0): read-only 8-item pre-write self-check fail-closed with last-line JSON (exit 7), post-install verification exit 8 (managed = files/version only, rolled back by ALM; standalone no rollback + file list), exit 43 distinguishes `legacy-plugin-running`/`port-occupied`/`instance-running` using target config `mcpHost/mcpPort`, `-SelfCheckOnly`, interactive six-item menu only for no-arg TTY, `MANIFEST.sha256` generated into zip and offline verified.

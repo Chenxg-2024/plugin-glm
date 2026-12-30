@@ -54,5 +54,77 @@
   "rebindMax": 2,
   "blankGraceSec": 15,
   "timeSensitiveTtlSec": 86400,
-  "blankSweepDryRun": false
+  "blankSweepDryRun": false,
+  "providerConfig": {
+    "schemaVersion": 1,
+    "providers": [
+      {
+        "providerId": "glm",
+        "enabled": true,
+        "priority": 1,
+        "modelChain": [
+          "GLM-5.4",
+          "GLM-5.3",
+          "GLM-5.3-flash"
+        ],
+        "defaultModel": "GLM-5.4",
+        "thinking": "深度",
+        "workMode": "chat",
+        "memoryPolicy": "fresh",
+        "allowProviderWebMemory": false,
+        "budget": {
+          "stallTimeoutMs": 60000,
+          "attemptTimeoutMs": 300000,
+          "maxAttemptsPerProvider": 3,
+          "maxProviderRounds": 2
+        },
+        "pagePolicy": {
+          "poolSize": 1,
+          "prewarm": false,
+          "idleCloseMs": 300000
+        },
+        "imageBlockPolicy": {
+          "onImageBlock": "switch_then_svg",
+          "imageHealthCooldownMs": 300000,
+          "maxSvgRounds": 1,
+          "delegatorTimeoutMs": 600000,
+          "svgHint": "仅矢量类图片转SVG；照片请压缩或改为文字描述",
+          "stripImageIfOptional": false
+        }
+      },
+      {
+        "providerId": "qwen",
+        "enabled": true,
+        "priority": 2,
+        "modelChain": [
+          "qwen-3.8-flash",
+          "qwen-快速"
+        ],
+        "defaultModel": "qwen-3.8-flash",
+        "thinking": "off",
+        "workMode": "chat",
+        "memoryPolicy": "fresh",
+        "allowProviderWebMemory": false,
+        "budget": {
+          "stallTimeoutMs": 60000,
+          "attemptTimeoutMs": 300000,
+          "maxAttemptsPerProvider": 3,
+          "maxProviderRounds": 2
+        },
+        "pagePolicy": {
+          "poolSize": 1,
+          "prewarm": false,
+          "idleCloseMs": 300000
+        },
+        "imageBlockPolicy": {
+          "onImageBlock": "switch_then_svg",
+          "imageHealthCooldownMs": 300000,
+          "maxSvgRounds": 1,
+          "delegatorTimeoutMs": 600000,
+          "svgHint": "仅矢量类图片转SVG；照片请压缩或改为文字描述",
+          "stripImageIfOptional": false
+        }
+      }
+    ]
+  }
 }

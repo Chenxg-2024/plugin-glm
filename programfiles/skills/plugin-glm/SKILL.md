@@ -1,10 +1,12 @@
 ---
 name: plugin-glm
-description: 调用网页版 GLM-5.4 深度思考做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、chatglm、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
+description: 调用网页版 GLM-5.4 深度思考与千问 Qwen 做裁决、审核、审评、复核或第二意见，节省 API 费用。当用户要求审核/复核文件（xlsx、docx、pdf、txt、md、csv）、请另一个模型裁决、给方案挑错、对照标准打分，或提到 GLM、千问、Qwen、chatglm、qianwen、智谱、网页版模型、省费用时使用。服务为单一 HTTP MCP（127.0.0.1:9030）；0.12.0 双 Provider 调度（GLM 优先级 1、Qwen 优先级 2，模型链降级、图片阻塞策略、memoryPolicy）；glm_ask 按项目+版本+batch+agent 复用，glm_review 固定 plugin-review-<项目>-<版本>（调用方 agentId 只记 requestedAgentId），glm_self_review 固定 plugin-self-review-*；不同版本不混用；用户既有会话默认只读。
 ---
 
-# plugin-glm（0.11.6-fixed-r2）
+# plugin-glm（0.12.0）
 
+> 0.12.0（Provider 解耦 + 千问 Qwen 接入 + Provider 唯一优先级与模型链降级，2026-12-30）：调度策略与 Provider 机制分离（`providerConfig`/执行计划/调度状态机/epoch+attemptId fencing）；GLM 仍为优先级 1、Qwen 为优先级 2，Provider 内按模型链降级，全部失败/阻塞才切下一 Provider；Qwen 真实页面适配（`www.qianwen.com`、`qwen-3.8-flash`/`qwen-快速`、思考研究开关、对话/千问go、登录检测；实测 Qwen3.8-Flash 不支持思考研究，默认 thinking=off，qwen-快速 支持 on/off）；图+文服务器阻塞 `IMAGE_BLOCKED` 默认 `switch_then_svg`，全阻塞挂起 `RENDER_SVG_REDELEGATE` 并要求 SVG；`memoryPolicy fresh|sticky`（旧任务迁移 sticky、新默认 fresh）；缓存键加执行画像并兼容 r2 旧缓存；资源默认不预热、一 Provider 一页池；MCP 工具新增可选 `provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy` 参数；六测试 93 断言 + 全量 47 文件 ALL PASS + 真实 Qwen 页面验证留档。
+>
 > 0.11.6-fixed-r2（安装器修复，2026-12-29）：安装器不再闪退或拒绝提权安装；菜单结束后停留显示 `[OK]/[ERROR]`，普通/提权会话统一目标路径与安装行为。
 >
 > 0.11.6-fixed-r1（调度恢复 v2，2026-12-26）：① 会话丢失不再判 failed：复核确认 `conversation-deleted` → 自动新建任务会话、改绑 agent（同 taskId/chainId、不改 attempt、重置基线）、重发继续；先收割（旧会话有完整答案→done 写缓存）/软恢复；上限 `rebindMax=2` 超限 `suspended(rebind-exhausted)`；建页失败 `suspended(session-create-failed)`；退避+熔断（10min 失败≥3→30min `blocked(blocked_rebuild_breaker)` 半开回队/释放）；② 新增非终态 `suspended`（24h 到期 `timeout(suspended-expired)`）：agent 调 `glm_cancel`→canceled 终态；用户停止/取消→suspended(user-cancel)；调度暂停不派发状态不变（无 user-pause）；`glm_wait` 挂起摘要不干等、`glm_wait({resume:true})` 恢复；同 `agent+kind+requestHash` 再发起自动关联恢复（force/new 跳过；缓存优先并 supersede 挂起）；`selfActionLog`（5min 关页/导航/删除记录）+ `resolveStopDecision` 来源矩阵；③ 结果缓存 24h（`taskResultCacheSec=86400`、完成即写、`findResultByRequestHash` 命中 cached:true、同结果回填不续期、`cleanupExpired` 三触发、损坏改名重建、不设 LRU）；④ 空白页消灭（`blank-tab-sweep.mjs`：启动/事件 0s/15s 周期/源头；keepAtLeastOneTab、保护占用/登录/有消息/外部页、ghost 注销、同 cid 去重）；⑤ A22 改名清理修订（点击前快照、点后新遮罩 data-glm-owned、清理=存在带标记节点、抛错兜底、不碰用户弹窗、不自 reload）。测试：test-0.11.6-fixed-r1-* 四文件 80 断言（20/26/15/19）+ scope-addendum 23 断言；此前 0.11.5 的“conversation-deleted 失败不重发”口径已被 0.11.6-fixed-r1 取代。

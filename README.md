@@ -1,10 +1,12 @@
 # plugin-glm
 
-把 chatglm.cn 网页版 **GLM-5.4 深度思考** 封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
+把 chatglm.cn 网页版 **GLM-5.4 深度思考** 与千问 **Qwen** 网页版封装成本地 MCP 服务，供 OpenCode / Codex / WorkBuddy / Claude 等支持 MCP 的客户端做文件评审、方案裁决、复核和第二意见。
 
-当前版本：`0.11.6-fixed-r2` · [English](README.en.md)
+当前版本：`0.12.0` · [English](README.en.md)
 
-> 0.11.6-fixed-r2（更新重点）：任务是“网页版 GLM 的自动代办”。这一版解决安装器结束闪退与提权拒绝问题，统一安装路径/行为，并保留 0.11.6 的调度恢复、挂起恢复、24h 缓存、空白页清理与安装器/接管能力：
+> 0.12.0（更新重点）：Provider 解耦 + 千问 Qwen 接入 + Provider 唯一优先级与模型链降级。GLM 优先级 1、Qwen 优先级 2；Provider 内按模型链降级，全部失败/阻塞才切下一 Provider；图+文服务器阻塞默认先切 Provider 再要求 SVG；`memoryPolicy` 新默认 `fresh`（旧任务/旧配置 `sticky`）；缓存键按执行画像隔离并兼容 r2 旧缓存；默认不预热、一 Provider 一页池；`glm_ask/glm_review/glm_self_review` 新增可选 `provider/model/thinking/workMode/memoryPolicy/imageBlockPolicy` 参数；Qwen 真实页面实测 Qwen3.8-Flash 不支持思考研究（默认 thinking=off，qwen-快速 支持 on/off）。
+>
+> 0.11.6-fixed-r2（历史）：任务是“网页版 GLM 的自动代办”。这一版解决安装器结束闪退与提权拒绝问题，统一安装路径/行为，并保留 0.11.6 的调度恢复、挂起恢复、24h 缓存、空白页清理与安装器/接管能力：
 > - **安装成功判定与服务可拉起性测试**：自检 + 部署 + 文件/版本/config 保留验证 + 临时启动→`/health`→标准停止→端口释放（测试后不常驻）；失败 `[ERROR] 安装失败` exit 8；结果结论先行（`[OK]`/`[ERROR]`/`[DEFERRED]`/`[DRY-RUN]`），失败附日志路径，干净成功不留安装日志，交互结束提示 `Press any key`（`-NoPause`/`-NonInteractive` 跳过）。
 > - **运行中进程策略**：安装遇到本插件运行中实例时，交互 `[1] 保留现有进程，稍后安装`（默认，exit 44）/ `[2] 停止现有进程并立即安装`；CLI `-RunningProcess keep|kill`，非交互未传策略 exit 2，非本插件端口 exit 43 不杀他人进程。
 > - **6 类宿主自动注册**：OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes，有几个尝试几个；失败或 0 宿主不阻断安装，列出 `r/h 成功`、失败原因与告警日志；`-Uninstall` 多宿主条目级清理。
@@ -96,7 +98,7 @@ MCP 地址：`http://127.0.0.1:9030/mcp`
 - 已有宿主时再次启动会被拦；需要替换请显式 `-takeover`；`install.bat` 在活动时拒绝执行（先 stop）。
 - MCP 客户端入口 `scripts/start-mcp.bat`、`scripts/glm-mcp.mjs` 不走闸门，不会被切断。
 
-## 委托任务与页面状态（0.11.6-fixed-r2）
+## 委托任务与页面状态（0.12.0）
 
 - agent 只调用 MCP 工具提交/查询/等待；插件自动拉起 Chrome、建页/恢复页、激活、监控与交付；agent 不执行 `ensure-page.mjs`/`start.bat`，不手动操作 Chrome。
 - 空闲回收后 `glm_status` 返回 `pageReady:false`、`pageState:idle-reclaimed/no-page`、`loginState:no-page`、`nextAction:submit-task`，只读不建页；直接提交 `glm_ask`/`glm_review` 即可。

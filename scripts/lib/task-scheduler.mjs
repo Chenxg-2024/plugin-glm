@@ -12,6 +12,7 @@ import { planScheduleRust } from './scheduler-core.mjs';
 import { cleanupReleasedLockArtifacts } from './file-lock.mjs';
 import { writeDiagnostic, getDiagnosticsStats, diagnosticsBytes } from './task-diagnostics.mjs';
 import { appendJsonLog } from './log-rotate.mjs';
+import { expireSvgTask } from './provider-task-state.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEFAULTS = {
@@ -391,6 +392,21 @@ export async function runSchedulerTick({
     try { tasksObj = readTasks().tasks || {}; } catch (e) { state.lastError = String((e && e.message) || e).slice(0, 200); }
     for (const t of Object.values(tasksObj)) {
       if (!t || TERMINAL_STATES.includes(normalizeTaskStatus(t.status))) continue;
+      // 0.12.0 复审 P1-2：Provider 图+文挂起等待 SVG 重委托超时 → dead_letter（delegator_timeout）
+      if (normalizeTaskStatus(t.status) === 'suspended' && t.pendingAction === 'RENDER_SVG_REDELEGATE') {
+        try {
+          const ex = expireSvgTask(t, { now });
+          if (ex && ex.ok) {
+            const updated = await updateTask(t.taskId, ex.patch, { recovery: true }).catch(() => null);
+            if (updated) {
+              result.providerSvgExpired = result.providerSvgExpired || [];
+              result.providerSvgExpired.push(t.taskId);
+              recordAction('provider-delegator-timeout');
+            }
+          }
+        } catch (e) { state.lastError = String((e && e.message) || e).slice(0, 200); }
+        continue;
+      }
       const hard = Number(t.hardTimeoutSec) || 0;
       if (hard <= 0) continue;
       const created = Date.parse(t.createdAt || '') || 0;

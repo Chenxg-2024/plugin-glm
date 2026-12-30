@@ -58,6 +58,12 @@ const CASES = [
   { name: 'test-0.11.6-blank-tab-sweep.mjs' },
   { name: 'test-0.11.6-fixed-r1-install.mjs' },
   { name: 'test-0.11.6-fixed-r1-flow.mjs' },
+  { name: 'test-0.12.0-provider.mjs' },
+  { name: 'test-0.12.0-provider-orchestrator.mjs' },
+  { name: 'test-0.12.0-provider-adapters.mjs' },
+  { name: 'test-0.12.0-provider-task-state.mjs' },
+  { name: 'test-0.12.0-qwen-page.mjs' },
+  { name: 'test-0.12.0-provider-flow.mjs' },
 ];
 const SKIP_TOP = new Set(['.git', 'output', 'config.json', 'node_modules', 'history', 'trash', 'docs']);
 const COPY_DIRS = ['scripts', 'programfiles', 'dev'];

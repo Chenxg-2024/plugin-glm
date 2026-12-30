@@ -65,6 +65,7 @@ import { digestFiles } from './fast-digest.mjs';
 export async function computeRequestHash({
   tool = '', agentId = '', kind = 'ask', root = '', version = '', batch = '', title = '',
   prompt = '', instruction = '', files = [], done = false, model = '', allowExternal = false, fileDigests = null,
+  executionProfile = '',
 } = {}) {
   let fileDigestsRows = [];
   if (Array.isArray(fileDigests) && fileDigests.length) {
@@ -108,6 +109,7 @@ export async function computeRequestHash({
     allowExternal: !!allowExternal,
     done: !!done,
   };
+  if (String(executionProfile || '')) canonical.executionProfile = String(executionProfile);
   const json = JSON.stringify(canonical);
   return 'sha256:' + crypto.createHash('sha256').update(json).digest('hex');
 }
